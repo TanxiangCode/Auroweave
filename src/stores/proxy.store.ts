@@ -334,10 +334,16 @@ export const useProxyStore = defineStore("proxy", () => {
     }
   }
 
-  async function fetchGroupNodes(groupTag: string): Promise<boolean> {
+  async function fetchGroupNodes(
+    groupTag: string,
+    isStale?: () => boolean
+  ): Promise<boolean> {
     try {
       const res = await getGroupNodes(groupTag);
       if (res.success && res.data) {
+        // 过期判定必须在写入点：旧实现在调用方 await 之后才比对 token，
+        // 而此处已无条件 set 过 Map——过期回拉照样覆盖乐观状态，闪回依旧。
+        if (isStale?.()) return false;
         nodeMap.value.set(groupTag, res.data);
         return true;
       }
@@ -460,12 +466,9 @@ export const useProxyStore = defineStore("proxy", () => {
       recordGroupUsage(groupTag);
 
       // 异步从后端重新拉取节点，以同步真实的 is_active 状态
-      // （避免乐观更新与实际状态不一致的问题）
-      const ok = await fetchGroupNodes(groupTag);
-      if (!ok || token !== selectNodeToken) {
-        // 过期回拉不覆盖乐观状态（新一次选择已接管该分组的展示）
-        return res;
-      }
+      // （避免乐观更新与实际状态不一致的问题）。过期判定交给 fetchGroupNodes
+      // 的写入点：新一次选择已接管该分组的展示时，本次回拉不得覆盖乐观状态。
+      await fetchGroupNodes(groupTag, () => token !== selectNodeToken);
     }
     return res;
   }

@@ -175,9 +175,10 @@ export function ensureClashSecret(): Promise<string> {
       "core_get_clash_secret"
     )
       .then((res) => {
-        const secret = res?.success && res.data ? res.data : "";
-        cachedSecret = secret;
-        return secret;
+        // 只缓存真值：旧实现在 success=false/无 data 时写 cachedSecret = ""，
+        // 而 `cachedSecret !== null` 的判断让空串永久短路后续重试。
+        if (res?.success && res.data) cachedSecret = res.data;
+        return cachedSecret ?? "";
       })
       .catch(() => {
         // 后端未就绪或 IPC 失败：保持 null（未缓存态），下次连接再试。
@@ -217,7 +218,15 @@ function getDynamicWsUrl(path: string, extraParams: Record<string, string> = {})
     }
   })();
   const params = new URLSearchParams(extraParams);
-  if (cachedSecret) params.set("token", cachedSecret);
+  if (cachedSecret) {
+    params.set("token", cachedSecret);
+  } else {
+    // secret 未就绪：本次连接不带 token（大概率 401 断开），但必须在此触发一次
+    // 补齐——旧实现只有模块加载那一次预热，预热失败后 cachedSecret 恒为 null，
+    // 后续每次重连都裸着出去，401 症状永不消除。WsClient 退避重连会在下一次
+    // 取 URL 时读到已填好的 token。
+    void ensureClashSecret();
+  }
   const qs = params.toString();
   return qs ? `${baseUrl}${path}?${qs}` : `${baseUrl}${path}`;
 }
