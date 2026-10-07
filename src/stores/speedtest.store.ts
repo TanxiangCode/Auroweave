@@ -69,8 +69,16 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
     }
   }
 
+  /** 监听注册完成哨兵：testLatency/startBatchTest 据此区分「已完成（不让出
+   * 微任务，保住 0/total 进度同步出现）」与「进行中（必须等待）」 */
+  let initDone = false;
+
   async function init() {
-    if (initPromise) return initPromise;
+    if (initPromise) {
+      // init 进行中：必须等监听注册完成后才能 invoke（否则进度事件丢失）
+      if (!initDone) await initPromise;
+      return initPromise;
+    }
     initPromise = (async () => {
       const res = await getSpeedTestResults();
       if (res.success && res.data) {
@@ -144,8 +152,10 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
           };
         });
       }
+      initDone = true;
     })().catch((e) => {
       // 初始化失败不应缓存失败的 Promise，允许下次重试
+      initDone = false;
       initPromise = null;
       throw e;
     });
@@ -155,8 +165,9 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
   /** 延迟测试 (支持单个或多个节点，支持多批次并发) */
   async function testLatency(groupTag: string, nodeTags: string[]) {
     // 监听必须先于 invoke 注册，避免页面刚激活便立即点击时漏掉整批结果事件。
-    // init 已完成时不额外让出微任务，保持“调用即出现 0/total 进度”的交互契约。
-    if (!initPromise) await init();
+    // initDone=false（从未 init 或 init 仍在注册监听）时等待落定；
+    // 已完成时不让出微任务——保住「调用即出现 0/total 进度」的同步契约。
+    if (!initDone) await init();
 
     // 记录本批次 tags 快照：并发场景下 finally 只删自己批次的节点，
     // 避免批次 A 结束时误删批次 B 仍在测试中的标记
@@ -246,7 +257,8 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
 
   /** 开始批量吞吐量测速 */
   async function startBatchTest(groupTag: string, nodeTags: string[]) {
-    if (!initPromise) await init();
+    // 无条件等待未完成的 init（同 testLatency）：initPromise 非空 ≠ 监听已注册
+    if (!initDone) await init();
     isBatchTesting.value = true;
     batchCancelled.value = false;
     // 立即铺一条 0/total 进度：批次首个节点结束前后端不发事件，

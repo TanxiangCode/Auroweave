@@ -209,8 +209,37 @@ async function setDnsMode(mode: "fakeip" | "realip") {
   }
 }
 
+/**
+ * 规整并校验用户输入的 DoH 地址。
+ * 后端 `server` 字段只接受 host（1.14 新 DNS 服务器 schema）：
+ * - URL 形态（https://dns.google/dns-query）剥离 scheme 与 path，只留 host
+ * - 仅允许 host 安全字符（字母/数字/点/短横线/冒号，覆盖 IPv4/IPv6/域名），
+ *   其余一律拒绝
+ * 返回 null 表示输入非法（调用方应提示且不落盘）。
+ */
+function normalizeDohInput(raw: string): string | null {
+  let s = raw.trim();
+  if (s.startsWith("https://")) s = s.slice("https://".length);
+  else if (s.startsWith("http://")) s = s.slice("http://".length);
+  s = s.split("/")[0].trim();
+  if (!s) return null;
+  if (!/^[A-Za-z0-9._:-]+$/.test(s)) return null;
+  return s;
+}
+
+/** 校验并落盘单个 DoH 输入；空串回退默认值，非法输入提示且不落盘 */
+function resolveDohInput(raw: string, fallback: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  return normalizeDohInput(trimmed);
+}
+
 async function saveRemoteDoh() {
-  const val = localRemoteDoh.value.trim() || "8.8.8.8";
+  const val = resolveDohInput(localRemoteDoh.value, "8.8.8.8");
+  if (val === null) {
+    toast.error("DoH 地址格式无效", "支持 IPv4/IPv6 或域名（也接受 https://host/path 形态）");
+    return;
+  }
   localRemoteDoh.value = val;
   const res = await settingsStore.updateSettings({ dns_remote_doh: val });
   if (res.success) {
@@ -219,7 +248,11 @@ async function saveRemoteDoh() {
 }
 
 async function saveBootstrapDoh() {
-  const val = localBootstrapDoh.value.trim() || "223.5.5.5";
+  const val = resolveDohInput(localBootstrapDoh.value, "223.5.5.5");
+  if (val === null) {
+    toast.error("DoH 地址格式无效", "支持 IPv4/IPv6 或域名（也接受 https://host/path 形态）");
+    return;
+  }
   localBootstrapDoh.value = val;
   const res = await settingsStore.updateSettings({ dns_bootstrap_doh: val });
   if (res.success) {
@@ -228,10 +261,16 @@ async function saveBootstrapDoh() {
 }
 
 async function saveBackupDoh() {
-  const val = localBackupDoh.value.trim() || "1.12.12.12";
+  const val = resolveDohInput(localBackupDoh.value, "1.12.12.12");
+  if (val === null) {
+    toast.error("DoH 地址格式无效", "支持 IPv4/IPv6 或域名（也接受 https://host/path 形态）");
+    return;
+  }
   localBackupDoh.value = val;
-  if (val === localBootstrapDoh.value.trim()) {
+  if (val === (localBootstrapDoh.value.trim() || "223.5.5.5")) {
+    // 主备同址时对冲失效：提示且**不保存**——旧实现弹了错误 toast 仍然落盘
     toast.error("备用解析器与主用相同", "主备同地址时负缓存对冲无效，请填异构运营商 DNS");
+    return;
   }
   const res = await settingsStore.updateSettings({ dns_bootstrap_backup_doh: val });
   if (res.success) {

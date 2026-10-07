@@ -42,11 +42,16 @@ export function useSpeedtestActions(options: UseSpeedtestActionsOptions) {
       toast.warning("不支持切换", "该策略组为自动或非手动选择类型，无法手动指定节点。");
       return;
     }
-    const res = await proxyStore.selectNode(selectedGroupTag.value, nodeTag);
-    if (res && res.success) {
-      toast.success("节点已切换", `当前出站: ${nodeTag}`);
-    } else {
-      toast.error("切换节点失败", res?.error || "未知错误");
+    try {
+      const res = await proxyStore.selectNode(selectedGroupTag.value, nodeTag);
+      if (res && res.success) {
+        toast.success("节点已切换", `当前出站: ${nodeTag}`);
+      } else {
+        toast.error("切换节点失败", res?.error || "未知错误");
+      }
+    } catch (e) {
+      // IPC 超时/异常：旧实现未捕获，完成提示与错误提示都不会出现
+      toast.error("切换节点失败", e instanceof Error ? e.message : String(e));
     }
   }
 
@@ -62,10 +67,18 @@ export function useSpeedtestActions(options: UseSpeedtestActionsOptions) {
       return;
     }
 
-    await speedtestStore.testLatency(selectedGroupTag.value, tags);
-    
+    try {
+      await speedtestStore.testLatency(selectedGroupTag.value, tags);
+    } catch (e) {
+      // testLatency 失败时 rethrow（节点已标 -1、UI 状态已在 finally 收尾），
+      // 但 hook 层必须兜住：否则完成 toast 不弹、收尾刷新不执行、
+      // 只有控制台 unhandled rejection
+      toast.error("延迟测试失败", e instanceof Error ? e.message : String(e));
+      return;
+    }
+
     // 刷新真实策略组状态；虚拟 custom:* 不存在于内核，无需发无效 IPC。
-    await proxyStore.refreshGroups();
+    await proxyStore.refreshGroups().catch(() => {});
     if (!selectedGroupTag.value.startsWith("custom:")) {
       await proxyStore.fetchGroupNodes(selectedGroupTag.value);
     }
@@ -79,14 +92,25 @@ export function useSpeedtestActions(options: UseSpeedtestActionsOptions) {
   /** 单节点延迟测试 */
   async function handleSingleLatency(nodeTag: string) {
     if (!selectedGroupTag.value) return;
-    await speedtestStore.testLatency(selectedGroupTag.value, [nodeTag]);
-    await proxyStore.refreshGroups();
+    try {
+      await speedtestStore.testLatency(selectedGroupTag.value, [nodeTag]);
+    } catch (e) {
+      toast.error("延迟测试失败", e instanceof Error ? e.message : String(e));
+      return;
+    }
+    await proxyStore.refreshGroups().catch(() => {});
   }
 
   /** 单节点吞吐量测试 */
   async function handleSingleSpeed(nodeTag: string) {
     toast.info("开始节点吞吐量测试", `正在测试: ${nodeTag}`);
-    const res = await speedtestStore.testSingleThroughput(nodeTag);
+    let res;
+    try {
+      res = await speedtestStore.testSingleThroughput(nodeTag);
+    } catch (e) {
+      toast.error("测速失败", e instanceof Error ? e.message : String(e));
+      return;
+    }
     if (res.success && res.data) {
       if (res.data.download_bps > 0) {
         const mbps = bytesToMB(res.data.download_bps);

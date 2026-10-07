@@ -197,16 +197,21 @@ export function useProxyGroups() {
 
   /** 切换分组（带竞态保护：快速连点时仅最后一次切换生效；虚拟分组不发内核请求） */
   async function handleGroupSelect(groupTag: string) {
+    const prevTag = selectedGroupTag.value;
     selectedGroupTag.value = groupTag;
     if (isCustomGroup.value) return; // 本地匹配，无需拉取
     const token = ++selectionToken;
-    try {
-      await proxyStore.fetchGroupNodes(groupTag);
-    } finally {
-      // 仅当本次 fetch 仍是用户最后一次选择时才记录使用频次，
-      // 防止旧请求返回后把过期分组的 usage 记入统计
-      if (token === selectionToken && selectedGroupTag.value === groupTag) {
+    // fetchGroupNodes 内部已兜底（返回布尔，不抛异常）
+    const ok = await proxyStore.fetchGroupNodes(groupTag);
+    if (token === selectionToken && selectedGroupTag.value === groupTag) {
+      if (ok) {
+        // 仅当本次 fetch 仍是用户最后一次选择时才记录使用频次，
+        // 防止旧请求返回后把过期分组的 usage 记入统计
         proxyStore.recordGroupUsage(groupTag);
+      } else if (prevTag !== groupTag) {
+        // 拉取失败：回滚选中分组——旧实现乐观赋值后静默失败，侧栏高亮新
+        // 分组而内容区显示「暂无可用节点」，误导用户以为订阅没节点
+        selectedGroupTag.value = prevTag;
       }
     }
   }

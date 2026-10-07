@@ -180,8 +180,11 @@ export function ensureClashSecret(): Promise<string> {
         return secret;
       })
       .catch(() => {
-        // 后端未就绪或 IPC 失败：降级为无 token，本次不缓存，下次连接再试
-        cachedSecret = "";
+        // 后端未就绪或 IPC 失败：保持 null（未缓存态），下次连接再试。
+        // 旧实现此处写 cachedSecret = ""——注释说"不缓存"实际缓存了空串，
+        // 而 cachedSecret !== null 的判断会让空串永久短路后续重试。
+        // 后端 secret 恒非空（UUID），启动早期一次失败 = 三条 WS 永久裸连，
+        // clash_api 启用鉴权后全部 401。
         return "";
       })
       .finally(() => {
@@ -257,7 +260,11 @@ export function setProxyActiveStatus(active: boolean) {
     connectionsClient?.resume();
     logClient?.resume();
   } else {
-    // 代理关闭时立即通知托盘隐藏网速
+    // 代理关闭时主动断开三条 WS：旧实现只推托盘 0 速——三条通道各自跑满
+    // 15 次重连熔断，再被 60s 复活计时周期性唤醒，内核停止后永久空转
+    //（log 通道还以 trace 级别全量接收，纯耗 CPU）。disconnect 同时重置
+    // 熔断状态，下次 setProxyActiveStatus(true) 的 resume 会干净重连。
+    disconnectAll();
     invoke("tray_update_traffic", {
       up: 0,
       down: 0,

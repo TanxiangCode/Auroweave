@@ -199,15 +199,27 @@ onActivated(async () => {
     unlockStore.init(),
   ]).catch(() => {});
 
-  await proxyStore.fetchGroups();
-  await initSelectedGroup();
+  // fetchGroups/initSelectedGroup 均可能因 IPC 超时 reject：必须逐个兜底，
+  // 否则异常会炸断整条激活链——后续 initSelectedGroup、storesInit 与
+  // **15s 轮询定时器的创建**全部被跳过，本次会话内组的 now 字段永不刷新。
+  try {
+    await proxyStore.fetchGroups();
+  } catch (e) {
+    console.warn("进入代理页拉取分组失败:", e);
+  }
+  try {
+    await initSelectedGroup();
+  } catch (e) {
+    console.warn("进入代理页初始化选中分组失败:", e);
+  }
   await storesInit;
 
-  // 定期刷新分组列表以更新 URLTest 组的 now 字段（当前选中节点）
+  // 定期刷新分组列表以更新 URLTest 组的 now 字段（当前选中节点）。
+  // refreshGroups 内部已兜底 catch（返回布尔），回调不再裸 await
   if (groupRefreshTimer) clearInterval(groupRefreshTimer);
-  groupRefreshTimer = setInterval(async () => {
+  groupRefreshTimer = setInterval(() => {
     // 静默刷新：不触发 loading 状态，避免 UI 闪烁
-    await proxyStore.refreshGroups();
+    void proxyStore.refreshGroups();
   }, 15000);
 });
 

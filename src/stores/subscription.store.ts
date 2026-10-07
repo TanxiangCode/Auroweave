@@ -52,11 +52,10 @@ export const useSubscriptionStore = defineStore("subscription", () => {
       if (res.success && res.data) {
         // 导入成功后重新从后端拉取全量列表，确保数据一致
         await fetchAll();
-        try {
-          await useProxyStore().fetchGroups();
-        } catch (e) {
-          console.warn("联动刷新代理节点列表失败:", e);
-        }
+        // 节点池已变：必须清空 nodeMap 缓存，否则 custom:* 虚拟分组会用
+        // 旧订阅的节点池渲染（fetchGroups 只更新 groups 与 is_active，
+        // 不重新拉节点列表）。清空后按原缓存键补拉，用户停留在代理页也不空白。
+        await clearAndRefetchProxyCache();
       } else {
         importError.value = res.error ?? "导入失败";
       }
@@ -79,11 +78,8 @@ export const useSubscriptionStore = defineStore("subscription", () => {
       const res = await importContentSubscription(name, content, sourceType, filePath, autoGroup);
       if (res.success && res.data) {
         await fetchAll();
-        try {
-          await useProxyStore().fetchGroups();
-        } catch (e) {
-          console.warn("联动刷新代理节点列表失败:", e);
-        }
+        // 同 importSub：节点池已变，清空节点缓存防虚拟分组陈旧
+        await clearAndRefetchProxyCache();
       } else {
         importError.value = res.error ?? "解析导入失败";
       }
@@ -133,11 +129,10 @@ export const useSubscriptionStore = defineStore("subscription", () => {
     if (res.success && res.data) {
       const idx = subscriptions.value.findIndex((s) => s.id === id);
       if (idx !== -1) subscriptions.value[idx] = res.data;
-      try {
-        await useProxyStore().fetchGroups();
-      } catch (e) {
-        console.warn("联动刷新代理节点列表失败:", e);
-      }
+      // 节点池已变（订阅内容刷新）：清空节点缓存，防止停留在 custom:* 虚拟
+      // 分组时 initSelectedGroup 的「缓存存在即跳过」守卫命中陈旧池，
+      // 新节点缺失、旧节点残留，直到手动切组才恢复
+      await clearAndRefetchProxyCache();
     }
     return res;
   }
@@ -155,13 +150,29 @@ export const useSubscriptionStore = defineStore("subscription", () => {
       subscriptions.value = subscriptions.value.map((s) =>
         s.id === id ? { ...s, is_active: nextActive } : s
       );
-      try {
-        await useProxyStore().fetchGroups();
-      } catch (e) {
-        console.warn("联动刷新代理节点列表失败:", e);
-      }
+      // 聚合节点池已变：清空节点缓存防虚拟分组陈旧（同 refreshSub）
+      await clearAndRefetchProxyCache();
     }
     return res;
+  }
+
+  /**
+   * 清空代理节点缓存并按原缓存键补拉。
+   * 失败静默降级：缓存已清，下次进入代理页 onActivated 的 initSelectedGroup
+   * 会按「缓存缺失即预取」兜底。
+   */
+  async function clearAndRefetchProxyCache() {
+    const proxyStore = useProxyStore();
+    const cachedTags = proxyStore.clearCache();
+    try {
+      await proxyStore.fetchGroups();
+    } catch (e) {
+      console.warn("联动刷新代理分组失败:", e);
+      return;
+    }
+    // custom:* 虚拟组不发内核请求（本地匹配），其数据源是 "proxy" 主组池，
+    // 该键已在 cachedTags 中（若此前拉取过）
+    await Promise.allSettled(cachedTags.map((tag) => proxyStore.fetchGroupNodes(tag)));
   }
 
   return {

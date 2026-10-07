@@ -107,24 +107,41 @@ export const useProxyStore = defineStore("proxy", () => {
     for (const rule of customGroupRules.value) {
       if (!rule.enabled) continue;
 
+      // 匹配参数预提取：RegExp/小写关键词每条规则只编译一次。
+      // 旧实现在节点循环体内逐节点 new RegExp + toLowerCase——refreshGroups
+      // 每 15s 触发一次 customGroups 重算时，300 节点 × N 规则会产生可感知
+      // 的 CPU 尖峰。
+      const compiledRegex =
+        rule.match_type === "regex"
+          ? (() => {
+              try {
+                return new RegExp(rule.pattern, "i");
+              } catch (e) {
+                console.warn("无效的正则表达式:", rule.pattern, e);
+                return null;
+              }
+            })()
+          : null;
+      const loweredKeywords =
+        rule.match_type === "keyword"
+          ? rule.keywords.map((kw) => kw.toLowerCase())
+          : [];
+      const loweredProtocols =
+        rule.match_type === "protocol"
+          ? rule.protocols.map((p) => p.toLowerCase())
+          : [];
+
       const matchedNodes: ProxyNode[] = [];
       for (const node of allNodes) {
         if (matched.has(node.tag)) continue;
 
         let is_match = false;
         if (rule.match_type === "keyword") {
-          is_match = rule.keywords.some((kw) =>
-            node.tag.toLowerCase().includes(kw.toLowerCase())
-          );
+          is_match = loweredKeywords.some((kw) => node.tag.toLowerCase().includes(kw));
         } else if (rule.match_type === "regex") {
-          try {
-            const regex = new RegExp(rule.pattern, "i");
-            is_match = regex.test(node.tag);
-          } catch (e) {
-            console.warn("无效的正则表达式:", rule.pattern, e);
-          }
+          is_match = compiledRegex?.test(node.tag) ?? false;
         } else if (rule.match_type === "protocol") {
-          is_match = rule.protocols.includes(node.type.toLowerCase());
+          is_match = loweredProtocols.includes(node.type.toLowerCase());
         } else if (rule.match_type === "unlock") {
           // 解锁匹配：按 unlockMap 中该节点最近一次检测的指定服务状态判定
           const cfg = rule.unlock;
@@ -261,7 +278,7 @@ export const useProxyStore = defineStore("proxy", () => {
     setProxyModeState(await readAppliedProxyMode(fallback));
   }
 
-  async function fetchGroups() {
+  async function fetchGroups(): Promise<boolean> {
     // mode 同步与分组拉取并行：串行时进入代理页要等两次 HTTP 往返
     // （/configs + /proxies）叠加完成才进入 loading，加剧路由切换卡顿
     const modeSync = syncProxyMode();
@@ -298,9 +315,17 @@ export const useProxyStore = defineStore("proxy", () => {
           groupUsage.value[primary.tag] = 2; // 兜底：主策略组初始有 2 次，算作常用
           localStorage.setItem("auroweave_group_usage", JSON.stringify(groupUsage.value));
         }
-      } else {
-        error.value = res.error ?? "获取分组失败";
+        return true;
       }
+      error.value = res.error ?? "获取分组失败";
+      return false;
+    } catch (e) {
+      // IPC 超时/异常路径：必须落 error 状态并吞掉异常。
+      // 旧实现无 catch——reject 会炸断调用方 onActivated 链（15s 轮询定时器
+      // 不再创建、后续初始化全部跳过），且 UI 永远显示误导性空态。
+      console.error("获取分组失败:", e);
+      error.value = e instanceof Error ? e.message : String(e);
+      return false;
     } finally {
       loading.value = false;
       // 等待并行的 mode 同步收尾（吞错：mode 失败不阻塞分组渲染，
@@ -309,17 +334,30 @@ export const useProxyStore = defineStore("proxy", () => {
     }
   }
 
-  async function fetchGroupNodes(groupTag: string) {
-    const res = await getGroupNodes(groupTag);
-    if (res.success && res.data) {
-      nodeMap.value.set(groupTag, res.data);
+  async function fetchGroupNodes(groupTag: string): Promise<boolean> {
+    try {
+      const res = await getGroupNodes(groupTag);
+      if (res.success && res.data) {
+        nodeMap.value.set(groupTag, res.data);
+        return true;
+      }
+      console.warn(`拉取分组 [${groupTag}] 节点失败:`, res.error);
+      return false;
+    } catch (e) {
+      // 静默失败会让切组后显示「暂无可用节点」而非错误态，至少留痕
+      console.error(`拉取分组 [${groupTag}] 节点异常:`, e);
+      return false;
     }
   }
 
   /** 静默刷新分组列表（不触发 loading，用于定期更新 URLTest 组的 now 字段） */
-  async function refreshGroups() {
-    const res = await getProxyGroups();
-    if (res.success && res.data) {
+  async function refreshGroups(): Promise<boolean> {
+    try {
+      const res = await getProxyGroups();
+      if (!res.success || !res.data) {
+        console.warn("静默刷新分组失败:", res.error);
+        return false;
+      }
       const topTags = ["proxy", "auto", "balance"];
       const sorted = [...res.data].sort((a, b) => {
         const indexA = topTags.indexOf(a.tag);
@@ -330,12 +368,18 @@ export const useProxyStore = defineStore("proxy", () => {
         return a.tag.localeCompare(b.tag, "zh-CN");
       });
 
-      // 仅当分组结构变化时才更新（避免不必要的响应式触发）
+      // 仅当分组结构或 now 字段变化时才整体换血——旧实现每 15s 无条件替换
+      // groups 数组，所有分组对象换新身份，侧栏/分组 computed 全量重算，
+      // customGroups 的 RegExp 匹配也随之空跑（300 节点 × N 规则的 CPU 尖峰）。
       const oldTags = groups.value.map(g => g.tag).join(",");
       const newTags = sorted.map(g => g.tag).join(",");
       const structureChanged = oldTags !== newTags;
+      const nowSignature = (arr: typeof sorted) => arr.map(g => `${g.tag}:${g.now ?? ""}`).join("|");
+      const nowChanged = nowSignature(sorted) !== nowSignature(groups.value);
 
-      groups.value = sorted;
+      if (structureChanged || nowChanged) {
+        groups.value = sorted;
+      }
 
       // 同步更新 nodeMap 中的 is_active 状态（基于最新的 now 字段）
       for (const group of sorted) {
@@ -362,20 +406,38 @@ export const useProxyStore = defineStore("proxy", () => {
           }
         }
       }
+      return true;
+    } catch (e) {
+      // 15s 轮询的周期性 unhandled rejection 源头：内核重启/IPC 超时窗口内
+      // 每 15 秒炸一个，且 UI 的 now 字段静默停滞。吞掉并留痕。
+      console.warn("静默刷新分组异常:", e);
+      return false;
     }
   }
 
-  /** 清空代理数据缓存（订阅切换后调用） */
-  function clearCache() {
+  /**
+   * 清空代理数据缓存（订阅导入/刷新/激活后调用），返回清空前已缓存的分组 tag。
+   * 调用方应在 fetchGroups 后对这些 tag 逐个 fetchGroupNodes 补拉——若用户
+   * 正停留在代理页，只清不补会让选中分组的节点列表空白直到重新进页。
+   */
+  function clearCache(): string[] {
+    const cachedTags = [...nodeMap.value.keys()];
     groups.value = [];
     nodeMap.value.clear();
+    return cachedTags;
   }
+
+  // selectNode 序列号：快速连点两个节点时，前一次 selectNode 的
+  // fetchGroupNodes 回拉响应可能晚于后一次的乐观更新 resolve，把 is_active
+  // 短暂闪回旧节点。单调 token 保证只有最后一次的回拉写 Map。
+  let selectNodeToken = 0;
 
   async function selectNode(groupTag: string, nodeTag: string) {
     const group = groups.value.find((g) => g.tag === groupTag);
     if (group && group.type !== "selector") {
       return { success: false, error: "该策略组为自动或非手动选择类型，不支持手动切换节点", code: 400 };
     }
+    const token = ++selectNodeToken;
     const res = await selectGroupNode(groupTag, nodeTag);
     if (res.success) {
       // 乐观更新 groups 中的 now 字段（左侧分组列表的"当前节点"文字）
@@ -399,7 +461,11 @@ export const useProxyStore = defineStore("proxy", () => {
 
       // 异步从后端重新拉取节点，以同步真实的 is_active 状态
       // （避免乐观更新与实际状态不一致的问题）
-      await fetchGroupNodes(groupTag);
+      const ok = await fetchGroupNodes(groupTag);
+      if (!ok || token !== selectNodeToken) {
+        // 过期回拉不覆盖乐观状态（新一次选择已接管该分组的展示）
+        return res;
+      }
     }
     return res;
   }
