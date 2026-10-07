@@ -86,7 +86,7 @@ impl ProbeConfig {
 
 /// 探测调度器
 pub struct ProbeScheduler {
-    config: ProbeConfig,
+    config: RwLock<ProbeConfig>,
     /// 节点表（唯一真相源）
     table: Arc<RwLock<ProbeTable>>,
     /// 常驻探测内核
@@ -95,17 +95,25 @@ pub struct ProbeScheduler {
     port_of: Arc<RwLock<HashMap<String, u16>>>,
     /// 选点器：`auto` 改 selector 后的决策方（可为空——内核不可用时跳过）
     selector: Arc<tokio::sync::Mutex<Option<Arc<super::selector::AutoSelector>>>>,
+    /// 上一次 pin 的内核当前选择：仅当选择**变化**时才 pin_active（立即探测），
+    /// 稳态走 touch_active（不归零到期时间）。无条件 pin 会把当前节点压成
+    /// 1Hz 探测（60 倍于 Active 层间隔）并让每 tick 都拉全量 /proxies。
+    prev_pinned: tokio::sync::Mutex<Option<String>>,
+    /// 调度循环是否已启动（ensure_loop 幂等哨兵）
+    loop_started: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
 }
 
 impl ProbeScheduler {
     pub fn new(config: ProbeConfig) -> Self {
         Self {
-            config,
+            config: RwLock::new(config),
             table: Arc::new(RwLock::new(ProbeTable::new())),
             core: Arc::new(TestCoreManager::new()),
             port_of: Arc::new(RwLock::new(HashMap::new())),
             selector: Arc::new(tokio::sync::Mutex::new(None)),
+            prev_pinned: tokio::sync::Mutex::new(None),
+            loop_started: Arc::new(AtomicBool::new(false)),
             stopped: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -115,6 +123,32 @@ impl ProbeScheduler {
         *self.selector.lock().await = Some(sel);
     }
 
+    /// 选点器是否已挂载（探测管线补建判断用）
+    pub async fn has_selector(&self) -> bool {
+        self.selector.lock().await.is_some()
+    }
+
+    /// 选点器句柄（守卫创建/挂起控制用；未挂载返回 None）
+    pub async fn selector_arc(&self) -> Option<Arc<super::selector::AutoSelector>> {
+        self.selector.lock().await.clone()
+    }
+
+    /// 用户手选保护：仅当手选组是被控组（auto）时记录 pin
+    pub async fn notify_user_selection(&self, group_tag: &str, node_tag: &str) {
+        if let Some(sel) = self.selector.lock().await.clone() {
+            if sel.config().await.group_tag == group_tag {
+                sel.notify_user_selection(node_tag).await;
+            }
+        }
+    }
+
+    /// 挂起/恢复自动切换与守卫（批量测速 selector 轮换期间使用）
+    pub async fn set_suspended(&self, on: bool) {
+        if let Some(sel) = self.selector.lock().await.clone() {
+            sel.set_suspended(on);
+        }
+    }
+
     /// 执行一轮选点（内部调用；选点器未挂载时静默跳过）
     ///
     /// 选点失败绝不影响代理可用性：auto 此刻仍持有内核恢复的上次选择，
@@ -122,10 +156,23 @@ impl ProbeScheduler {
     pub async fn run_selection(&self) -> Option<super::selector::Decision> {
         let sel = self.selector.lock().await.clone()?;
         let d = sel.run_once().await;
-        // 把内核当前使用的节点 pin 住：它必须以 Active 节奏（60s、不退避）
-        // 被探测——这是故障转移信号的唯一来源（探测面看不到用户流量断开）。
-        if let Some(cur) = sel.current_selection().await {
-            self.table.write().await.pin_active(&cur, now_ms());
+        if sel.is_suspended() {
+            // 批量测速轮换期间不 pin：轮换中的临时选择不代表用户真实出口
+            return Some(d);
+        }
+        // 内核当前使用的节点必须以 Active 层节奏（60s、不退避）被探测——
+        // 这是故障转移信号的唯一来源（探测面看不到用户流量断开）。
+        // 用 run_once 已观测到的选择，避免每 tick 重复拉全量 /proxies。
+        if let Some(cur) = sel.last_seen_current().await {
+            let mut prev = self.prev_pinned.lock().await;
+            if prev.as_deref() != Some(cur.as_str()) {
+                // 选择变化（含首次观测/切换/手选）：立即探测一次新选择
+                self.table.write().await.pin_active(&cur, now_ms());
+                *prev = Some(cur);
+            } else {
+                // 稳态：仅确保 Active 层（失败不退避），不归零到期时间
+                self.table.write().await.touch_active(&cur);
+            }
         }
         Some(d)
     }
@@ -135,11 +182,27 @@ impl ProbeScheduler {
         self.table.clone()
     }
 
-    pub fn config(&self) -> &ProbeConfig {
-        &self.config
+    pub async fn config(&self) -> ProbeConfig {
+        self.config.read().await.clone()
+    }
+
+    /// 更新调度参数（url / Standby 间隔等，来自「分组测速设置」）
+    ///
+    /// 供探测管线（补）建时把用户设置注入：此前 `probe_config()` 是死代码，
+    /// 用户对 auto 组配置的 interval/tolerance/url 对调度与选点完全无效。
+    pub async fn update_config(&self, cfg: ProbeConfig) {
+        let intervals = cfg.tier_intervals();
+        *self.config.write().await = cfg;
+        self.table.write().await.set_intervals(intervals);
     }
 
     /// 用订阅节点集重设表并确保常驻内核就绪
+    ///
+    /// **顺序敏感（原子性）**：先 `ensure_running` 拉起常驻内核，成功后才
+    /// `reset_to` 更新表与端口映射。旧顺序（先 reset_to 后 ensure_running）
+    /// 在拉起失败时提前返回——表已是新节点集而 port_of 仍是旧映射，后续
+    /// 探测把全部新节点按「端口缺失」记为 Unreachable 并打入指数退避，
+    /// 候选池长期缩水。
     ///
     /// 节点集未变时 `ensure_running` 零重启（指纹命中直接返回既有基址）。
     /// `restore_history` 为 true 时从 `stats.dat` 回填历史延迟（仅首次启动，
@@ -164,9 +227,16 @@ impl ProbeScheduler {
         }
 
         let tags: Vec<String> = nodes.iter().map(|n| n.tag.clone()).collect();
+
+        // 常驻内核（未变化则复用，零重启）。失败时表/端口映射保持原状，
+        // 下次 refresh 重试即可，不会污染既有探测状态。
+        self.core
+            .ensure_running(&nodes, PROBE_PLANE_PORT_BASE)
+            .await?;
+
         {
             let mut t = self.table.write().await;
-            t.set_intervals(self.config.tier_intervals());
+            t.set_intervals(self.config.read().await.tier_intervals());
             t.reset_to(&tags, now_ms());
             // 回填持久化历史：重启后不必把 370 个节点全部重探一遍。
             // 只在「表刚建立」时回填（订阅刷新时表已保留存量状态，
@@ -178,18 +248,15 @@ impl ProbeScheduler {
                     t.restore_from(
                         &list,
                         now_ms(),
-                        self.config.fresh_ms * 10, // 历史宽限：10×新鲜度
+                        self.config.read().await.fresh_ms * 10, // 历史宽限：10×新鲜度
                     );
                     log::info!("[probe] 已回填 {} 条历史探测记录", list.len());
                 }
             }
         }
-
-        // 常驻内核（未变化则复用，零重启）
-        self.core
-            .ensure_running(&nodes, PROBE_PLANE_PORT_BASE)
-            .await?;
         *self.port_of.write().await = ports;
+        // 节点集变化后旧 pin 记录失效（tag 可能已消失）
+        *self.prev_pinned.lock().await = None;
 
         // 选点器成员同步：auto 组成员即全量有效节点。
         // 地区组 / 自定义组是它的子集，选点器按各自 tag 另建实例即可。
@@ -201,7 +268,7 @@ impl ProbeScheduler {
             .table
             .read()
             .await
-            .health_summary(now_ms(), self.config.fresh_ms);
+            .health_summary(now_ms(), self.config.read().await.fresh_ms);
         info!(
             "[probe] 探测面就绪: {} 节点（健康 {}），端口段 {}",
             total,
@@ -242,25 +309,30 @@ impl ProbeScheduler {
         let now = now_ms();
         let due: Vec<String> = {
             let mut t = self.table.write().await;
-            t.take_due(now, self.config.max_per_round)
+            t.take_due(now, self.config.read().await.max_per_round)
         };
         if due.is_empty() {
             return 0;
         }
 
         let ports = self.port_of.read().await.clone();
+        let (url, timeout_ms) = {
+            let c = self.config.read().await;
+            (c.url.clone(), c.timeout_ms)
+        };
         let mut tasks = Vec::with_capacity(due.len());
         for tag in due {
             let Some(port) = ports.get(&tag).copied() else {
-                // 端口缺失（订阅竞态）：记不可达，交由退避消化
+                // 端口缺失（订阅竞态）：作废延迟（不退避——refresh 失败的
+                // 旧路径会在此把新节点全部打入指数退避，候选池长期缩水）
                 let mut t = self.table.write().await;
                 if let Some(n) = t.get_mut(&tag) {
-                    n.record_failure(FailureClass::Unreachable, now_ms());
+                    n.record_manual_failure(now_ms());
                 }
                 continue;
             };
-            let url = self.config.url.clone();
-            let timeout = Duration::from_millis(self.config.timeout_ms);
+            let timeout = Duration::from_millis(timeout_ms);
+            let url = url.clone();
             tasks.push(tokio::spawn(async move {
                 let out = probe_one(port, &url, timeout).await;
                 (tag, out)
@@ -268,22 +340,30 @@ impl ProbeScheduler {
         }
         drop(ports);
 
-        let mut probed = 0usize;
+        // 先在锁外 join 全部结果，再短暂持锁一次性回写。
+        // 旧实现持写锁跨 await（最长一个探测超时 5s），期间 guard/selector
+        // 的表访问全部排队——恰在「当前节点失效探测吃满超时」时锁被持最久，
+        // 故障转移检测被拖慢。
+        let mut results = Vec::with_capacity(tasks.len());
+        for j in tasks {
+            if let Ok(r) = j.await {
+                results.push(r);
+            }
+        }
+
+        let probed = results.len();
         let mut touched: Vec<String> = Vec::new();
-        {
+        if !results.is_empty() {
             let mut t = self.table.write().await;
-            for j in tasks {
-                if let Ok((tag, outcome)) = j.await {
-                    let now = now_ms();
-                    if let Some(n) = t.get_mut(&tag) {
-                        match outcome {
-                            ProbeOutcome::Success(rtt) => n.record_success(rtt, now),
-                            ProbeOutcome::Failure(c) => n.record_failure(c, now),
-                        }
+            for (tag, outcome) in results {
+                let now = now_ms();
+                if let Some(n) = t.get_mut(&tag) {
+                    match outcome {
+                        ProbeOutcome::Success(rtt) => n.record_success(rtt, now),
+                        ProbeOutcome::Failure(c) => n.record_failure(c, now),
                     }
-                    touched.push(tag);
-                    probed += 1;
                 }
+                touched.push(tag);
             }
         }
         // 落盘本轮变化：重启后不必把 370 节点全部重探（只写变化的少数行）
@@ -308,7 +388,7 @@ impl ProbeScheduler {
     /// 顺序有意义——先有新数据，选点才有依据。
     pub fn spawn_loop(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            let tick = Duration::from_millis(self.config.tick_ms);
+            let tick = Duration::from_millis(self.config.read().await.tick_ms);
             while !self.stopped.load(Ordering::Relaxed) {
                 let n = self.run_once().await;
                 if n > 0 {
@@ -320,6 +400,17 @@ impl ProbeScheduler {
             }
             info!("[probe] 调度循环退出");
         })
+    }
+
+    /// 幂等启动调度循环（探测管线补建用）
+    ///
+    /// 启动时 refresh 失败会导致循环/选点器/守卫从未创建，而后续订阅刷新
+    /// 只补表不补循环——自动切换整场静默失效。ensure_loop 以原子哨兵保证
+    /// 任意路径（启动、订阅刷新、管线补建）都可安全调用。
+    pub fn ensure_loop(self: &Arc<Self>) {
+        if !self.loop_started.swap(true, Ordering::SeqCst) {
+            self.clone().spawn_loop();
+        }
     }
 
     /// 停止调度并回收常驻内核

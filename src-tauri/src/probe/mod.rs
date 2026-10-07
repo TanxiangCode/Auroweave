@@ -41,5 +41,92 @@ pub use scheduler::ProbeScheduler;
 pub use selector::{AutoSelector, Decision, SelectorConfig};
 pub use table::{AdaptiveTimeout, FailureClass, NodeProbe, ProbeTable, ProbeTier};
 
+use tauri::Manager;
+
 /// 探测结果事件名（前端实时刷新延迟列表）
 pub const PROBE_PROGRESS_EVENT: &str = "probe-progress";
+
+/// 健康守卫句柄槽（managed state）：Exit 停止、ensure_pipeline 补建
+#[derive(Default)]
+pub struct GuardSlot(pub std::sync::Mutex<Option<std::sync::Arc<ActiveHealthGuard>>>);
+
+/// 从「分组测速设置」推导探测调度与选点参数
+///
+/// `ConfigBuilder::probe_config()` 曾是死代码——GroupEditModal 保存的
+/// interval/tolerance/url 对探测面与选点器完全无效（UI 有入口、后端不消费）。
+/// 此处为唯一消费点：interval → 探测面 Standby 间隔；tolerance → 选点增益
+/// 阈值（语义等价：「差多少才值得动」）；url → 探测目标。
+pub fn pipeline_configs_from_settings(
+    settings: &crate::commands::settings::AppSettings,
+) -> (crate::probe::scheduler::ProbeConfig, crate::probe::selector::SelectorConfig) {
+    let mut probe_cfg = crate::probe::scheduler::ProbeConfig::default();
+    let mut sel_cfg = crate::probe::selector::SelectorConfig::default();
+    if let Some(cfg) = settings.group_configs.get("auto") {
+        if let Some(secs) = cfg.interval.filter(|s| *s > 0) {
+            probe_cfg = probe_cfg.with_standby_interval_ms((secs.min(3600) * 1000) as i64);
+        }
+        if let Some(url) = cfg.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+            probe_cfg.url = url.to_string();
+        }
+        if let Some(tol) = cfg.tolerance {
+            sel_cfg.min_gain_ms = tol.clamp(1, 1000) as u16;
+        }
+    }
+    (probe_cfg, sel_cfg)
+}
+
+/// 确保探测管线（表 refresh → 选点器 → 调度循环 → 健康守卫）完整就绪
+///
+/// **幂等**：已就绪的组件只做必要的 refresh/成员同步，缺失的组件按序补建。
+/// 启动路径与订阅刷新路径共用。旧实现在「启动时 refresh 失败」后循环、
+/// 选点器与守卫永不创建，而后续订阅刷新只调 refresh 补表——自动切换
+/// 整场静默失效直到应用重启。
+pub async fn ensure_pipeline(
+    app: &tauri::AppHandle,
+    restore_history: bool,
+) -> Result<(), crate::error::AppError> {
+    let nodes = crate::commands::subscription::collect_active_outbounds()?;
+    if nodes.is_empty() {
+        log::info!("[probe] 暂无节点，跳过探测管线");
+        return Ok(());
+    }
+    let probe = app.state::<std::sync::Arc<ProbeScheduler>>().inner().clone();
+    let settings = crate::commands::settings::settings_get_internal(app);
+    let (probe_cfg, sel_cfg) = pipeline_configs_from_settings(&settings);
+
+    probe.update_config(probe_cfg).await;
+    probe.refresh(nodes, restore_history).await?;
+
+    if probe.has_selector().await {
+        // 已挂载：同步选点参数（tolerance 变化即时生效）；成员 refresh 内已同步
+        if let Some(sel) = probe.selector_arc().await {
+            sel.update_config(sel_cfg).await;
+        }
+        probe.ensure_loop();
+        return Ok(());
+    }
+
+    // 选点器缺位：auto 已是 selector，「选谁」由 AutoSelector 依据节点表经
+    // ClashAPI 下发。此时 auto 已持有内核从 cache 恢复的上次选择，
+    // 即「网络先可用，优选后收敛」。
+    let sel = std::sync::Arc::new(AutoSelector::new(sel_cfg, probe.table()));
+    probe.attach_selector(sel.clone()).await;
+    probe.ensure_loop();
+
+    // 健康守卫：故障转移的主检测器。每 1s 测一次**主实例**当前节点（用户
+    // 真实路径），连续 2 次失败即切换。内核做不到这件事——urltest 只在
+    // interval 定时点重测，而 370 节点下缩短 interval 会产生 74 req/s 的
+    // 探测洪峰（实测 10 成员 interval=5s 即 10 req/s）。
+    let slot = app.state::<GuardSlot>();
+    let mut g = slot.0.lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_none() {
+        let guard = std::sync::Arc::new(ActiveHealthGuard::new(
+            HealthGuardConfig::default(),
+            probe.table(),
+            sel,
+        ));
+        guard.clone().spawn_loop();
+        *g = Some(guard);
+    }
+    Ok(())
+}

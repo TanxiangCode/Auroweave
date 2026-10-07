@@ -96,10 +96,25 @@ pub async fn proxy_get_group_nodes(group_tag: String) -> ApiResponse<Vec<ProxyNo
 
 /// 切换分组当前节点
 #[tauri::command]
-pub async fn proxy_select_node(group_tag: String, node_tag: String) -> ApiResponse<()> {
+pub async fn proxy_select_node(
+    app_handle: tauri::AppHandle,
+    group_tag: String,
+    node_tag: String,
+) -> ApiResponse<()> {
     let client = ClashApiClient::default();
     match client.select_node(&group_tag, &node_tag).await {
-        Ok(_) => ApiResponse::ok(()),
+        Ok(()) => {
+            // 手选保护：用户显式选择必须通知选点器记录 pin，否则 AutoSelector
+            // 会在 1~2 个探测 tick 内把「比最优慢/未探测」的手选节点覆盖掉。
+            // 仅 auto（被控组）需要——其他 selector 组本就无自动切换。
+            if let Some(sch) = app_handle
+                .try_state::<std::sync::Arc<crate::probe::scheduler::ProbeScheduler>>()
+                .map(|s| s.inner().clone())
+            {
+                sch.notify_user_selection(&group_tag, &node_tag).await;
+            }
+            ApiResponse::ok(())
+        }
         Err(e) => ApiResponse::err(e, 500),
     }
 }

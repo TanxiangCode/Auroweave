@@ -40,7 +40,7 @@
 /// （约 2s）才判定失效——既过滤抖动，又远快于内核的 180s。
 use super::selector::{AutoSelector, Decision};
 use super::table::{AdaptiveTimeout, FailureClass, ProbeTable};
-use crate::core::clash_api::ClashApiClient;
+use crate::core::clash_api::{ClashApiClient, DelayTestError};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -129,6 +129,9 @@ pub struct ActiveHealthGuard {
     adaptive: AdaptiveTimeout,
     fails: AtomicU32,
     stopped: AtomicBool,
+    /// 「无健康候选」告警去重：全池皆坏时每秒一条 error 日志纯属刷屏，
+    /// 只在状态变化（进入/离开该状态）时记录
+    no_candidate_logged: AtomicBool,
 }
 
 impl ActiveHealthGuard {
@@ -148,6 +151,7 @@ impl ActiveHealthGuard {
             adaptive,
             fails: AtomicU32::new(0),
             stopped: AtomicBool::new(false),
+            no_candidate_logged: AtomicBool::new(false),
         }
     }
 
@@ -168,6 +172,11 @@ impl ActiveHealthGuard {
 
     /// 执行一轮检查
     pub async fn run_once(&self) -> GuardOutcome {
+        // 批量测速 selector 轮换期间挂起：轮换中的临时选择不代表用户真实出口，
+        // 对它做健康检查会把坏节点记进表、甚至触发伪故障转移
+        if self.selector.is_suspended() {
+            return GuardOutcome::Skipped;
+        }
         // 1. 问内核当前用的是谁
         let Some(current) = self.selector.current_selection().await else {
             return GuardOutcome::Skipped;
@@ -191,9 +200,14 @@ impl ActiveHealthGuard {
         let timeout = self
             .adaptive
             .timeout_ms_for_with(node_snapshot.as_ref(), samples.as_deref());
-        match self.client.get_node_delay(&current, &self.cfg.url, timeout).await {
+        match self
+            .client
+            .get_node_delay_typed(&current, &self.cfg.url, timeout)
+            .await
+        {
             Ok(rtt) => {
                 self.fails.store(0, Ordering::Relaxed);
+                self.no_candidate_logged.store(false, Ordering::Relaxed);
                 // 更新全局 EWMA 先验：让「从未探测过的新节点」也能拿到
                 // 合理的初始超时，而非一律用兜底值
                 self.adaptive.observe(rtt);
@@ -207,7 +221,15 @@ impl ActiveHealthGuard {
                     rtt_ms: rtt,
                 }
             }
-            Err(_) => {
+            Err(DelayTestError::Transport(msg)) => {
+                // ClashAPI/内核本身不可达（重启窗口、端口变更、本机网络栈故障）：
+                // 不计失败、不写表——把「内核不在」误标成「节点死了」会在内核
+                // 恢复前的窗口内触发伪 emergency 切换
+                debug_assert!(!msg.is_empty());
+                self.fails.store(0, Ordering::Relaxed);
+                GuardOutcome::Skipped
+            }
+            Err(DelayTestError::NodeFailure { status, .. }) => {
                 let n = self.fails.fetch_add(1, Ordering::Relaxed) + 1;
                 if n < self.cfg.fail_threshold.max(1) {
                     return GuardOutcome::Suspect {
@@ -215,14 +237,22 @@ impl ActiveHealthGuard {
                         fails: n,
                     };
                 }
-                // 3. 确认失效：标记后交给选点器做 emergency 切换
+                // 3. 确认失效：标记后交给选点器做 emergency 切换。
+                //    失败分类按 HTTP 状态映射（504=超时 / 503=不可达），
+                //    退避权重随之区分「慢」与「下线」
+                let class = match status {
+                    Some(504) => FailureClass::Timeout,
+                    Some(503) => FailureClass::Unreachable,
+                    _ => FailureClass::Unknown,
+                };
                 if let Some(node) = self.table.write().await.get_mut(&current) {
-                    node.record_failure(FailureClass::Unknown, now_ms());
+                    node.record_failure(class, now_ms());
                 }
                 match self.selector.run_once().await {
                     Decision::Switch { to, .. } => {
                         // 复位计数，给新节点完整的观察窗口（避免全池皆坏时疯狂抖动）
                         self.fails.store(0, Ordering::Relaxed);
+                        self.no_candidate_logged.store(false, Ordering::Relaxed);
                         log::warn!(
                             "[guard] 故障转移: {} -> {}（连续 {} 次探测失败）",
                             current,
@@ -232,10 +262,13 @@ impl ActiveHealthGuard {
                         GuardOutcome::Failover { from: current, to }
                     }
                     _ => {
-                        log::error!(
-                            "[guard] 节点 {} 已失效但无健康候选，保持当前（网络不可用）",
-                            current
-                        );
+                        // 全池皆坏：只在进入该状态时记一次 error（每秒一条纯属刷屏）
+                        if !self.no_candidate_logged.swap(true, Ordering::Relaxed) {
+                            log::error!(
+                                "[guard] 节点 {} 已失效但无健康候选，保持当前（网络不可用）",
+                                current
+                            );
+                        }
                         GuardOutcome::NoCandidate { node: current }
                     }
                 }
@@ -243,7 +276,6 @@ impl ActiveHealthGuard {
         }
     }
 
-    /// 后台常驻循环
     /// 后台常驻循环
     pub fn spawn_loop(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {

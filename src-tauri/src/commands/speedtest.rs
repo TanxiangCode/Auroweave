@@ -244,6 +244,9 @@ pub async fn speedtest_run_latency(
     //
     // 同时把本批结果灌回探测表：用户手动点「测延迟」是一次高意图全量测量，
     // 不应让这些结果只停留在 speedtest_history 而与调度器状态脱节。
+    // 失败结果用 record_manual_failure（不进退避）：主实例拥塞/瞬态下的一次
+    // 失败不代表节点真死，record_failure 的指数退避会让健康节点长期缺席
+    // 自动切换的候选池。
     let probe_state: Option<std::sync::Arc<crate::probe::scheduler::ProbeScheduler>> =
         app_handle.try_state::<std::sync::Arc<crate::probe::scheduler::ProbeScheduler>>().map(|s| s.inner().clone());
     if let Some(sch) = probe_state {
@@ -260,10 +263,7 @@ pub async fn speedtest_run_latency(
                     if d > 0 {
                         n.record_success(d, now);
                     } else {
-                        n.record_failure(
-                            crate::probe::table::FailureClass::Timeout,
-                            now,
-                        );
+                        n.record_manual_failure(now);
                     }
                 }
             }
@@ -585,6 +585,18 @@ async fn run_unified_latency_test(
     results
 }
 
+/// 测速的 selector 降级路径会临时切换主实例出站组——期间必须挂起
+/// AutoSelector 与健康守卫：否则自动优选会把正在测的节点切走（测速结果
+/// 张冠李戴），守卫还会对临时切换的坏节点触发伪故障转移。
+async fn set_probe_suspended(app: &AppHandle, on: bool) {
+    if let Some(sch) = app
+        .try_state::<std::sync::Arc<crate::probe::scheduler::ProbeScheduler>>()
+        .map(|s| s.inner().clone())
+    {
+        sch.set_suspended(on).await;
+    }
+}
+
 /// 单节点吞吐量测速（test-core 零打扰路径；订阅池未命中降级 selector 切换）
 #[tauri::command]
 pub async fn speedtest_run_single(
@@ -652,6 +664,8 @@ pub async fn speedtest_run_single(
     // 吞吐测速经本地 mixed 端口发起，流量走 selector 当前选中节点。
     // 单节点测速必须先把所在 selector 组切换到目标节点，否则测的是
     // 用户当前选中的其他节点（历史缺陷：测速结果张冠李戴）。
+    // 全程挂起自动切换/守卫：测速结束（含提前失败）必须恢复。
+    set_probe_suspended(&app_handle, true).await;
     let client = ClashApiClient::default();
     let mut restored: Option<(String, String)> = None; // (group_tag, original_now)
     if let Ok(proxies) = client.get_proxies().await {
@@ -666,6 +680,7 @@ pub async fn speedtest_run_single(
                 let original_now = g_val.get("now").and_then(|n| n.as_str()).unwrap_or("").to_string();
                 if original_now != node_tag {
                     if let Err(e) = client.select_node(g_tag, &node_tag).await {
+                        set_probe_suspended(&app_handle, false).await;
                         return Ok(ApiResponse::err(format!("无法切换到目标节点进行测速: {}", e), 500));
                     }
                     restored = Some((g_tag.clone(), original_now));
@@ -684,14 +699,19 @@ pub async fn speedtest_run_single(
         crate::core::stats_db::add_speedtest_record(&node_tag, res.download_bps, res.upload_bps, None);
     }
 
-    // 还原用户原选中节点
+    // 还原用户原选中节点（失败重试一次：停留在被测节点比还原失败更糟）
     if let Some((g_tag, original_now)) = restored {
         if !original_now.is_empty() {
             if let Err(e) = client.select_node(&g_tag, &original_now).await {
-                log::warn!("[speedtest] 还原节点选择失败: {}", e);
+                log::warn!("[speedtest] 还原节点选择失败（重试一次）: {}", e);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if let Err(e2) = client.select_node(&g_tag, &original_now).await {
+                    log::error!("[speedtest] 还原节点选择两次失败，用户可能停留在被测节点: {}", e2);
+                }
             }
         }
     }
+    set_probe_suspended(&app_handle, false).await;
 
     match result {
         Ok(res) => Ok(ApiResponse::ok(res)),

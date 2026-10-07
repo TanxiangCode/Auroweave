@@ -11,9 +11,9 @@ use crate::core::clash_api::ClashApiClient;
 use crate::core::test_core::{plan_batches, TestCoreManager, DEFAULT_PORT_BASE, TEST_CORE_BATCH_SIZE};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 use tokio::sync::mpsc;
-use log::{info, warn};
+use log::{error, info, warn};
 
 pub struct SpeedTestScheduler {
     cancel_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
@@ -240,6 +240,10 @@ fn persist_one(rec: (String, ThroughputResult)) {
 }
 
 /// selector 轮换降级路径（v1 语义：切组 → 测速 → 还原）
+///
+/// 轮换期间挂起 AutoSelector 与健康守卫（`set_probe_suspended`）：否则
+/// 自动优选会在驻留期过后把正在测的节点切回最优（3 秒测速实际走的是别的
+/// 节点，结果张冠李戴），守卫每秒测轮换中的坏节点还会触发伪故障转移。
 async fn run_selector_loop(
     app: &tauri::AppHandle,
     clash_client: &ClashApiClient,
@@ -253,6 +257,13 @@ async fn run_selector_loop(
     cache: &Arc<Mutex<HashMap<String, ThroughputResult>>>,
     parallel_updown: bool,
 ) {
+    // 挂起自动切换与守卫（测速结束/取消后必须恢复）
+    if let Some(sch) = app
+        .try_state::<std::sync::Arc<crate::probe::scheduler::ProbeScheduler>>()
+        .map(|s| s.inner().clone())
+    {
+        sch.set_suspended(true).await;
+    }
     let original_now: Option<String> = clash_client.get_proxies().await.ok()
         .and_then(|json| json.get("proxies")?.get(&group_tag)?.get("now")?.as_str().map(|s| s.to_string()));
     let original_now = original_now.filter(|s| !s.is_empty());
@@ -311,11 +322,21 @@ async fn run_selector_loop(
         );
     }
 
-    // 还原用户原选中节点
+    // 还原用户原选中节点（失败重试一次；还原失败会让用户停留在最后被测节点）
     if let Some(orig) = original_now {
         if let Err(e) = clash_client.select_node(group_tag, &orig).await {
-            warn!("批量测速后还原节点选择失败: {}", e);
+            warn!("批量测速后还原节点选择失败（重试一次）: {}", e);
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            if let Err(e2) = clash_client.select_node(group_tag, &orig).await {
+                error!("批量测速后还原节点选择两次失败，用户可能停留在最后被测节点: {}", e2);
+            }
         }
+    }
+    if let Some(sch) = app
+        .try_state::<std::sync::Arc<crate::probe::scheduler::ProbeScheduler>>()
+        .map(|s| s.inner().clone())
+    {
+        sch.set_suspended(false).await;
     }
 }
 

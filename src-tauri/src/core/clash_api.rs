@@ -47,18 +47,46 @@ pub fn core_get_clash_secret() -> ApiResponse<String> {
 
 pub struct ClashApiClient {
     client: Client,
-    base_url: String,
+    /// 显式指定的 base URL（测试注入受控内核实例时使用）。
+    /// None = 每次请求按当前设置端口动态构造——selector/guard 长期持有
+    /// 客户端，若烘焙 base_url，用户改 clash_api_port 后请求会永久指向
+    /// 旧端口（自动切换/健康守卫静默停摆直到应用重启）。
+    base_override: Option<String>,
 }
 
 /// /proxies 全量快照（1s TTL；select_node 写后清除保证读到最新 now）
 static PROXIES_SNAPSHOT: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, Value)>>> =
     std::sync::OnceLock::new();
 
+/// 延迟测试失败的分类（健康守卫据此区分「内核不可达」与「节点失败」）
+///
+/// 二者后果截然不同：节点失败要记表、累计阈值、触发故障转移；而 ClashAPI
+/// 本身不可达（内核重启窗口/端口变更/本机网络栈故障）时写表会把「内核
+/// 不在」误标成「节点死了」，内核恢复前的窗口内触发伪 emergency 切换。
+#[derive(Debug, Clone)]
+pub enum DelayTestError {
+    /// 请求本身失败（连接拒绝/超时）——ClashAPI 不可达，本轮应跳过
+    Transport(String),
+    /// 内核已应答但节点测量失败——真实的节点失败，携带 HTTP 状态码
+    NodeFailure { status: Option<u16>, message: String },
+}
+
+impl DelayTestError {
+    /// 兼容既有 AppError 消费方（is_transient_delay_error 等字符串判据）
+    pub fn to_app_error(&self) -> AppError {
+        match self {
+            DelayTestError::Transport(m) => AppError::Network(format!("延迟测试请求失败: {}", m)),
+            DelayTestError::NodeFailure { status, message } => AppError::Network(format!(
+                "延迟测试失败: HTTP {} {}",
+                status.map(|s| s.to_string()).unwrap_or_else(|| "?".into()),
+                message
+            )),
+        }
+    }
+}
+
 impl ClashApiClient {
     pub fn new(base_url: Option<String>) -> Self {
-        let port = get_clash_api_port();
-        let base = base_url.unwrap_or_else(|| format!("http://127.0.0.1:{}", port));
-
         // 所有请求默认携带 Authorization: Bearer <secret>
         let mut headers = HeaderMap::new();
         let secret = get_clash_api_secret().to_string();
@@ -76,8 +104,15 @@ impl ClashApiClient {
 
         Self {
             client,
-            base_url: base,
+            base_override: base_url,
         }
+    }
+
+    /// 当前请求的 base URL：显式注入优先，否则按实时端口构造
+    fn base_url(&self) -> String {
+        self.base_override
+            .clone()
+            .unwrap_or_else(|| format!("http://127.0.0.1:{}", get_clash_api_port()))
     }
 
     /// 获取所有代理分组与节点
@@ -97,7 +132,7 @@ impl ClashApiClient {
             }
         }
 
-        let url = format!("{}/proxies", self.base_url);
+        let url = format!("{}/proxies", self.base_url());
         let resp = self.client.get(&url)
             .send().await
             .map_err(|e| AppError::Network(format!("ClashAPI 请求失败: {}", e)))?;
@@ -122,42 +157,71 @@ impl ClashApiClient {
         *guard = None;
     }
 
-    /// 获取单节点延迟。
-    /// sing-box 失败路径：504 超时 / 503 不可达 / 404 tag 不存在（body 携带 message），
-    /// 先检查状态码再把服务端真实错误带回上层。
-    pub async fn get_node_delay(&self, node_tag: &str, test_url: &str, timeout_ms: u64) -> Result<u16, AppError> {
+    /// 获取单节点延迟（分型错误版）。
+    ///
+    /// - 请求本身失败（连接拒绝/超时）→ `DelayTestError::Transport`：
+    ///   ClashAPI/内核不可达，调用方应跳过本轮而非记节点失败
+    /// - 内核应答但测量失败 → `DelayTestError::NodeFailure`：
+    ///   504 超时 / 503 不可达 / 404 tag 不存在（body 携带 message）
+    pub async fn get_node_delay_typed(
+        &self,
+        node_tag: &str,
+        test_url: &str,
+        timeout_ms: u64,
+    ) -> Result<u16, DelayTestError> {
         let encoded_tag = urlencoding::encode(node_tag);
         let encoded_url = urlencoding::encode(test_url);
         let url = format!(
             "{}/proxies/{}/delay?timeout={}&url={}",
-            self.base_url, encoded_tag, timeout_ms, encoded_url
+            self.base_url(), encoded_tag, timeout_ms, encoded_url
         );
 
         let resp = self.client.get(&url)
             .timeout(Duration::from_millis(timeout_ms + 5000))
             .send()
             .await
-            .map_err(|e| AppError::Network(format!("延迟测试请求失败: {}", e)))?;
+            .map_err(|e| DelayTestError::Transport(e.to_string()))?;
 
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         if status.as_u16() == 404 {
-            return Err(AppError::Network(format!("节点 [{}] 不存在（tag 编码错误或配置未加载）", node_tag)));
+            return Err(DelayTestError::NodeFailure {
+                status: Some(404),
+                message: format!("节点 [{}] 不存在（tag 编码错误或配置未加载）", node_tag),
+            });
         }
         if !status.is_success() {
             let msg = serde_json::from_str::<Value>(&body).ok()
                 .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(|s| s.to_string()))
                 .unwrap_or(body.clone());
-            return Err(AppError::Network(format!("延迟测试失败: HTTP {} {}", status, msg)));
+            return Err(DelayTestError::NodeFailure {
+                status: Some(status.as_u16()),
+                message: msg,
+            });
         }
         let val: Value = serde_json::from_str(&body)
-            .map_err(|e| AppError::Network(format!("解析延迟测试 JSON 失败: {}", e)))?;
+            .map_err(|e| DelayTestError::NodeFailure {
+                status: Some(status.as_u16()),
+                message: format!("解析延迟测试 JSON 失败: {}", e),
+            })?;
 
         if let Some(delay) = val.get("delay").and_then(|d| d.as_u64()) {
             Ok(delay as u16)
         } else {
-            Err(AppError::Network("测速超时或节点不可达".to_string()))
+            Err(DelayTestError::NodeFailure {
+                status: Some(status.as_u16()),
+                message: "测速超时或节点不可达".to_string(),
+            })
         }
+    }
+
+    /// 获取单节点延迟。
+    /// sing-box 失败路径：504 超时 / 503 不可达 / 404 tag 不存在（body 携带 message），
+    /// 先检查状态码再把服务端真实错误带回上层。
+    pub async fn get_node_delay(&self, node_tag: &str, test_url: &str, timeout_ms: u64) -> Result<u16, AppError> {
+        self.get_node_delay_typed(node_tag, test_url, timeout_ms)
+            .await
+            .map_err(|e| e.to_app_error())
     }
 
     /// 触发 URLTest 组的延迟测试。
@@ -169,7 +233,7 @@ impl ClashApiClient {
         let encoded_url = urlencoding::encode(test_url);
         let url = format!(
             "{}/proxies/{}/delay?timeout={}&url={}",
-            self.base_url, encoded_tag, timeout_ms, encoded_url
+            self.base_url(), encoded_tag, timeout_ms, encoded_url
         );
 
         let resp = self.client.get(&url)
@@ -195,7 +259,7 @@ impl ClashApiClient {
 
     /// 切换 Selector 当前节点
     pub async fn select_node(&self, group_tag: &str, node_tag: &str) -> Result<(), AppError> {
-        let url = format!("{}/proxies/{}", self.base_url, urlencoding::encode(group_tag));
+        let url = format!("{}/proxies/{}", self.base_url(), urlencoding::encode(group_tag));
         let body = serde_json::json!({ "name": node_tag });
 
         let resp = self.client.put(&url).json(&body).send().await
@@ -218,7 +282,7 @@ impl ClashApiClient {
 
     /// 获取当前配置
     pub async fn get_configs(&self) -> Result<serde_json::Value, AppError> {
-        let url = format!("{}/configs", self.base_url);
+        let url = format!("{}/configs", self.base_url());
         let resp = self.client.get(&url).send().await
             .map_err(|e| AppError::Network(format!("获取配置失败: {}", e)))?;
 
@@ -235,7 +299,7 @@ impl ClashApiClient {
     /// （大小写不敏感，sing-box 用 EqualFold 匹配），不一致视为热切换失败，
     /// 让调用方走自愈重启路径而不是拿到假成功。
     pub async fn patch_configs(&self, body: serde_json::Value) -> Result<(), AppError> {
-        let url = format!("{}/configs", self.base_url);
+        let url = format!("{}/configs", self.base_url());
         let resp = self.client.patch(&url).json(&body).send().await
             .map_err(|e| AppError::Network(format!("更新配置请求失败: {}", e)))?;
 
@@ -269,7 +333,7 @@ impl ClashApiClient {
     /// 关闭单条活跃连接
 
     pub async fn close_connection(&self, id: &str) -> Result<(), AppError> {
-        let url = format!("{}/connections/{}", self.base_url, urlencoding::encode(id));
+        let url = format!("{}/connections/{}", self.base_url(), urlencoding::encode(id));
         let resp = self.client.delete(&url).send().await
             .map_err(|e| AppError::Network(format!("关闭连接请求失败: {}", e)))?;
 
@@ -282,7 +346,7 @@ impl ClashApiClient {
 
     /// 关闭所有活跃连接
     pub async fn close_all_connections(&self) -> Result<(), AppError> {
-        let url = format!("{}/connections", self.base_url);
+        let url = format!("{}/connections", self.base_url());
         let resp = self.client.delete(&url).send().await
             .map_err(|e| AppError::Network(format!("关闭所有连接请求失败: {}", e)))?;
 
@@ -300,26 +364,19 @@ impl Default for ClashApiClient {
         //（builder 构建 + 连接池冷启动），代理页每次激活的多个 IPC 命令
         //（get_groups / get_mode / select_node…）各建一个客户端，
         // 连接池无法复用、TLS 握手重复，是页面进入卡顿的放大因素之一。
-        // 端口动态（set_clash_api_port）在内核重启后变化：以当前端口为键
-        // 缓存，端口变更时自动重建。
-        let port = get_clash_api_port();
-        static CACHED: OnceLock<std::sync::Mutex<Option<(u16, ClashApiClient)>>> =
-            OnceLock::new();
+        // 仅缓存 Client（连接池）；base_url 不再烘焙——selector/guard 长期
+        // 持有客户端，改 clash_api_port 后必须立即生效，故每次请求动态构造。
+        static CACHED: OnceLock<std::sync::Mutex<Option<Client>>> = OnceLock::new();
         let cache = CACHED.get_or_init(|| std::sync::Mutex::new(None));
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((cached_port, client)) = guard.as_ref() {
-            if *cached_port == port {
-                return Self {
-                    client: client.client.clone(),
-                    base_url: client.base_url.clone(),
-                };
-            }
+        if let Some(client) = guard.as_ref() {
+            return Self {
+                client: client.clone(),
+                base_override: None,
+            };
         }
         let client = Self::new(None);
-        *guard = Some((port, Self {
-            client: client.client.clone(),
-            base_url: client.base_url.clone(),
-        }));
+        *guard = Some(client.client.clone());
         client
     }
 }

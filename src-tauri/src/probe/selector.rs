@@ -25,6 +25,7 @@
 use super::table::ProbeTable;
 use crate::core::clash_api::ClashApiClient;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::RwLock;
 
 /// 选点参数
@@ -86,8 +87,14 @@ pub enum Decision {
 /// | 增益阈值 | 遵守 | **忽略**（没有更快的也要切） |
 /// | 语义 | 优化 | 可用性 |
 ///
-/// `current_rtt` 为 `None` 且 `current_failed` 为 false 的场景是「用户手选了一个
-/// 尚未探测过的节点」——无从判断其存活，走常规优选（否则会误判为失效而频繁切换）。
+/// `current_rtt` 为 `None` 且 `current_failed` 为 false 的场景是「当前节点尚未
+/// 有新鲜探测数据」（刚被手选、内核刚从 cache 恢复选择等）。此时**无从判断
+/// 切换的收益**，宁可保持——健康守卫会在 1~2s 内经主实例实测当前节点并回写
+/// 表，数据到位后下一轮再正常决策。旧行为「有候选就切」会把手选的未探测节点
+/// 在 1~2 个 tick 内覆盖掉，方向恰好反了。
+///
+/// `user_pinned` 为 true 表示当前节点是用户近期手选的（驻留窗口内）：常规优选
+/// 不得覆盖（仅故障转移可越过）。
 pub fn decide(
     current: &str,
     current_rtt: Option<u16>,
@@ -96,6 +103,7 @@ pub fn decide(
     cfg: &SelectorConfig,
     last_switch_at: Option<i64>,
     now: i64,
+    user_pinned: bool,
 ) -> Decision {
     let Some((candidate, rtt)) = best else {
         // 无新鲜候选：宁可保持当前，也不要切到陈旧数据指向的节点
@@ -105,7 +113,7 @@ pub fn decide(
         return Decision::Hold;
     }
 
-    // 故障转移：当前节点已确认失效 → 无视迟滞，立刻切
+    // 故障转移：当前节点已确认失效 → 无视迟滞与手选 pin，立刻切
     if current_failed {
         return Decision::Switch {
             from: current.to_string(),
@@ -115,17 +123,26 @@ pub fn decide(
         };
     }
 
+    // 用户手选保护：驻留窗口内常规优选不得覆盖手选（emergency 已在上方放行）
+    if user_pinned {
+        return Decision::Hold;
+    }
+
     // 常规优选的迟滞：驻留期
     if let Some(t) = last_switch_at {
         if now - t < cfg.hold_ms {
             return Decision::Hold;
         }
     }
-    // 常规优选的迟滞：增益不足（用 u32 避免 u16 加法溢出）
-    if let Some(cur) = current_rtt {
-        if (rtt as u32) + (cfg.min_gain_ms as u32) > cur as u32 {
-            return Decision::Hold;
+    // 常规优选的迟滞：增益不足（用 u32 避免 u16 加法溢出）。
+    // current_rtt=None（未探过/无新鲜数据）同样 Hold：无基线就无「收益」可言。
+    match current_rtt {
+        Some(cur) => {
+            if (rtt as u32) + (cfg.min_gain_ms as u32) > cur as u32 {
+                return Decision::Hold;
+            }
         }
+        None => return Decision::Hold,
     }
     Decision::Switch {
         from: current.to_string(),
@@ -137,21 +154,38 @@ pub fn decide(
 
 /// 自动选点器
 pub struct AutoSelector {
-    cfg: SelectorConfig,
+    cfg: RwLock<SelectorConfig>,
     table: Arc<RwLock<ProbeTable>>,
     client: Arc<ClashApiClient>,
     members: RwLock<Vec<String>>,
     last_switch_at: RwLock<Option<i64>>,
+    /// 最近一轮 run_once 观测到的内核当前选择（免重复 GET /proxies）
+    last_current: RwLock<Option<String>>,
+    /// 用户手选 pin：(节点 tag, 手选时刻)。驻留窗口（hold_ms）内常规优选
+    /// 不得覆盖手选节点；手选同时写入 last_switch_at，驻留语义统一。
+    user_pin: RwLock<Option<(String, i64)>>,
+    /// 切换互斥锁：run_once 的「读内核 → 读表 → 决策 → PUT → 写时间戳」
+    /// 全程串行。probe 调度 tick 与健康守卫故障转移并发调用本方法时，
+    /// 无锁会产生双重 PUT（last-write-wins 连切）并令驻留检查形同虚设。
+    switch_lock: tokio::sync::Mutex<()>,
+    /// 挂起开关：批量测速 selector 轮换期间置位，挂起期间 run_once 恒 Hold、
+    /// 守卫恒 Skipped——否则自动优选会把正在测的节点切走（结果张冠李戴），
+    /// 守卫还会对临时切换的坏节点触发伪故障转移。
+    suspended: AtomicBool,
 }
 
 impl AutoSelector {
     pub fn new(cfg: SelectorConfig, table: Arc<RwLock<ProbeTable>>) -> Self {
         Self {
-            cfg,
+            cfg: RwLock::new(cfg),
             table,
             client: Arc::new(ClashApiClient::default()),
             members: RwLock::new(Vec::new()),
             last_switch_at: RwLock::new(None),
+            last_current: RwLock::new(None),
+            user_pin: RwLock::new(None),
+            switch_lock: tokio::sync::Mutex::new(()),
+            suspended: AtomicBool::new(false),
         }
     }
 
@@ -161,28 +195,76 @@ impl AutoSelector {
         self
     }
 
+    /// 更新选点参数（分组测速设置的 tolerance 变化时同步）
+    pub async fn update_config(&self, cfg: SelectorConfig) {
+        *self.cfg.write().await = cfg;
+    }
+
+    /// 参数快照（内部使用：避免逐字段读锁）
+    async fn cfg_snapshot(&self) -> SelectorConfig {
+        self.cfg.read().await.clone()
+    }
+
     /// 设置候选成员（组内节点列表）
     pub async fn set_members(&self, members: Vec<String>) {
         *self.members.write().await = members;
     }
 
-    pub fn config(&self) -> &SelectorConfig {
-        &self.cfg
+    pub async fn config(&self) -> SelectorConfig {
+        self.cfg.read().await.clone()
     }
 
     /// 读内核当前选择
     pub async fn current_selection(&self) -> Option<String> {
+        let group_tag = self.cfg.read().await.group_tag.clone();
         let json = self.client.get_proxies().await.ok()?;
         json.get("proxies")?
-            .get(&self.cfg.group_tag)?
+            .get(&group_tag)?
             .get("now")?
             .as_str()
             .map(|s| s.to_string())
     }
 
-    /// 执行一轮选点：读表 → 决策 → 下发
-    pub async fn run_once(&self) -> Decision {
+    /// 记录一次用户手选（proxy_select_node 成功后调用）
+    ///
+    /// 手选 = 用户意图的显式表达，必须与本模块的常规优选协调：
+    /// - 写入手选 pin：hold_ms 驻留窗口内常规优选不得覆盖（emergency 可越过）
+    /// - 同步 last_switch_at：与自动切换共用同一套驻留语义
+    pub async fn notify_user_selection(&self, node_tag: &str) {
         let now = now_ms();
+        let hold_ms = self.cfg.read().await.hold_ms;
+        *self.user_pin.write().await = Some((node_tag.to_string(), now));
+        *self.last_switch_at.write().await = Some(now);
+        // 手选后立即记录为当前选择，省一次 GET /proxies（内核已应用该选择）
+        *self.last_current.write().await = Some(node_tag.to_string());
+        log::info!("[selector] 用户手选 {}，{}ms 内常规优选不覆盖", node_tag, hold_ms);
+    }
+
+    /// 挂起/恢复自动切换与守卫（批量测速 selector 轮换期间使用）
+    pub fn set_suspended(&self, on: bool) {
+        self.suspended.store(on, Ordering::Relaxed);
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        self.suspended.load(Ordering::Relaxed)
+    }
+
+    /// 最近一轮 run_once 观测到的内核当前选择（无网络请求）
+    pub async fn last_seen_current(&self) -> Option<String> {
+        self.last_current.read().await.clone()
+    }
+
+    /// 执行一轮选点：读表 → 决策 → 下发
+    ///
+    /// 全程持 [`Self::switch_lock`]：probe 调度 tick 与健康守卫的 emergency
+    /// 切换可能并发进入，串行化保证「读-决策-写」原子，杜绝双重 PUT 连切。
+    pub async fn run_once(&self) -> Decision {
+        if self.is_suspended() {
+            return Decision::Hold;
+        }
+        let _switch_guard = self.switch_lock.lock().await;
+        let now = now_ms();
+        let cfg = self.cfg_snapshot().await;
         let members = self.members.read().await.clone();
         if members.is_empty() {
             return Decision::Hold;
@@ -193,38 +275,48 @@ impl AutoSelector {
             Some(c) if !c.is_empty() => c,
             _ => return Decision::Hold,
         };
+        *self.last_current.write().await = Some(current.clone());
 
-        // 当前节点的新鲜延迟 + 是否已被探测确认失效
+        // 当前节点的新鲜稳定延迟 + 是否已被探测确认失效
         let (current_rtt, current_failed, best) = {
             let t = self.table.read().await;
             let node = t.get(&current);
-            let cur = node.and_then(|n| n.effective_rtt(now, self.cfg.fresh_ms));
+            let cur = node.and_then(|n| n.effective_rtt_stable(now, cfg.fresh_ms));
             // 「最近一次探测失败」才是失效判据（last_probe_failed）。
             // 不能用 rtt.is_none()：从未探测过的新节点同样为 None。
             let failed = node.map(|n| n.last_probe_failed()).unwrap_or(false);
-            let b = t.best_of(&members, now, self.cfg.fresh_ms);
+            let b = t.best_of(&members, now, cfg.fresh_ms);
             (cur, failed, b)
         };
         let best_ref = best.as_ref().map(|(tag, rtt)| (tag.as_str(), *rtt));
+
+        // 用户手选 pin：驻留窗口内且当前节点就是手选节点时生效
+        let user_pinned = {
+            let pin = self.user_pin.read().await;
+            matches!(&*pin, Some((tag, at)) if tag == &current && now - at < cfg.hold_ms)
+        };
 
         let d = decide(
             &current,
             current_rtt,
             current_failed,
             best_ref,
-            &self.cfg,
+            &cfg,
             *self.last_switch_at.read().await,
             now,
+            user_pinned,
         );
 
         if let Decision::Switch { to, rtt_ms, emergency, .. } = &d {
-            match self.client.select_node(&self.cfg.group_tag, to).await {
+            match self.client.select_node(&cfg.group_tag, to).await {
                 Ok(()) => {
                     *self.last_switch_at.write().await = Some(now);
+                    // 切换成功即作废手选 pin（内核选择已变，pin 失去对象）
+                    *self.user_pin.write().await = None;
                     if *emergency {
                         log::warn!(
                             "[selector] 故障转移：{} 已失效，{} -> {}（{}ms）",
-                            self.cfg.group_tag,
+                            cfg.group_tag,
                             current,
                             to,
                             rtt_ms
@@ -232,7 +324,7 @@ impl AutoSelector {
                     } else {
                         log::info!(
                             "[selector] {} 切换: {} -> {}（{}ms）",
-                            self.cfg.group_tag,
+                            cfg.group_tag,
                             current,
                             to,
                             rtt_ms
@@ -254,8 +346,9 @@ impl AutoSelector {
     /// 选出最优但不下发（供前端「推荐节点」展示）
     pub async fn recommend(&self) -> Option<(String, u16)> {
         let members = self.members.read().await.clone();
+        let fresh_ms = self.cfg.read().await.fresh_ms;
         let t = self.table.read().await;
-        t.best_of(&members, now_ms(), self.cfg.fresh_ms)
+        t.best_of(&members, now_ms(), fresh_ms)
     }
 }
 
@@ -277,17 +370,17 @@ mod tests {
     #[test]
     fn no_candidate_means_hold_never_switch_to_stale() {
         // 陈旧的"最优"比没有最优更危险：会把用户切到已下线节点
-        assert_eq!(decide("A", Some(100), false, None, &cfg(), None, NOW), Decision::Hold);
+        assert_eq!(decide("A", Some(100), false, None, &cfg(), None, NOW, false), Decision::Hold);
     }
 
     #[test]
     fn same_node_is_hold() {
-        assert_eq!(decide("A", Some(100), false, Some(("A", 100)), &cfg(), None, NOW), Decision::Hold);
+        assert_eq!(decide("A", Some(100), false, Some(("A", 100)), &cfg(), None, NOW, false), Decision::Hold);
     }
 
     #[test]
     fn switches_when_candidate_is_clearly_better() {
-        let d = decide("A", Some(900), false, Some(("B", 200)), &cfg(), None, NOW);
+        let d = decide("A", Some(900), false, Some(("B", 200)), &cfg(), None, NOW, false);
         assert_eq!(
             d,
             Decision::Switch { from: "A".into(), to: "B".into(), rtt_ms: 200, emergency: false }
@@ -297,41 +390,56 @@ mod tests {
     #[test]
     fn marginal_gain_does_not_switch() {
         // 只快 30ms < 阈值 50ms：属于噪声，不值得重建用户连接
-        let d = decide("A", Some(800), false, Some(("B", 770)), &cfg(), None, NOW);
+        let d = decide("A", Some(800), false, Some(("B", 770)), &cfg(), None, NOW, false);
         assert_eq!(d, Decision::Hold);
     }
 
     #[test]
     fn gain_exactly_at_threshold_switches() {
         // 800-750=50 == min_gain_ms：边界上应切
-        let d = decide("A", Some(800), false, Some(("B", 750)), &cfg(), None, NOW);
+        let d = decide("A", Some(800), false, Some(("B", 750)), &cfg(), None, NOW, false);
         assert!(matches!(d, Decision::Switch { .. }));
     }
 
     #[test]
-    fn unknown_current_rtt_switches_without_gain_check() {
-        // 用户手选了未探测节点 → 无从比较起，有候选就切
-        let d = decide("A", None, false, Some(("B", 800)), &cfg(), None, NOW);
-        assert!(matches!(d, Decision::Switch { .. }));
+    fn unknown_current_rtt_holds_until_measured() {
+        // current_rtt=None（手选未探测节点/内核刚恢复选择）→ 无基线无从谈收益，
+        // 必须 Hold。旧行为「有候选就切」会在 1~2 个 tick 内覆盖用户手选。
+        // 健康守卫 1~2s 内实测当前节点回写表后，下一轮自然恢复正常决策。
+        let d = decide("A", None, false, Some(("B", 800)), &cfg(), None, NOW, false);
+        assert_eq!(d, Decision::Hold, "无基线时不得切换");
+    }
+
+    #[test]
+    fn user_pin_blocks_regular_switch_but_not_emergency() {
+        // 手选保护：驻留窗口内常规优选不得覆盖手选节点
+        let d = decide("A", Some(900), false, Some(("B", 200)), &cfg(), Some(NOW), NOW, true);
+        assert_eq!(d, Decision::Hold, "手选 pin 期间常规优选不得切换");
+        // 但故障转移可越过 pin：手选节点已死时必须切
+        let d2 = decide("A", Some(900), true, Some(("B", 200)), &cfg(), Some(NOW), NOW, true);
+        assert!(
+            matches!(d2, Decision::Switch { emergency: true, .. }),
+            "手选节点失效时 emergency 切换必须生效"
+        );
     }
 
     #[test]
     fn respects_hold_window() {
         // 刚切过 1 分钟内不动
-        let d = decide("B", Some(800), false, Some(("C", 100)), &cfg(), Some(NOW - 60_000), NOW);
+        let d = decide("B", Some(800), false, Some(("C", 100)), &cfg(), Some(NOW - 60_000), NOW, false);
         assert_eq!(d, Decision::Hold, "驻留期内应保持不动");
     }
 
     #[test]
     fn allows_switch_after_hold_window() {
-        let d = decide("B", Some(800), false, Some(("C", 100)), &cfg(), Some(NOW - 400_000), NOW);
+        let d = decide("B", Some(800), false, Some(("C", 100)), &cfg(), Some(NOW - 400_000), NOW, false);
         assert!(matches!(d, Decision::Switch { .. }));
     }
 
     #[test]
     fn extreme_rtt_does_not_overflow() {
         // u16 加法溢出防护：65535 + 50 在 u16 下会回绕成 85，从而误判为「不够快」
-        let d = decide("A", Some(u16::MAX), false, Some(("B", 1)), &cfg(), None, NOW);
+        let d = decide("A", Some(u16::MAX), false, Some(("B", 1)), &cfg(), None, NOW, false);
         assert!(matches!(d, Decision::Switch { .. }));
     }
 
@@ -387,6 +495,7 @@ mod tests {
             &cfg(),
             Some(NOW - 10_000), // 刚切过 10 秒
             NOW,
+            false,
         );
         match d {
             Decision::Switch { to, emergency, .. } => {
@@ -401,7 +510,7 @@ mod tests {
     fn emergency_switch_ignores_gain_threshold() {
         // 候选只快 10ms（远低于 50ms 阈值）→ 常规优选会 Hold，
         // 但当前节点已死，必须切
-        let d = decide("A", None, true, Some(("B", 990)), &cfg(), None, NOW);
+        let d = decide("A", None, true, Some(("B", 990)), &cfg(), None, NOW, false);
         assert!(
             matches!(d, Decision::Switch { emergency: true, .. }),
             "失效时不得被增益阈值阻挡"
@@ -412,7 +521,7 @@ mod tests {
     fn non_failed_unknown_node_still_respects_hysteresis() {
         // 反向保护：current_rtt=None 但 current_failed=false
         // （用户手选了从未探测过的节点）→ 走常规优选，不得当成失效
-        let d = decide("A", None, false, Some(("B", 100)), &cfg(), Some(NOW - 1_000), NOW);
+        let d = decide("A", None, false, Some(("B", 100)), &cfg(), Some(NOW - 1_000), NOW, false);
         assert_eq!(d, Decision::Hold, "驻留期内不得因未探节点而切换");
     }
 

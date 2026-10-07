@@ -606,6 +606,49 @@ impl NodeProbe {
         }
         self.rtt_ms
     }
+
+    /// 稳定延迟估计：样本充足时取近期成功样本的**中位数**，否则退回最近一次值
+    ///
+    /// 选点输入若是「最后一次成功 RTT」单样本，抖动节点一次偶发低值即可成为
+    /// 全场最优，随后被切走、恢复常态后又切回——形成以驻留期为周期的 A↔B 振荡。
+    /// 中位数对单次离群值免疫（4+ 样本中 1 个离群点无法改变中位数位置）。
+    pub fn stable_rtt(&self) -> Option<u16> {
+        if self.rtt_samples.len() >= 4 {
+            let mut v: Vec<u16> = self.rtt_samples.clone();
+            v.sort_unstable();
+            let mid = v.len() / 2;
+            Some(if v.len() % 2 == 0 {
+                ((v[mid - 1] as u32 + v[mid] as u32) / 2) as u16
+            } else {
+                v[mid]
+            })
+        } else {
+            self.rtt_ms
+        }
+    }
+
+    /// 新鲜性门控 + 稳定延迟估计（选点专用：`best_of` 与 selector 当前节点取值）
+    pub fn effective_rtt_stable(&self, now: i64, max_age_ms: i64) -> Option<u16> {
+        let last = self.last_ok_at?;
+        if now - last > max_age_ms {
+            return None;
+        }
+        self.stable_rtt()
+    }
+
+    /// 记录一次「手动测延迟失败」（用户在代理页手动触发的批量延迟测试）
+    ///
+    /// 与 [`Self::record_failure`] 的区别：**不增 fail_streak、不进退避**。
+    /// 手动批量测试在主实例拥塞、瞬态抖动下会产生大量 delay=0，若照单全收，
+    /// 一次误操作就能把健康节点推入 30s×2^n 的深退避，自动切换长期缺少
+    /// 新鲜候选（全 Hold），恢复需要数分钟到更久。
+    /// 只作废延迟并保留 last_failed_at（故障转移判据语义不变：当前节点
+    /// 手测失败仍可触发 emergency 切换）。
+    pub fn record_manual_failure(&mut self, now: i64) {
+        self.rtt_ms = None;
+        self.last_ok_at = None;
+        self.last_failed_at = Some(now);
+    }
 }
 
 
@@ -713,6 +756,10 @@ impl ProbeTable {
     /// 与 `promote` 的区别：这里把 `next_due_at` 直接设为 now（立即探测），
     /// 并清零 `fail_streak`——当前节点必须是故障转移信号的**首个**来源，
     /// 不能因为之前失败过就被推到退避队列末尾。
+    ///
+    /// **只在内核当前选择发生变化时调用**（probe 调度器保证）：若每轮无条件
+    /// 调用，next_due_at 恒被归零 → 当前节点以 tick 节奏（1Hz）被反复探测，
+    /// 60 倍于 Active 层设计间隔。
     pub fn pin_active(&mut self, tag: &str, now: i64) {
         if let Some(n) = self.nodes.get_mut(tag) {
             n.tier = ProbeTier::Active;
@@ -721,9 +768,24 @@ impl ProbeTable {
         }
     }
 
+    /// 稳态触碰：仅确保节点处于 Active 层（失败不退避），**不改下次探测时间**
+    ///
+    /// 当前节点的探测节奏由三层保证：(1) 守卫每秒经主实例实测并
+    /// `record_observed` 回写（顺带把探测面到期时间推后一个 Active 间隔）；
+    /// (2) 探测面按 Active 层 60s 间隔正常轮转；(3) 失败时 Active 层不退避。
+    /// 因此稳态无需也不应把 next_due_at 归零——那会把探测配额放大 60 倍。
+    pub fn touch_active(&mut self, tag: &str) {
+        if let Some(n) = self.nodes.get_mut(tag) {
+            n.tier = ProbeTier::Active;
+        }
+    }
+
     /// 选出最优节点：在成员中挑延迟最低且结果新鲜的
     ///
-    /// 返回 `(tag, rtt_ms)`。`max_age_ms` 之外的结果视为无效（见
+    /// 返回 `(tag, rtt_ms)`。延迟取 [`NodeProbe::effective_rtt_stable`]（近期
+    /// 样本中位数）：单样本「最后一次成功值」会让抖动节点凭一次偶发低值夺得
+    /// 最优，造成以驻留期为周期的来回切换。
+    /// `max_age_ms` 之外的结果视为无效（见
     /// [`NodeProbe::effective_rtt`]）。同延迟时按 tag 字典序取小者，保证
     /// 结果稳定可复现（不引入随机切换）。
     pub fn best_of(&self, members: &[String], now: i64, max_age_ms: i64) -> Option<(String, u16)> {
@@ -732,7 +794,7 @@ impl ProbeTable {
             .filter_map(|tag| {
                 self.nodes
                     .get(tag)
-                    .and_then(|n| n.effective_rtt(now, max_age_ms))
+                    .and_then(|n| n.effective_rtt_stable(now, max_age_ms))
                     .map(|rtt| (tag.clone(), rtt))
             })
             .min_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
@@ -989,6 +1051,82 @@ mod tests {
             "Active 下次探测应落在 [{base}, {}), 实际 {a}",
             2 * base
         );
+    }
+
+    #[test]
+    fn touch_active_keeps_due_time() {
+        // 稳态触碰只提层不归零到期时间：否则当前节点以 tick 节奏（1Hz）被
+        // 反复探测，60 倍于 Active 层设计间隔（pin 1Hz 过探测回归防线）
+        let mut t = ProbeTable::new();
+        let ts = tags(1);
+        t.reset_to(&ts, NOW);
+        t.get_mut("node-000").unwrap().next_due_at = NOW + 45_000;
+        t.touch_active("node-000");
+        let n = t.get("node-000").unwrap();
+        assert_eq!(n.tier, ProbeTier::Active);
+        assert_eq!(n.next_due_at, NOW + 45_000, "touch_active 不得改到期时间");
+        assert!(!n.is_due(NOW));
+    }
+
+    #[test]
+    fn stable_rtt_uses_median_against_single_outlier() {
+        // 抖动节点一次偶发低值不得成为「最优」：中位数对单次离群免疫
+        let mut jittery = NodeProbe::new("j", NOW);
+        for rtt in [800u16, 820, 790, 810, 100] {
+            jittery.push_sample(rtt);
+        }
+        jittery.rtt_ms = Some(100); // 最后一次恰为离群低值
+        assert_eq!(
+            jittery.stable_rtt(),
+            Some(800),
+            "中位数应忽略单次离群低值"
+        );
+
+        // 样本不足时退回最近值（不臆造统计）
+        let mut few = NodeProbe::new("f", NOW);
+        few.record_success(120, NOW);
+        assert_eq!(few.stable_rtt(), Some(120));
+    }
+
+    #[test]
+    fn best_of_resists_jitter_outlier() {
+        // 稳定 300ms 节点 vs 抖动节点（中位 500、末次 100）：
+        // 单样本口径下抖动节点会凭末次低值夺优，中位数口径下不会
+        let mut t = ProbeTable::new();
+        let ts = vec!["steady".to_string(), "jittery".to_string()];
+        t.reset_to(&ts, NOW);
+        t.get_mut("steady").unwrap().record_success(300, NOW);
+        let j = t.get_mut("jittery").unwrap();
+        for rtt in [500u16, 510, 495, 505, 100] {
+            j.push_sample(rtt);
+        }
+        j.rtt_ms = Some(100);
+        j.last_ok_at = Some(NOW);
+
+        let best = t.best_of(&ts, NOW, 120_000).unwrap();
+        assert_eq!(best.0, "steady", "抖动节点的离群低值不得夺得最优");
+    }
+
+    #[test]
+    fn manual_failure_clears_rtt_without_backoff() {
+        // 手动测延迟失败：作废延迟、保留失效判据，但不得推入退避
+        let mut t = ProbeTable::new();
+        let ts = tags(2);
+        t.reset_to(&ts, NOW);
+        t.get_mut("node-000").unwrap().record_success(200, NOW);
+        let due_before = t.get("node-000").unwrap().next_due_at;
+
+        t.get_mut("node-000").unwrap().record_manual_failure(NOW + 1000);
+        let n = t.get("node-000").unwrap();
+        assert_eq!(n.rtt_ms, None, "手测失败应作废 rtt");
+        assert_eq!(n.last_failed_at, Some(NOW + 1000), "保留故障转移判据");
+        assert!(n.last_probe_failed(), "手测失败应可触发 emergency 判定");
+        assert_eq!(n.fail_streak, 0, "手测失败不得累计退避计数");
+        assert_eq!(
+            n.next_due_at, due_before,
+            "手测失败不得改变探测节奏"
+        );
+        assert_ne!(n.tier, ProbeTier::Cooling, "手测失败不得把节点打入 Cooling");
     }
 }
 
