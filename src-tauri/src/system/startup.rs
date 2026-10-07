@@ -119,7 +119,23 @@ pub async fn apply_core_mode_with_fallback(
         error!("[app] 重建 config.json 失败（将以现有配置继续启动）: {}", e);
     }
     // 每次读取最新的 settings，避免使用过期的本地缓存
-    let settings = crate::commands::settings::settings_get_internal(app_handle);
+    let mut settings = crate::commands::settings::settings_get_internal(app_handle);
+
+    // 自动降级恢复：上次因一次性故障（慢机器/杀软扫描超时）被自动回退 local 时，
+    // 本次启动仍先按服务模式尝试；再次失败才真正降级——旧实现首次失败即把
+    // run_mode 永久写死为 local，造成「模式抖动后永不恢复服务模式」。
+    let auto_retry_service = settings.core.run_mode == "local"
+        && settings.core.service.last_fallback_reason.is_some();
+    if auto_retry_service {
+        info!(
+            "[app] 上次曾自动回退 local（原因: {:?}），本次重试服务模式",
+            settings.core.service.last_fallback_reason
+        );
+        // 仅修改本次尝试的判定；成功路径持久化 run_mode=service 并清除原因，
+        // 失败路径在 fallback 块中恢复持久化 run_mode=local
+        settings.core.run_mode = "service".to_string();
+    }
+
     let sm = app_handle.state::<Arc<crate::core::sidecar::SidecarManager>>().inner().clone();
     let path_str = config_path.to_string_lossy().to_string();
 
@@ -167,9 +183,6 @@ pub async fn apply_core_mode_with_fallback(
             }
         }
     }
-    #[cfg(target_os = "windows")]
-    let _ = crate::system::service_control::stop_direct_tun_task();
-
     let _ = sm.stop().await;
 
     if settings.core.run_mode == "service" {
@@ -225,7 +238,9 @@ pub async fn apply_core_mode_with_fallback(
 
         if fallback {
             // ---- 步骤4a-2: 服务模式失败，回退 local 模式拉起 ----
-            // 原子更新 run_mode=local，保留 fallback_reason（不回滚 tun_enabled）
+            // 本次会话按 local 拉起；持久化 run_mode=local + 失败原因。
+            // 下次启动若 last_fallback_reason 仍有值会先重试服务模式（自动
+            // 降级恢复），慢机器的一次性超时不再造成永久模式降级。
             persist_settings_patch(app_handle, |s| {
                 s.core.run_mode = "local".to_string();
             });
@@ -248,6 +263,8 @@ pub async fn apply_core_mode_with_fallback(
                         info!("[app] 回退直接模式 TUN 计划任务触发成功，等待进程启动...");
                         if !wait_for_singbox_running().await {
                             error!("[app] 本地运行模式下静默提权启动 TUN 失败: 进程未运行");
+                            #[cfg(target_os = "windows")]
+                            cleanup_tun_task_before_fallback().await;
                             persist_settings_patch(app_handle, |s| { s.tun_enabled = false; });
                             spawn_local_start(app_handle, sm.clone(), path_str.clone(), port);
                         }
@@ -300,6 +317,14 @@ pub async fn apply_core_mode_with_fallback(
 
         // ---- 步骤4a-3: 服务模式成功，设置系统代理 ----
         info!("[app] 配置已成功同步至系统服务");
+        // 服务模式就绪：持久化 run_mode=service 并清除自动回退原因，
+        // 使「自动降级恢复」在下次启动不再误重试
+        if auto_retry_service {
+            persist_settings_patch(app_handle, |s| {
+                s.core.run_mode = "service".to_string();
+                s.core.service.last_fallback_reason = None;
+            });
+        }
         let final_settings = crate::commands::settings::settings_get_internal(app_handle);
         if final_settings.tun_enabled {
             // TUN 模式下系统代理不需要开启（流量已被 TUN 接管），且必须关干净：
@@ -318,6 +343,14 @@ pub async fn apply_core_mode_with_fallback(
     } else {
         // ---- 步骤4b: 本地直接运行模式分支 ----
         info!("[app] 直接运行模式 | TUN 已启用: {}", settings.tun_enabled);
+
+        // Windows：清理可能残留的 TUN 计划任务内核。
+        // 严禁提前到 run_mode 分支判断之前无条件调用——该函数按进程名
+        // 强杀 aurodaemon/sing-box，而服务模式的宿主正是 AuroDaemon.exe，
+        // 无条件调用等于每次启动/改设置/订阅刷新都先杀掉系统服务再重启，
+        // 人为放大每次变更的断流窗口，还可能导致服务模式被误降级。
+        #[cfg(target_os = "windows")]
+        let _ = crate::system::service_control::stop_direct_tun_task();
 
         // 直连且 TUN 关闭 → sing-box 保持停止，完全释放网络
         // 这是纯直连模式，不启动任何代理进程
@@ -344,6 +377,8 @@ pub async fn apply_core_mode_with_fallback(
                         info!("[app] 本地运行模式下通过计划任务静默提权启动 TUN 成功");
                     } else {
                         error!("[app] 本地运行模式下静默提权启动 TUN 失败: 进程未运行");
+                        #[cfg(target_os = "windows")]
+                        cleanup_tun_task_before_fallback().await;
                         persist_settings_patch(app_handle, |s| { s.tun_enabled = false; });
                         spawn_local_start(app_handle, sm.clone(), path_str.clone(), port);
                         return Err("计划任务启动成功，但内核进程未见运行（可能配置错误或防病毒扫描延迟），已回退为系统代理".to_string());
@@ -458,12 +493,13 @@ where
     }
 }
 
-/// 等待系统服务 IPC 管道就绪（带退避的 3 次重试：100ms / 300ms / 500ms）
+/// 等待系统服务 IPC 管道就绪（带退避的 6 次重试，总时长约 5s）
 ///
-/// 替代旧实现的固定 sleep 500ms：慢速机器上 500ms 可能不够，
-/// 快速机器上也能在 100ms 时提前就绪，兼顾启动速度与稳定性。
+/// 旧实现 3 次（100/300/500ms，总约 900ms）在慢机器/杀软扫描 AuroDaemon.exe
+/// 时大概率不足——StartServiceW 在 StartPending 即返回，服务进程冷启动可能
+/// 需要 2~5s。等待不足会把本可成功的服务模式误降级为 local。
 async fn wait_for_service_ipc_ready() -> bool {
-    const BACKOFFS_MS: [u64; 3] = [100, 300, 500];
+    const BACKOFFS_MS: [u64; 6] = [100, 200, 400, 800, 1600, 2000];
     for delay in BACKOFFS_MS {
         tokio::time::sleep(tokio::time::Duration::from_millis(delay)).await;
         // 用一次轻量 GET_STATUS 探测 IPC 管道可用性（成功即视为就绪）
@@ -509,17 +545,30 @@ fn spawn_core_only(sm: Arc<crate::core::sidecar::SidecarManager>, path: String) 
     });
 }
 
-/// 轮询等待 sing-box 进程启动（最多 5 秒）
+/// 轮询等待 sing-box 进程启动（最多 10 秒）
 ///
 /// 在通过计划任务静默提权启动 TUN 后，需要等待进程实际运行起来。
-/// 每 200ms 检测一次，最多检测 25 次（共 5 秒）。
+/// 每 200ms 检测一次，最多检测 50 次（共 10 秒）。旧实现 5 秒在杀软扫描
+/// AuroDaemon.exe 的机器上不足——超时即降级会造成「计划任务内核稍后启动，
+/// 与降级拉起的 sidecar 实例争抢端口」的双内核竞争。
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 async fn wait_for_singbox_running() -> bool {
-    for _ in 0..25 {
+    for _ in 0..50 {
         tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
         if crate::system::service_control::query_singbox_process_running() {
             return true;
         }
     }
     false
+}
+
+/// TUN 计划任务等待超时后的收尾：先清理计划任务内核再降级
+///
+/// 降级前必须 `schtasks /end` + 按名清场：计划任务可能仍在冷启动（杀软扫描），
+/// 直接 spawn_local_start 会稍后与新 sidecar 实例争抢 mixed/clash 端口。
+#[cfg(target_os = "windows")]
+async fn cleanup_tun_task_before_fallback() {
+    warn!("[app] TUN 计划任务等待超时，先清理计划任务内核再降级为系统代理");
+    let _ = crate::system::service_control::stop_direct_tun_task();
+    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
 }

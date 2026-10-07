@@ -117,9 +117,6 @@ pub struct ConfigBuilder {
     geosite_cn_path: Option<String>,
     /// geoip-cn.srs 本地缓存路径
     geoip_cn_path: Option<String>,
-    /// 分组测速配置覆盖（group tag -> interval/tolerance/url），
-    /// 由设置页 GroupEditModal 保存，仅覆盖显式设置的字段
-    group_configs: std::collections::HashMap<String, crate::commands::settings::GroupTestConfig>,
     /// 自定义分组规则（前端 CustomGroupRule 的 JSON 形态；settings.custom_group_rules）
     custom_group_rules: Vec<Value>,
     /// 节点最近一次解锁检测状态（node_tag → {"gemini":"yes",...}），unlock 匹配用
@@ -150,7 +147,6 @@ impl ConfigBuilder {
             allow_lan: false,
             geosite_cn_path: None,
             geoip_cn_path: None,
-            group_configs: std::collections::HashMap::new(),
             custom_group_rules: Vec::new(),
             unlock_state: std::collections::HashMap::new(),
             dns_remote_doh: String::new(),
@@ -237,57 +233,6 @@ impl ConfigBuilder {
         self.geosite_cn_path = geosite_cn;
         self.geoip_cn_path = geoip_cn;
         self
-    }
-
-    /// 设置分组测速配置覆盖（GroupEditModal 保存的 interval/tolerance/url）
-    pub fn with_group_configs(
-        mut self,
-        group_configs: std::collections::HashMap<
-            String,
-            crate::commands::settings::GroupTestConfig,
-        >,
-    ) -> Self {
-        self.group_configs = group_configs;
-        self
-    }
-
-    /// 探测参数：把用户在「分组测速设置」里对指定 group 的覆盖应用到探测面。
-    ///
-    /// 2026-09-28 探测面改造后，配置里不再生成 urltest 出站，`group_configs`
-    /// （interval / tolerance / url）失去了写入内核的位置——但**功能不该消失**：
-    /// 用户设的「探测间隔」现在作用于探测调度器对该组成员的调度。
-    ///
-    /// 返回 `(interval_secs, url)`；未配置时用内置默认（3 分钟 / gstatic 204）。
-    /// `tolerance` 另有归属：它是「切换阈值」，由 `SelectorConfig::min_gain_ms`
-    /// 承接（语义等价——都是「差多少才值得动」）。
-    pub fn probe_params(&self, tag: &str) -> (u64, String) {
-        const DEFAULT_INTERVAL_SECS: u64 = 300; // 5 分钟（探测面 Standby 层）
-        const DEFAULT_URL: &str = "http://www.gstatic.com/generate_204";
-        match self.group_configs.get(tag) {
-            Some(cfg) => (
-                cfg.interval.unwrap_or(DEFAULT_INTERVAL_SECS),
-                cfg.url
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_URL.to_string()),
-            ),
-            None => (DEFAULT_INTERVAL_SECS, DEFAULT_URL.to_string()),
-        }
-    }
-
-    /// 从用户配置生成探测参数（供启动时构建 ProbeConfig）
-    pub fn probe_config(&self) -> crate::probe::scheduler::ProbeConfig {
-        let (interval_secs, url) = self.probe_params("auto");
-        let base = crate::probe::scheduler::ProbeConfig::default();
-        crate::probe::scheduler::ProbeConfig {
-            url,
-            timeout_ms: base.timeout_ms,
-            concurrency: base.concurrency,
-            max_per_round: base.max_per_round,
-            tick_ms: base.tick_ms,
-            fresh_ms: base.fresh_ms,
-            standby_interval_ms: base.standby_interval_ms,
-        }
-        .with_standby_interval_ms((interval_secs * 1000) as i64)
     }
 
     /// 生成完整的 sing-box 1.11+ / 1.13+ / 1.14+ 兼容 config.json
@@ -435,12 +380,16 @@ impl ConfigBuilder {
         // `default` 指向首个有效节点：仅在 cache 无记录时兜底。
         let auto_members = pool_tags.clone();
         if !auto_members.is_empty() {
+            // interrupt_exist_connections=true：故障转移切到新节点后，挂在
+            // 死节点上的存量连接已被 black-hole，保留只会让用户等待 TCP 超时
+            // （表现为「已切换但网页仍转圈」）。auto 由 AutoSelector 低频驱动
+            // （50ms 增益阈值 + 300s 驻留），切换代价可接受。手动组保持 false。
             final_outbounds.push(json!({
                 "type": "selector",
                 "tag": "auto",
                 "outbounds": auto_members,
                 "default": pool_tags[0],
-                "interrupt_exist_connections": false
+                "interrupt_exist_connections": true
             }));
         }
 
@@ -782,14 +731,11 @@ impl ConfigBuilder {
             })
         };
 
-        // 组装 dns.servers
+        // 组装 dns.servers（remote 经共享 helper：域名形态自动补 domain_resolver，
+        // URL 形态自动剥离——docs/dns/server/https.md:47 域名 server 缺
+        // domain_resolver 时内核拒载；与 rebuild_config_from_settings 共用防漂移）
         let mut dns_servers = Vec::new();
-        dns_servers.push(json!({
-            "detour": "proxy",
-            "server": if self.dns_remote_doh.trim().is_empty() { "8.8.8.8" } else { self.dns_remote_doh.trim() },
-            "tag": "remote",
-            "type": "https"
-        }));
+        dns_servers.push(canonical_remote_doh_server_value(&self.dns_remote_doh, Some("proxy")));
         if is_fake_ip {
             // sing-box 1.14 规范的 Fake-IP DNS 服务器配置
             dns_servers.push(json!({
@@ -1032,6 +978,47 @@ pub fn canonical_bootstrap_server(addr: &str) -> Value {
 /// 否则主备共享同一套递归缓存，负缓存毒化时对冲失效）
 pub fn canonical_bootstrap_backup_server(addr: &str) -> Value {
     canonical_direct_doh_server("bootstrap-backup", addr, "1.12.12.12")
+}
+
+/// 规范化用户输入的 DoH 地址：剥离 URL 形态（`https://dns.google/dns-query` →
+/// `dns.google`）。1.14 新 DNS 服务器 schema 的 `server` 字段只接受 host，
+/// URL 形态会被内核拒载；DnsPanel 输入框为自由文本，后端必须兜底规整。
+pub fn normalize_doh_host(addr: &str) -> String {
+    let mut s = addr.trim();
+    if let Some(rest) = s.strip_prefix("https://") {
+        s = rest;
+    } else if let Some(rest) = s.strip_prefix("http://") {
+        s = rest;
+    }
+    s.split('/').next().unwrap_or(s).trim().to_string()
+}
+
+/// 生成 remote DNS server（远端 DoH，经代理解析境外域名）。
+///
+/// **domain_resolver 强制项**：docs/dns/server/https.md:47 —— server 为域名时
+/// 必须设置 domain_resolver（1.14 缺失即拒载）。用户从 DnsPanel 可填任意
+/// 形态，此处统一：URL 剥离 → 空/非法回退 8.8.8.8 → 域名补
+/// `domain_resolver: "local"`（local 不依赖代理，无回环）。
+/// ConfigBuilder::build 与 rebuild_config_from_settings 共用（防两路径漂移）。
+pub fn canonical_remote_doh_server_value(addr: &str, detour_tag: Option<&str>) -> Value {
+    let normalized = normalize_doh_host(addr);
+    let host = if normalized.is_empty() {
+        "8.8.8.8".to_string()
+    } else {
+        normalized
+    };
+    let mut obj = json!({
+        "tag": "remote",
+        "type": "https",
+        "server": host
+    });
+    if obj["server"].as_str().map(|s| s.parse::<std::net::IpAddr>().is_err()) == Some(true) {
+        obj["domain_resolver"] = json!("local");
+    }
+    if let Some(tag) = detour_tag {
+        obj["detour"] = json!(tag);
+    }
+    obj
 }
 
 /// 构建 dns.rules 规则列表（公共函数，供 ConfigBuilder::build 与
@@ -1859,6 +1846,59 @@ mod tests {
 
         let _ = std::fs::remove_file(path_fakeip);
         let _ = std::fs::remove_file(path_realip);
+
+        // 3. 域名形态远端 DoH（C1 回归）：remote server 为域名时必须自动补
+        // domain_resolver（docs/dns/server/https.md:47），且真实内核 check 通过
+        let config_domain_doh = ConfigBuilder::new(vec![make_node("🇯🇵 日本-001")])
+            .with_dns("dns.google".to_string(), 5, true, false)
+            .build()
+            .expect("域名 DoH 配置构建应该成功");
+        let remote = config_domain_doh["dns"]["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["tag"] == "remote")
+            .unwrap()
+            .clone();
+        assert_eq!(remote["server"], "dns.google");
+        assert_eq!(
+            remote["domain_resolver"], "local",
+            "域名形态 remote DoH 必须自动补 domain_resolver"
+        );
+        let path_domain = tmp.join("test-singbox-domain-doh-check.json");
+        std::fs::write(
+            &path_domain,
+            serde_json::to_string_pretty(&config_domain_doh).unwrap(),
+        )
+        .unwrap();
+        let out_domain = std::process::Command::new(&sidecar_bin)
+            .args(["check", "-c", &path_domain.to_string_lossy(), "--disable-color"])
+            .output()
+            .expect("执行 sing-box check 域名 DoH 应该成功");
+        assert!(
+            out_domain.status.success(),
+            "sing-box check 域名 DoH 必须成功，stderr: {}",
+            String::from_utf8_lossy(&out_domain.stderr)
+        );
+        let _ = std::fs::remove_file(path_domain);
+    }
+
+    #[test]
+    fn test_normalize_doh_host_and_remote_server() {
+        // URL 形态剥离 scheme 与 path
+        assert_eq!(normalize_doh_host("https://dns.google/dns-query"), "dns.google");
+        assert_eq!(normalize_doh_host("http://1.1.1.1/dns-query"), "1.1.1.1");
+        assert_eq!(normalize_doh_host("  dns.google  "), "dns.google");
+        // IP 形态不补 domain_resolver；域名形态补 local
+        let ip = canonical_remote_doh_server_value("8.8.8.8", Some("proxy"));
+        assert!(ip.get("domain_resolver").is_none(), "IP 形态不得补 domain_resolver");
+        assert_eq!(ip["detour"], "proxy");
+        let domain = canonical_remote_doh_server_value("dns.google", None);
+        assert_eq!(domain["domain_resolver"], "local");
+        assert!(domain.get("detour").is_none());
+        // 空串回退默认 8.8.8.8
+        let empty = canonical_remote_doh_server_value("", Some("proxy"));
+        assert_eq!(empty["server"], "8.8.8.8");
     }
 
     /// 构造测试用节点的辅助函数
@@ -2018,15 +2058,6 @@ mod tests {
         // 节点再被探一轮（实测 custom-Gemini可用 65 成员 ≈ 每轮 65 次冗余探测）。
         // 「组内自动选最快」改由 AutoSelector 驱动，group_configs 的
         // url/interval/tolerance 因此不再写入配置。
-        let mut group_configs = std::collections::HashMap::new();
-        group_configs.insert(
-            "custom-jp".to_string(),
-            crate::commands::settings::GroupTestConfig {
-                interval: Some(60),
-                url: Some("https://example.com/jp".to_string()),
-                tolerance: Some(7),
-            },
-        );
         let config = ConfigBuilder::new(vec![make_node("日本节点")])
             .with_custom_groups(vec![
                 json!({
@@ -2038,7 +2069,6 @@ mod tests {
                     "match_type": "keyword", "keywords": ["日本"]
                 }),
             ])
-            .with_group_configs(group_configs)
             .build()
             .expect("build config 应该成功");
         let outbounds = config["outbounds"].as_array().unwrap();

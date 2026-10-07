@@ -241,7 +241,7 @@ pub struct AppSettings {
 }
 
 /// 单个分组的测速配置覆盖项（未设置的字段保持内置默认值）
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
 pub struct GroupTestConfig {
     /// 自动测速心跳间隔（秒），前端已把 "3m"/"1h" 归一为秒
     pub interval: Option<u64>,
@@ -424,16 +424,10 @@ fn config_outbound_tags(config: &serde_json::Value) -> std::collections::HashSet
 }
 
 /// 生成 remote DNS server；无 proxy 时不写 detour。
+/// 委托 config_builder 共享实现：域名形态自动补 domain_resolver（1.14 强制项，
+/// 缺失即拒载）、URL 形态自动剥离——与 ConfigBuilder::build 同源防漂移。
 fn canonical_remote_dns_server(addr: &str, detour_tag: Option<&str>) -> serde_json::Value {
-    let mut obj = serde_json::json!({
-        "tag": "remote",
-        "type": "https",
-        "server": if addr.trim().is_empty() { "8.8.8.8" } else { addr.trim() },
-    });
-    if let Some(tag) = detour_tag {
-        obj["detour"] = serde_json::json!(tag);
-    }
-    obj
+    crate::core::config_builder::canonical_remote_doh_server_value(addr, detour_tag)
 }
 
 /// 核心重构函数：将 AppSettings 中的全部可配置项（端口、TUN、路由等）统一同步到 config.json
@@ -1064,9 +1058,12 @@ pub async fn sync_config_to_service(_app_handle: &tauri::AppHandle) -> Result<()
 
 /// 保存设置
 ///
-/// 性能优化：仅当内核相关字段（mixed_port, clash_api_port, allow_lan, proxy_mode,
-/// tun_enabled, run_mode）发生变化时才触发 apply_core_mode_with_fallback 重启内核，
-/// 避免修改主题、性能模式等无关设置时产生不必要的内核重启。
+/// 生效判定：`update_settings_internal` 会把全部可配置项同步进 config.json
+/// （rebuild_config_from_settings），因此以**配置文件内容哈希**为单一真相源——
+/// 哈希变化即触发 apply_core_mode_with_fallback 重启内核。旧实现的字段白名单
+/// 只比 6 个字段，用户改 DNS 模式/分组测速等设置时 config.json 已更新但内核
+/// 不重启，改动静默不生效，直到某次不相关的触发才「突然生效」。
+/// run_mode 不写进 config.json，单独比较。
 #[tauri::command]
 pub async fn settings_save(
     app_handle: tauri::AppHandle,
@@ -1074,22 +1071,29 @@ pub async fn settings_save(
 ) -> ApiResponse<()> {
     log::info!("[settings] 保存设置，补丁: {:?}", patch);
 
-    // 记录保存前的设置，用于后续比较内核相关字段是否变化
+    // 记录保存前的设置与配置文件内容哈希
     let old_settings = settings_get_internal(&app_handle);
+    let config_path = crate::get_config_dir().join("config.json");
+    let hash_config = || -> Option<u64> {
+        std::fs::read(&config_path).ok().map(|bytes| {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            bytes.hash(&mut hasher);
+            hasher.finish()
+        })
+    };
+    let old_config_hash = hash_config();
 
     if let Err(e) = update_settings_internal(&app_handle, patch) {
         return ApiResponse::err(format!("写入设置失败: {}", e), 500);
     }
 
-    // 读取保存后的设置
+    // 读取保存后的设置与配置文件内容哈希
     let new_settings = settings_get_internal(&app_handle);
+    let new_config_hash = hash_config();
 
-    // 判断内核相关字段是否变化
-    let core_changed = old_settings.mixed_port != new_settings.mixed_port
-        || old_settings.clash_api_port != new_settings.clash_api_port
-        || old_settings.allow_lan != new_settings.allow_lan
-        || old_settings.proxy_mode != new_settings.proxy_mode
-        || old_settings.tun_enabled != new_settings.tun_enabled
+    // 配置内容变化（含端口/TUN/DNS/分组等一切写入 config.json 的字段）即需重启
+    let core_changed = old_config_hash != new_config_hash
         || old_settings.core.run_mode != new_settings.core.run_mode;
 
     // 开机自启：字段变化时同步系统注册（LaunchAgent），失败不阻塞设置保存
@@ -1103,13 +1107,26 @@ pub async fn settings_save(
     }
 
     if core_changed {
-        log::info!("[settings] 检测到内核相关字段变化，触发配置重载和内核重启");
+        log::info!("[settings] 检测到配置内容变化，触发配置重载和内核重启");
         // 统一通过自愈恢复逻辑应用配置和重载内核
         if let Err(e) = crate::system::startup::apply_core_mode_with_fallback(&app_handle).await {
             return ApiResponse::err(e, 500);
         }
     } else {
-        log::info!("[settings] 内核相关字段未变化，跳过内核重启");
+        log::info!("[settings] 配置内容未变化，跳过内核重启");
+    }
+
+    // 分组测速配置（interval/tolerance/url）作用于探测面/选点器而非内核：
+    // 变化时无需重启内核，但必须同步进探测管线（ensure_pipeline 幂等；
+    // 探测管线尚未启动时按需补建，兼作启动失败后的补齐入口）
+    if old_settings.group_configs != new_settings.group_configs {
+        log::info!("[settings] 分组测速配置变化，同步探测调度参数");
+        let handle = app_handle.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(e) = crate::probe::ensure_pipeline(&handle, false).await {
+                log::warn!("[settings] 分组测速配置同步探测面失败: {}", e);
+            }
+        });
     }
 
     ApiResponse::ok(())

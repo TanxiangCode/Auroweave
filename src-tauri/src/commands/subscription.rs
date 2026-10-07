@@ -538,7 +538,6 @@ async fn build_and_apply_config(
         .with_ports(mixed_port, clash_api_port)
         .with_allow_lan(settings.allow_lan)
         .with_local_rule_sets(geosite_cn_path, geoip_cn_path)
-        .with_group_configs(settings.group_configs.clone())
         .with_custom_groups(settings.custom_group_rules.clone())
         .with_unlock_state(unlock_state)
         .with_dns(
@@ -559,11 +558,13 @@ async fn build_and_apply_config(
         let _ = fs::copy(&config_path, &backup_path);
     }
 
-    fs::write(
-        &config_path,
-        serde_json::to_string_pretty(&config_json).unwrap_or_default(),
-    )
-    .map_err(|e| AppError::Io(format!("保存 config.json 失败: {}", e)))?;
+    // 原子写（tmp+rename）+ 序列化失败即报错：旧实现直接 fs::write 覆盖主
+    // config.json 且 unwrap_or_default()——写一半崩溃会留下截断文件，
+    // 序列化失败会写入 "null"，两者都会让下次内核启动拒载。
+    let serialized = serde_json::to_string_pretty(&config_json)
+        .map_err(|e| AppError::Config(format!("序列化 config.json 失败: {}", e)))?;
+    crate::fs_utils::atomic_write(&config_path, serialized.as_bytes())
+        .map_err(|e| AppError::Io(format!("保存 config.json 失败: {}", e)))?;
 
     // 应用 TUN / 端口等设置覆写
     let _ = crate::commands::settings::rebuild_config_from_settings(app_handle);
@@ -610,25 +611,19 @@ async fn build_and_apply_config(
     // 节点，纯属重复劳动；更糟的是它阻塞在「网络已重载、组还没选出节点」的
     // 窗口里，正是用户感知「恢复网络很慢」的那段。
     //
-    // 现在改为：把新节点集交给探测面（常驻 test-core，独立进程），延迟测量
-    // 与选择都不再占用主实例，也不阻塞订阅刷新返回。
+    // 现在改为：ensure_pipeline（幂等）——refresh 补表 + 按需补建选点器/
+    // 调度循环/健康守卫。启动时探测面 refresh 失败的场景由这里兜底补齐，
+    // 自动切换不再整场静默失效。
     if api_ready {
-        let probe = app_handle.state::<std::sync::Arc<crate::probe::scheduler::ProbeScheduler>>();
-        match collect_active_outbounds() {
-            Ok(nodes) if !nodes.is_empty() => {
-                let sch = probe.inner().clone();
-                // 订阅刷新是同步语义，但重建常驻内核需 await；
-                // 此处只投递刷新意图，实际重建在探测循环内完成
-                tauri::async_runtime::spawn(async move {
-                    if let Err(e) = sch.refresh(nodes, false).await {
-                        log::warn!("[subscription] 探测面刷新失败（不影响代理可用性）: {}", e);
-                    }
-                });
-                log::info!("[subscription] 已将节点集交由探测面，延迟测量不再阻塞刷新");
+        // 订阅刷新是同步语义，但重建常驻内核需 await；
+        // 此处只投递刷新意图，实际重建在探测循环内完成
+        let handle = app_handle.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(e) = crate::probe::ensure_pipeline(&handle, false).await {
+                log::warn!("[subscription] 探测面刷新失败（不影响代理可用性）: {}", e);
             }
-            Ok(_) => log::info!("[subscription] 订阅无有效节点，跳过探测面刷新"),
-            Err(e) => log::warn!("[subscription] 读取节点失败，跳过探测面刷新: {}", e),
-        }
+        });
+        log::info!("[subscription] 已将节点集交由探测面，延迟测量不再阻塞刷新");
     }
 
     // 同步系统代理状态
@@ -1320,7 +1315,6 @@ pub async fn subscription_inspect(
             geosite_path.exists().then(|| geosite_path.to_string_lossy().to_string()),
             geoip_path.exists().then(|| geoip_path.to_string_lossy().to_string()),
         )
-        .with_group_configs(settings.group_configs.clone())
         .with_custom_groups(settings.custom_group_rules.clone())
         .with_unlock_state(unlock_state)
         .with_dns(

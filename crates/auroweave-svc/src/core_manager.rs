@@ -6,8 +6,10 @@
 /// 管理员权限），可创建 TUN 虚拟网卡等需要特权的 inbound。
 ///
 /// - **启动流程** (`start`):
-///   1. 状态守卫：Running 先停止再重启；Starting 视为并发调用直接拒绝
-///   2. 短锁置 Starting 后立即释放（锁不跨 1.5s 早期退出检测等待）
+///   1. 生命周期串行锁（与前端侧 SidecarManager 的 lifecycle_lock 同型）：
+///      防止并发 RELOAD_CONFIG 双 spawn、pid 槽位被后者覆盖导致前一个进程
+///      脱管成孤儿、GET_STATUS 从此说谎
+///   2. 状态守卫：Running 先停止再重启；Starting 视为并发调用直接拒绝
 ///   3. 定位 sing-box 二进制（多路径候选 + 按修改时间选最新）
 ///   4. 将配置内容写入缓存文件 `%ProgramData%\Auroweave\config\config.json`
 ///   5. 使用 `tokio::process::Command` 拉起子进程，Windows 上隐藏窗口
@@ -18,12 +20,19 @@
 ///   10. 进程退出监听：spawn 后台任务监听 child.wait()，进程退出后自动更新状态
 ///
 /// - **停止流程** (`stop`):
-///   1. 取出 PID（take 后 pid 字段为 None）
-///   2. 在 kill 前比对进程启动时间，防止 PID 被复用后误杀无关进程
-///   3. 通过 `tokio::task::spawn_blocking` 执行 `taskkill /F /PID` 强制终止
+///   1. 置主动停机标记（崩溃监督器据此不重启）
+///   2. 取出 PID（take 后 pid 字段为 None）
+///   3. 在 kill 前比对进程启动时间，防止 PID 被复用后误杀无关进程
+///   4. 通过 `tokio::task::spawn_blocking` 执行 `taskkill /F /PID` 强制终止
 ///      （外部进程创建阻塞时长可控，通常 < 100ms，不占用异步 worker 线程）
-///   4. 等待 500ms 确保进程释放资源
-///   5. 更新状态为 Stopped
+///   5. 等待 500ms 确保进程释放资源
+///   6. 更新状态为 Stopped
+///
+/// - **崩溃自愈** (`spawn_crash_supervisor`):
+///   服务进程内常驻监督任务：观测 Running→Stopped 的**非主动**迁移即按
+///   有限次指数退避（1s/4s/16s）重启内核，复用最近一次成功启动的配置内容。
+///   旧实现崩溃后只清理状态——服务模式下没有 GUI 守护兜底，内核崩溃等于
+///   代理静默失效直到用户手动干预。
 ///
 /// 线程安全：pid 和 status 均使用 `tokio::sync::Mutex`，可安全跨 await 边界传递。
 use std::path::PathBuf;
@@ -47,6 +56,26 @@ pub struct CoreManager {
     /// 用于 stop 时防 PID 复用：若 PID 对应进程的当前启动时间与记录不符，
     /// 说明原进程已退出、PID 被系统复用到无关进程，拒绝 taskkill。
     started_at: Arc<Mutex<Option<u64>>>,
+    /// 生命周期串行锁：串行化 start/stop 全流程（含 1.5s 早期退出检测）。
+    /// 与 GUI 侧 SidecarManager::lifecycle_lock 同型——服务端此前没有对应物，
+    /// 并发 RELOAD_CONFIG 会双 spawn：后启动者覆盖 pid 槽位，前者脱管成孤儿，
+    /// 且后者的内核因端口冲突退出后把状态置为 Stopped，而实际内核在跑。
+    lifecycle_lock: Arc<Mutex<()>>,
+    /// 最近一次成功启动使用的配置内容（崩溃自愈重启复用）
+    last_config: Arc<Mutex<Option<String>>>,
+    /// 主动停机标记：stop() 置位、start() 成功后清零
+    intentional_stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// 崩溃自愈参数
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl CoreManager {
+    /// 最大连续重启次数（超过后放弃，等待 IPC 下发新配置时恢复）
+    pub const MAX_CONSECUTIVE_RESTARTS: u32 = 3;
+    /// 运行稳定多久后重置连续崩溃计数
+    pub const STABLE_RUNTIME_SECS: u64 = 300;
+    /// 重启退避序列（秒）
+    pub const RESTART_BACKOFF_SECS: [u64; 3] = [1, 4, 16];
 }
 
 impl CoreManager {
@@ -55,6 +84,9 @@ impl CoreManager {
             pid: Arc::new(Mutex::new(None)),
             status: Arc::new(Mutex::new(CoreStatus::Stopped)),
             started_at: Arc::new(Mutex::new(None)),
+            lifecycle_lock: Arc::new(Mutex::new(())),
+            last_config: Arc::new(Mutex::new(None)),
+            intentional_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -85,6 +117,14 @@ impl CoreManager {
     /// 现改为：置 Starting 后立即释放锁，检测与拉起过程全部在锁外进行，
     /// 仅在提交最终状态时短暂重新获取。
     pub async fn start(&self, config_content: &str) -> Result<(), String> {
+        // 生命周期串行：整个 start（含 stop+restart 与 1.5s 早期退出检测）持有，
+        // 并发 RELOAD_CONFIG 在此排队而非交错执行
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        self.start_locked(config_content).await
+    }
+
+    /// start 的锁内实现（调用方必须已持有 lifecycle_lock）
+    async fn start_locked(&self, config_content: &str) -> Result<(), String> {
         // ---- 阶段1: 状态守卫（短锁）----
         // Running: 先停止再重启；Starting: 视为并发重复调用，直接拒绝
         {
@@ -93,7 +133,7 @@ impl CoreManager {
                 CoreStatus::Running => {
                     info!("sing-box 已经在运行，准备重启...");
                     drop(status_guard);
-                    self.stop().await?;
+                    self.stop_locked().await?;
                     // stop 已将状态置为 Stopped，此处无需再取锁
                 }
                 CoreStatus::Starting => {
@@ -102,6 +142,10 @@ impl CoreManager {
                 _ => {}
             }
         }
+
+        // 新一轮启动 = 非主动停机（崩溃监督器依据）
+        self.intentional_stop
+            .store(false, std::sync::atomic::Ordering::SeqCst);
 
         // ---- 阶段2: 短锁置 Starting 后立即释放 ----
         *self.status.lock().await = CoreStatus::Starting;
@@ -276,6 +320,13 @@ impl CoreManager {
         *self.pid.lock().await = Some(pid_val);
         *self.started_at.lock().await = started_at;
         *self.status.lock().await = CoreStatus::Running;
+        // 在此（而非函数入口）清除主动停机标记：Running→stop_locked→restart
+        // 的重载路径中，stop_locked 会把标记置回 true，若不在 Running 提交前
+        // 清零，新内核随后的崩溃会被监督器误判为「主动停机」而拒绝自愈
+        self.intentional_stop
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        // 记录本次配置内容，崩溃自愈重启复用
+        *self.last_config.lock().await = Some(config_content.to_string());
 
         // ---- 阶段10: 后台监听进程退出 ----
         // 将 child 的所有权转移到后台任务，避免多重 wait 卡死
@@ -317,6 +368,15 @@ impl CoreManager {
     /// 4. 等待 500ms 确保进程释放资源
     /// 5. 更新状态为 Stopped
     pub async fn stop(&self) -> Result<(), String> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        self.stop_locked().await
+    }
+
+    /// stop 的锁内实现（调用方必须已持有 lifecycle_lock）
+    async fn stop_locked(&self) -> Result<(), String> {
+        // 先置主动停机标记再杀进程：崩溃监督器据此不把本次退出当崩溃重启
+        self.intentional_stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let (pid_opt, started_at) = {
             let mut pid_guard = self.pid.lock().await;
             let mut started_guard = self.started_at.lock().await;
@@ -431,6 +491,82 @@ impl CoreManager {
             let _ = pid;
             None
         }
+    }
+
+    /// 崩溃自愈监督任务：进程内常驻，观测 Running→Stopped 的非主动迁移即重启
+    ///
+    /// 服务模式下没有 GUI 侧 proxy_guard 兜底——内核 OOM/崩溃后旧实现只把状态
+    /// 置为 Stopped，代理静默失效直到用户手动干预。此处按有限次指数退避
+    /// （1s/4s/16s）自动重启，复用最近一次成功启动的配置内容；重启用尽后放弃，
+    /// 等待 IPC 下发新配置时恢复。
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn spawn_crash_supervisor(self: Arc<Self>) {
+        tokio::spawn(async move {
+            let mut was_running = false;
+            let mut consecutive: u32 = 0;
+            let mut last_start = tokio::time::Instant::now();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                // 稳定运行足够久后重置计数，避免长期抖动累积触发放弃
+                if last_start.elapsed().as_secs() > Self::STABLE_RUNTIME_SECS {
+                    consecutive = 0;
+                }
+                let (status, _) = self.get_status().await;
+                match status {
+                    CoreStatus::Running => {
+                        was_running = true;
+                    }
+                    CoreStatus::Stopped if was_running => {
+                        was_running = false;
+                        if self
+                            .intentional_stop
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            continue; // 主动停机（SHUTDOWN_CORE/RELOAD_CONFIG），不重启
+                        }
+                        consecutive += 1;
+                        if consecutive > Self::MAX_CONSECUTIVE_RESTARTS {
+                            error!(
+                                "[core_manager] sing-box 连续崩溃 {} 次，放弃自动重启",
+                                Self::MAX_CONSECUTIVE_RESTARTS
+                            );
+                            continue;
+                        }
+                        let delay = Self::RESTART_BACKOFF_SECS
+                            [((consecutive - 1) as usize).min(Self::RESTART_BACKOFF_SECS.len() - 1)];
+                        warn!(
+                            "[core_manager] 检测到 sing-box 异常退出，{}s 后自动重启（第 {}/{} 次）",
+                            delay, consecutive, Self::MAX_CONSECUTIVE_RESTARTS
+                        );
+                        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                        // 退避窗口内可能有新的 IPC 指令（RELOAD_CONFIG/SHUTDOWN_CORE）：
+                        // 仅当仍为 Stopped 且非主动停机时才执行重启
+                        let (cur_status, _) = self.get_status().await;
+                        if cur_status != CoreStatus::Stopped
+                            || self
+                                .intentional_stop
+                                .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            continue;
+                        }
+                        let Some(cfg) = self.last_config.lock().await.clone() else {
+                            continue;
+                        };
+                        match self.start(&cfg).await {
+                            Ok(()) => {
+                                warn!("[core_manager] sing-box 已自动重启（第 {} 次尝试成功）", consecutive);
+                                last_start = tokio::time::Instant::now();
+                            }
+                            Err(e) => {
+                                error!("[core_manager] 自动重启失败（第 {}/{} 次）: {}",
+                                    consecutive, Self::MAX_CONSECUTIVE_RESTARTS, e);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
     }
 
     /// 解析 sing-box 二进制路径

@@ -55,72 +55,86 @@ pub struct IpcResponse {
 pub async fn send_ipc_request(action: &str, config_content: Option<&str>) -> Result<IpcResponse, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    // 整体超时：服务端 hang（CoreManager 死锁/磁盘卡顿）时调用方不能永久挂起。
+    // proxy_guard 每 30s 的 core_query_running 也走此客户端——无超时会让守护
+    // 循环整体冻结，残留清理随之失效。RELOAD_CONFIG 携带内核重启（服务端
+    // 停旧进程+起新进程+1.5s 检测），放宽到 30s；其余 10s。
+    let total_timeout = if action == "RELOAD_CONFIG" {
+        std::time::Duration::from_secs(30)
+    } else {
+        std::time::Duration::from_secs(10)
+    };
+
     log::info!("[ipc_client] 准备发送 IPC 请求: action={}, 参数长度={}", action, config_content.map(|c| c.len()).unwrap_or(0));
 
-    // ---- 步骤1: 加载安全令牌 ----
-    // 从明文 token 文件读取（文件 DACL 仅允许 SYSTEM/Admins 与安装用户读取）
-    let token = match load_token() {
-        Ok(t) => t,
-        Err(e) => {
-            log::error!("[ipc_client] 获取安全令牌 Token 失败: {}", e);
-            return Err(format!("本地服务验证 Token 获取失败: {}", e));
-        }
-    };
-
-    // ---- 步骤2: 连接服务管道 ----
-    // 若连接失败，通常意味着系统服务未启动或未安装
-    let mut client = match tokio::net::windows::named_pipe::ClientOptions::new().open(PIPE_NAME) {
-        Ok(c) => c,
-        Err(e) => {
-            log::error!("[ipc_client] 无法打开具名管道连接: {}", e);
-            return Err(format!("无法连接至服务控制管道 (可能服务未运行): {}", e));
-        }
-    };
-
-    // ---- 步骤3: 构建请求并按分帧协议发送 ----
-    // 8 字节 LE u64 长度头 + JSON 体（与服务端 read_framed_request 对齐）
-    let req = IpcRequest {
-        action: action.to_string(),
-        token,
-        config: config_content.map(|s| s.to_string()),
-    };
-    let req_bytes = serde_json::to_vec(&req).map_err(|e| format!("序列化请求失败: {}", e))?;
-    if req_bytes.len() as u64 > MAX_FRAME_LEN {
-        return Err(format!("请求体过大 ({} bytes)，超出分帧协议上限", req_bytes.len()));
-    }
-
-    let frame = [req_bytes.len() as u64].concat(req_bytes.as_slice());
-    client.write_all(&frame).await.map_err(|e| format!("向管道写入指令失败: {}", e))?;
-    client.flush().await.map_err(|e| format!("清空管道缓冲区失败: {}", e))?;
-
-    // ---- 步骤4: 接收并解析响应 ----
-    // 服务端以裸 JSON 直写管道（无长度前缀）。管道是字节流，单次 read 不保证读满，
-    // 循环 read 并增量尝试解析，直到 JSON 完整或连接 EOF。
-    let mut buf: Vec<u8> = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 8192];
-    let resp: IpcResponse = loop {
-        match client.read(&mut chunk).await {
-            Ok(0) => {
-                // EOF：用已收到的数据做最后一次解析尝试
-                break serde_json::from_slice(&buf).map_err(|e| format!("服务响应不完整或已断开: {}", e))?;
+    tokio::time::timeout(total_timeout, async {
+        // ---- 步骤1: 加载安全令牌 ----
+        // 从明文 token 文件读取（文件 DACL 仅允许 SYSTEM/Admins 与安装用户读取）
+        let token = match load_token() {
+            Ok(t) => t,
+            Err(e) => {
+                log::error!("[ipc_client] 获取安全令牌 Token 失败: {}", e);
+                return Err(format!("本地服务验证 Token 获取失败: {}", e));
             }
-            Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
-                if buf.len() as u64 > MAX_FRAME_LEN {
-                    return Err("服务响应超出大小上限".to_string());
-                }
-                // JSON 对象在完整前解析必然失败；完整后立即成功（serde_json::from_slice 全量校验）
-                if let Ok(r) = serde_json::from_slice::<IpcResponse>(&buf) {
-                    break r;
-                }
-                // 仍未解析成功：继续读取（服务端写完后保持连接直到客户端关闭）
-            }
-            Err(e) => return Err(format!("读取管道响应失败: {}", e)),
-        }
-    };
+        };
 
-    log::info!("[ipc_client] 收到 IPC 管道反馈: success={}, status={}", resp.success, resp.status);
-    Ok(resp)
+        // ---- 步骤2: 连接服务管道 ----
+        // 若连接失败，通常意味着系统服务未启动或未安装
+        let mut client = match tokio::net::windows::named_pipe::ClientOptions::new().open(PIPE_NAME) {
+            Ok(c) => c,
+            Err(e) => {
+                log::error!("[ipc_client] 无法打开具名管道连接: {}", e);
+                return Err(format!("无法连接至服务控制管道 (可能服务未运行): {}", e));
+            }
+        };
+
+        // ---- 步骤3: 构建请求并按分帧协议发送 ----
+        // 8 字节 LE u64 长度头 + JSON 体（与服务端 read_framed_request 对齐）
+        let req = IpcRequest {
+            action: action.to_string(),
+            token,
+            config: config_content.map(|s| s.to_string()),
+        };
+        let req_bytes = serde_json::to_vec(&req).map_err(|e| format!("序列化请求失败: {}", e))?;
+        if req_bytes.len() as u64 > MAX_FRAME_LEN {
+            return Err(format!("请求体过大 ({} bytes)，超出分帧协议上限", req_bytes.len()));
+        }
+
+        let frame = [req_bytes.len() as u64].concat(req_bytes.as_slice());
+        client.write_all(&frame).await.map_err(|e| format!("向管道写入指令失败: {}", e))?;
+        client.flush().await.map_err(|e| format!("清空管道缓冲区失败: {}", e))?;
+
+        // ---- 步骤4: 接收并解析响应 ----
+        // 服务端以裸 JSON 直写管道（无长度前缀）。管道是字节流，单次 read 不保证读满，
+        // 循环 read 并增量尝试解析，直到 JSON 完整或连接 EOF。
+        let mut buf: Vec<u8> = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 8192];
+        let resp: IpcResponse = loop {
+            match client.read(&mut chunk).await {
+                Ok(0) => {
+                    // EOF：用已收到的数据做最后一次解析尝试
+                    break serde_json::from_slice(&buf).map_err(|e| format!("服务响应不完整或已断开: {}", e))?;
+                }
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() as u64 > MAX_FRAME_LEN {
+                        return Err("服务响应超出大小上限".to_string());
+                    }
+                    // JSON 对象在完整前解析必然失败；完整后立即成功（serde_json::from_slice 全量校验）
+                    if let Ok(r) = serde_json::from_slice::<IpcResponse>(&buf) {
+                        break r;
+                    }
+                    // 仍未解析成功：继续读取（服务端写完后保持连接直到客户端关闭）
+                }
+                Err(e) => return Err(format!("读取管道响应失败: {}", e)),
+            }
+        };
+
+        log::info!("[ipc_client] 收到 IPC 管道反馈: success={}, status={}", resp.success, resp.status);
+        Ok(resp)
+    })
+    .await
+    .map_err(|_| format!("IPC 请求超时（{}s）: action={}", total_timeout.as_secs(), action))?
 }
 
 /// 加载 IPC 安全令牌（明文）

@@ -169,8 +169,22 @@ pub struct SidecarManager {
     /// 产生孤儿进程。注意：此锁会被持有跨 await（最长约 1.5s 早期退出检测），
     /// 不能被 get_status 等查询路径依赖。
     lifecycle_lock: Arc<Mutex<()>>,
+    /// 最近一次 start 使用的配置路径（崩溃自动重启复用）
+    last_config_path: Arc<Mutex<Option<String>>>,
+    /// 主动停止标记：stop_silent 置位、start 成功后清零。
+    /// 崩溃监督器据此区分「用户主动停机」与「内核异常退出」——前者绝不重启。
+    intentional_stop: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(target_os = "windows")]
     job: Option<crate::system::job::JobObject>,
+}
+
+/// 崩溃自动重启参数
+impl SidecarManager {
+    /// 单次崩溃事件内最大重启尝试次数（超过后放弃本轮，交由 proxy_guard
+    /// 静默清理系统代理；监听任务随之结束，下次 start 成功后自然重新计数）
+    const MAX_CONSECUTIVE_RESTARTS: u32 = 3;
+    /// 重启退避序列（秒）
+    const RESTART_BACKOFF_SECS: [u64; 3] = [1, 4, 16];
 }
 
 impl SidecarManager {
@@ -185,6 +199,8 @@ impl SidecarManager {
             status: Arc::new(Mutex::new(SidecarStatus::Stopped)),
             last_known_status: Arc::new(Mutex::new(None)),
             lifecycle_lock: Arc::new(Mutex::new(())),
+            last_config_path: Arc::new(Mutex::new(None)),
+            intentional_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(target_os = "windows")]
             job,
         }
@@ -442,6 +458,9 @@ impl SidecarManager {
     pub async fn stop_silent(&self) -> Result<(), AppError> {
         // 与 start 串行：避免 stop 期间另一个 start 又拉起新进程
         let _lifecycle = self.lifecycle_lock.lock().await;
+        // 先置主动停机标记再杀进程：崩溃监督器据此不把本次退出当崩溃重启
+        self.intentional_stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
 
         let child = self.process.lock().await.take();
 
@@ -526,6 +545,10 @@ impl SidecarManager {
             }
         }
         self.set_status(SidecarStatus::Starting).await;
+        // 新一轮启动 = 非主动停机状态（崩溃监督器的重启入口同样经过这里清零）
+        self.intentional_stop
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        *self.last_config_path.lock().await = Some(config_path.to_string());
 
         // ---- 阶段2: 定位 sing-box 可执行文件 ----
         let binary_path = Self::resolve_binary_path()?;
@@ -675,14 +698,20 @@ impl SidecarManager {
             }
         }
 
-        // ---- 阶段6b: 进程退出监听 ----
+        // ---- 阶段6b: 进程退出监听 + 崩溃自动重启 ----
         // 历史缺陷：Running 状态置位后无人监控子进程，内核崩溃/被系统杀死时
         // get_status 仍返回 Running，自愈体系（core_query_running 等）整体静默失效。
-        // 此处以低频轮询 try_wait 检测退出（不能移动 Child：stop 需要 kill 句柄），
-        // 退出时把状态回落 Stopped 并记录日志，供上层自愈逻辑感知。
+        // 此处以低频轮询 try_wait 检测退出。检测到**非主动停机**的退出时，
+        // 按有限次指数退避（1s/4s/16s）自动重启——旧实现只把状态回落 Stopped，
+        // 用户从「断网」变成「无声无息失去代理」，30s 后 proxy_guard 再把
+        // 系统代理关掉，全程无提示。重启用尽后放弃（proxy_guard 兜底收敛）。
         {
             let process = self.process.clone();
             let status = self.status.clone();
+            let last_known = self.last_known_status.clone();
+            let lifecycle = self.lifecycle_lock.clone();
+            let intentional = self.intentional_stop.clone();
+            let last_config_path = self.last_config_path.clone();
             tokio::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_millis(800));
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -698,12 +727,76 @@ impl SidecarManager {
                     };
                     if exited {
                         let cur = status.lock().await.clone();
-                        if matches!(cur, SidecarStatus::Running) {
-                            warn!("[sidecar] 检测到 sing-box 异常退出，状态回落 Stopped");
-                            *status.lock().await = SidecarStatus::Stopped;
-                            // last_known 缓存保持同步，避免 get_status 读到陈旧 Running
+                        if !matches!(cur, SidecarStatus::Running) {
+                            return; // stop() 已正常处理，避免重复干预
                         }
-                        return;
+                        // last_known 缓存同步，避免 get_status 读到陈旧 Running
+                        *status.lock().await = SidecarStatus::Stopped;
+                        *last_known.lock().await = Some(SidecarStatus::Stopped);
+
+                        if intentional.load(std::sync::atomic::Ordering::SeqCst) {
+                            return; // 主动停机，绝不重启
+                        }
+
+                        // 崩溃自动重启：有限次指数退避
+                        for attempt in 1..=Self::MAX_CONSECUTIVE_RESTARTS {
+                            let delay = Self::RESTART_BACKOFF_SECS
+                                [((attempt - 1) as usize).min(Self::RESTART_BACKOFF_SECS.len() - 1)];
+                            warn!(
+                                "[sidecar] 检测到 sing-box 异常退出，{}s 后自动重启（第 {}/{} 次）",
+                                delay,
+                                attempt,
+                                Self::MAX_CONSECUTIVE_RESTARTS
+                            );
+                            tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                            // 退避窗口内用户可能已主动 start/stop：以当前状态为准
+                            if intentional.load(std::sync::atomic::Ordering::SeqCst) {
+                                return;
+                            }
+                            let status_snapshot = status.try_lock().ok().map(|g| g.clone());
+                            if status_snapshot != Some(SidecarStatus::Stopped) {
+                                return;
+                            }
+                            let Some(cfg) = last_config_path.lock().await.clone() else {
+                                return;
+                            };
+                            // 串行化重启：与并发 start/stop 互斥
+                            let _lifecycle = lifecycle.lock().await;
+                            let status_snapshot = status.try_lock().ok().map(|g| g.clone());
+                            if status_snapshot != Some(SidecarStatus::Stopped) {
+                                return;
+                            }
+                            *status.lock().await = SidecarStatus::Starting;
+                            // 重启不经过 start()（会再 spawn 一个监听任务）：
+                            // 复用本任务直接拉起新进程并继续监听新句柄
+                            match Self::spawn_core_child(&cfg).await {
+                                Ok(new_child) => {
+                                    *process.lock().await = Some(new_child);
+                                    *status.lock().await = SidecarStatus::Running;
+                                    *last_known.lock().await = Some(SidecarStatus::Running);
+                                    warn!(
+                                        "[sidecar] sing-box 已自动重启（第 {} 次尝试成功）",
+                                        attempt
+                                    );
+                                    break; // 回到监听循环，继续监控新进程
+                                }
+                                Err(e) => {
+                                    error!("[sidecar] 自动重启失败（第 {}/{} 次）: {}",
+                                        attempt, Self::MAX_CONSECUTIVE_RESTARTS, e);
+                                    *status.lock().await = SidecarStatus::Stopped;
+                                    *last_known.lock().await = Some(SidecarStatus::Stopped);
+                                }
+                            }
+                            if attempt == Self::MAX_CONSECUTIVE_RESTARTS {
+                                error!(
+                                    "[sidecar] sing-box 连续崩溃 {} 次，放弃自动重启；\
+                                     系统代理将由守护进程静默收敛",
+                                    Self::MAX_CONSECUTIVE_RESTARTS
+                                );
+                                return;
+                            }
+                        }
+                        continue;
                     }
                     let running = matches!(*status.lock().await, SidecarStatus::Running);
                     if !running {
@@ -717,6 +810,90 @@ impl SidecarManager {
         self.set_status(SidecarStatus::Running).await;
         info!("sing-box 子进程启动成功");
         Ok(())
+    }
+
+    /// 仅拉起内核子进程（崩溃自动重启专用：不含状态守卫与监听任务 spawn）
+    ///
+    /// 与 `start` 的阶段 2-6 相同的定位二进制 → SUID 保障 → spawn → 日志转发 →
+    /// 早期退出检测 → 槽位存储流程；状态管理由调用方（监听任务）负责。
+    async fn spawn_core_child(config_path: &str) -> Result<Child, AppError> {
+        let binary_path = Self::resolve_binary_path()?;
+
+        #[cfg(target_os = "macos")]
+        let mut binary_path = binary_path;
+        #[cfg(target_os = "macos")]
+        {
+            let is_tun = std::fs::read_to_string(config_path)
+                .map(|c| c.contains("\"type\": \"tun\"") || c.contains("\"type\":\"tun\""))
+                .unwrap_or(false);
+            if is_tun {
+                if Self::is_tcc_protected_path(&binary_path) {
+                    binary_path = Self::stage_binary_outside_tcc(&binary_path)?;
+                }
+                // 重启路径静默尝试 SUID：已赋权则免密通过，未赋权则失败放弃
+                //（绝不在此弹密码框——用户不在场的崩溃重启不能阻塞 UI）
+                if !Self::is_privileged_binary(&binary_path) {
+                    return Err(AppError::Sidecar(
+                        "sing-box 未具备 SUID 权限，TUN 模式无法静默自动重启".to_string(),
+                    ));
+                }
+            }
+        }
+
+        use std::process::Stdio;
+        let mut child = tokio::process::Command::new(&binary_path)
+            .arg("run")
+            .arg("-c")
+            .arg(config_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| AppError::Sidecar(format!("拉起 sing-box 失败: {}", e)))?;
+
+        // 日志转发（与 start 一致：stderr 环形缓冲 + 内核日志文件）
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let kernel_log = KernelLogFile::open();
+        if let Some(stderr) = stderr {
+            let log_file = kernel_log.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, BufReader};
+                let mut reader = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    error!("[sing-box error] {}", line);
+                    log_file.append(&format!("[ERR] {}", line));
+                }
+            });
+        }
+        if let Some(stdout) = stdout {
+            let log_file = kernel_log.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, BufReader};
+                let mut reader = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    info!("[sing-box] {}", line);
+                    log_file.append(&format!("[INF] {}", line));
+                }
+            });
+        }
+
+        // 早期退出检测：spawn 后短暂窗口内死亡视为重启失败（配置错/端口冲突）
+        for _ in 0..10 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            match child.try_wait() {
+                Ok(Some(exit_status)) => {
+                    return Err(AppError::Sidecar(format!(
+                        "sing-box 重启后立即退出，退出码: {:?}",
+                        exit_status.code()
+                    )));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!("检查 sing-box 进程状态时出现警告: {}", e);
+                }
+            }
+        }
+        Ok(child)
     }
 
     /// 兼容接口：通过 SUID 启动 sing-box（macOS TUN 模式直接调用 start）

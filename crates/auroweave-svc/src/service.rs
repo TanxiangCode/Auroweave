@@ -88,6 +88,8 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
 
     let core_manager = Arc::new(CoreManager::new());
+    // 崩溃自愈监督：服务模式无 GUI 守护兜底，内核崩溃须自动重启
+    core_manager.clone().spawn_crash_supervisor();
     let ipc_server = Arc::new(IpcServer::new(core_manager.clone()));
 
     // 上报运行中状态
