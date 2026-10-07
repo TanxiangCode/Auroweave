@@ -180,11 +180,19 @@ pub struct SidecarManager {
 
 /// 崩溃自动重启参数
 impl SidecarManager {
-    /// 单次崩溃事件内最大重启尝试次数（超过后放弃本轮，交由 proxy_guard
-    /// 静默清理系统代理；监听任务随之结束，下次 start 成功后自然重新计数）
+    /// 连续崩溃自动重启的上限（**跨崩溃事件**计数，与 svc 侧 CoreManager 同型）
+    ///
+    /// 计数只在内核活过 `CRASH_STABLE_UPTIME_SECS` 后归零：每次拉起后几秒就再崩
+    /// 的循环若按「单次事件」计数，会永远拿到满额的 3 次重试——每轮最长
+    /// 1+4+16=21s 退避加抢端口，反复拉起本身就是故障源。用尽后放弃，
+    /// 交由 proxy_guard 静默清理系统代理。
     const MAX_CONSECUTIVE_RESTARTS: u32 = 3;
+    /// 单次崩溃事件内的退避重试次数（1s → 4s → 16s）
+    const RESTART_BACKOFF_PER_EVENT: u32 = 3;
     /// 重启退避序列（秒）
     const RESTART_BACKOFF_SECS: [u64; 3] = [1, 4, 16];
+    /// 连续重启计数的归零门槛（秒）：运行满该时长后崩溃视为独立事件
+    const CRASH_STABLE_UPTIME_SECS: u64 = 300;
 }
 
 impl SidecarManager {
@@ -701,10 +709,11 @@ impl SidecarManager {
         // ---- 阶段6b: 进程退出监听 + 崩溃自动重启 ----
         // 历史缺陷：Running 状态置位后无人监控子进程，内核崩溃/被系统杀死时
         // get_status 仍返回 Running，自愈体系（core_query_running 等）整体静默失效。
-        // 此处以低频轮询 try_wait 检测退出。检测到**非主动停机**的退出时，
-        // 按有限次指数退避（1s/4s/16s）自动重启——旧实现只把状态回落 Stopped，
+        // 此处以低频轮询 try_wait 检测退出。检测到**非主动停机**的退出时，先按
+        // 1s/4s/16s 有限次退避把内核拉回来——旧实现只把状态回落 Stopped，
         // 用户从「断网」变成「无声无息失去代理」，30s 后 proxy_guard 再把
-        // 系统代理关掉，全程无提示。重启用尽后放弃（proxy_guard 兜底收敛）。
+        // 系统代理关掉，全程无提示。跨崩溃事件的额度用尽（连续 3 次拉起后
+        // 都没活满 300s）才放弃，交由 proxy_guard 兜底收敛。
         {
             let process = self.process.clone();
             let status = self.status.clone();
@@ -715,6 +724,9 @@ impl SidecarManager {
             tokio::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_millis(800));
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                // 跨崩溃事件的重启额度，与「本次内核开始运行的时刻」配对使用
+                let mut restarts_used: u32 = 0;
+                let mut up_since = tokio::time::Instant::now();
                 loop {
                     interval.tick().await;
                     let exited = {
@@ -738,14 +750,35 @@ impl SidecarManager {
                             return; // 主动停机，绝不重启
                         }
 
-                        // 崩溃自动重启：有限次指数退避
-                        for attempt in 1..=Self::MAX_CONSECUTIVE_RESTARTS {
+                        // 内核活过门槛时长后崩溃视为独立事件，重启额度复位；
+                        // 否则「拉起→几秒再崩」的循环每轮都能拿满退避重试次数
+                        if up_since.elapsed()
+                            >= std::time::Duration::from_secs(Self::CRASH_STABLE_UPTIME_SECS)
+                        {
+                            restarts_used = 0;
+                        }
+                        if restarts_used >= Self::MAX_CONSECUTIVE_RESTARTS {
+                            error!(
+                                "[sidecar] sing-box 连续 {} 次自动重启后仍未稳定运行（<{}s），\
+                                 放弃自愈；系统代理将由守护进程静默收敛",
+                                Self::MAX_CONSECUTIVE_RESTARTS,
+                                Self::CRASH_STABLE_UPTIME_SECS
+                            );
+                            return;
+                        }
+                        restarts_used += 1;
+
+                        // 崩溃自动重启：本次事件内按 1s/4s/16s 有限次退避
+                        for attempt in 1..=Self::RESTART_BACKOFF_PER_EVENT {
                             let delay = Self::RESTART_BACKOFF_SECS
                                 [((attempt - 1) as usize).min(Self::RESTART_BACKOFF_SECS.len() - 1)];
                             warn!(
-                                "[sidecar] 检测到 sing-box 异常退出，{}s 后自动重启（第 {}/{} 次）",
+                                "[sidecar] 检测到 sing-box 异常退出，{}s 后自动重启（\
+                                 本事件第 {}/{} 次，累计第 {}/{} 次）",
                                 delay,
                                 attempt,
+                                Self::RESTART_BACKOFF_PER_EVENT,
+                                restarts_used,
                                 Self::MAX_CONSECUTIVE_RESTARTS
                             );
                             tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
@@ -762,6 +795,13 @@ impl SidecarManager {
                             };
                             // 串行化重启：与并发 start/stop 互斥
                             let _lifecycle = lifecycle.lock().await;
+                            // 取锁前查过一次，但 `stop_silent` 正是**持 lifecycle 锁**
+                            // 置 intentional_stop 的：拿锁后必须复查，否则退避窗口内
+                            // 的主动停机会被本监督器复活（旧实现只比对了 status，
+                            // 而主动停机后的 status 同样是 Stopped，区分不了两种来源）
+                            if intentional.load(std::sync::atomic::Ordering::SeqCst) {
+                                return;
+                            }
                             let status_snapshot = status.try_lock().ok().map(|g| g.clone());
                             if status_snapshot != Some(SidecarStatus::Stopped) {
                                 return;
@@ -775,23 +815,25 @@ impl SidecarManager {
                                     *status.lock().await = SidecarStatus::Running;
                                     *last_known.lock().await = Some(SidecarStatus::Running);
                                     warn!(
-                                        "[sidecar] sing-box 已自动重启（第 {} 次尝试成功）",
+                                        "[sidecar] sing-box 已自动重启（本事件第 {} 次尝试成功）",
                                         attempt
                                     );
+                                    // 新的运行起点：稳定运行满门槛后额度复位
+                                    up_since = tokio::time::Instant::now();
                                     break; // 回到监听循环，继续监控新进程
                                 }
                                 Err(e) => {
-                                    error!("[sidecar] 自动重启失败（第 {}/{} 次）: {}",
-                                        attempt, Self::MAX_CONSECUTIVE_RESTARTS, e);
+                                    error!("[sidecar] 自动重启失败（本事件第 {}/{} 次）: {}",
+                                        attempt, Self::RESTART_BACKOFF_PER_EVENT, e);
                                     *status.lock().await = SidecarStatus::Stopped;
                                     *last_known.lock().await = Some(SidecarStatus::Stopped);
                                 }
                             }
-                            if attempt == Self::MAX_CONSECUTIVE_RESTARTS {
+                            if attempt == Self::RESTART_BACKOFF_PER_EVENT {
                                 error!(
-                                    "[sidecar] sing-box 连续崩溃 {} 次，放弃自动重启；\
-                                     系统代理将由守护进程静默收敛",
-                                    Self::MAX_CONSECUTIVE_RESTARTS
+                                    "[sidecar] sing-box 本次崩溃事件退避重试 {} 次仍拉不起，\
+                                     放弃自动重启；系统代理将由守护进程静默收敛",
+                                    Self::RESTART_BACKOFF_PER_EVENT
                                 );
                                 return;
                             }
