@@ -250,9 +250,6 @@ pub fn run() {
                 // ensure_pipeline 幂等：refresh + 选点器 + 调度循环 + 守卫按需
                 // 补建（启动 refresh 失败后，订阅刷新会经同一入口补齐管线）。
                 // 「分组测速设置」的 interval/tolerance/url 也在此注入探测面。
-                // ensure_pipeline 幂等：refresh + 选点器 + 调度循环 + 守卫按需
-                // 补建（启动 refresh 失败后，订阅刷新会经同一入口补齐管线）。
-                // 「分组测速设置」的 interval/tolerance/url 也在此注入探测面。
                 if let Err(e) = probe::ensure_pipeline(&app_handle, true).await {
                     log::warn!("[probe] 探测面启动失败（不影响主实例代理，订阅刷新时将重试）: {}", e);
                 }

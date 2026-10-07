@@ -75,6 +75,18 @@ pub fn pipeline_configs_from_settings(
     (probe_cfg, sel_cfg)
 }
 
+/// `ensure_pipeline` 入口锁
+///
+/// 启动 setup、订阅刷新、settings 保存三处并发调用会在同一瞬间都看见「选点器
+/// 缺位」，各建一个 AutoSelector：后挂载的把先挂载的挤掉，而守卫槽里留的是
+/// **被弃用的那个**——它的 switch_lock / 手选 pin / 挂起标志与真正在跑的选点器
+/// 完全脱钩，手选保护与切换互斥同时失效。
+static PIPELINE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+fn pipeline_lock() -> &'static tokio::sync::Mutex<()> {
+    PIPELINE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// 确保探测管线（表 refresh → 选点器 → 调度循环 → 健康守卫）完整就绪
 ///
 /// **幂等**：已就绪的组件只做必要的 refresh/成员同步，缺失的组件按序补建。
@@ -90,6 +102,7 @@ pub async fn ensure_pipeline(
         log::info!("[probe] 暂无节点，跳过探测管线");
         return Ok(());
     }
+    let _entry = pipeline_lock().lock().await;
     let probe = app.state::<std::sync::Arc<ProbeScheduler>>().inner().clone();
     let settings = crate::commands::settings::settings_get_internal(app);
     let (probe_cfg, sel_cfg) = pipeline_configs_from_settings(&settings);
@@ -97,36 +110,112 @@ pub async fn ensure_pipeline(
     probe.update_config(probe_cfg).await;
     probe.refresh(nodes, restore_history).await?;
 
-    if probe.has_selector().await {
+    // 选点器：缺位则补建，已存在则同步参数。两条路径都要走到守卫补建，
+    // 旧实现在「已挂载」分支直接 return，守卫只在选点器新建那一路才存在。
+    let sel: Option<std::sync::Arc<AutoSelector>> = if probe.has_selector().await {
+        let existing = probe.selector_arc().await;
         // 已挂载：同步选点参数（tolerance 变化即时生效）；成员 refresh 内已同步
-        if let Some(sel) = probe.selector_arc().await {
-            sel.update_config(sel_cfg).await;
+        if let Some(s) = existing.as_ref() {
+            s.update_config(sel_cfg).await;
         }
-        probe.ensure_loop();
-        return Ok(());
-    }
-
-    // 选点器缺位：auto 已是 selector，「选谁」由 AutoSelector 依据节点表经
-    // ClashAPI 下发。此时 auto 已持有内核从 cache 恢复的上次选择，
-    // 即「网络先可用，优选后收敛」。
-    let sel = std::sync::Arc::new(AutoSelector::new(sel_cfg, probe.table()));
-    probe.attach_selector(sel.clone()).await;
+        existing
+    } else {
+        // auto 已是 selector，「选谁」由 AutoSelector 依据节点表经 ClashAPI
+        // 下发。此时 auto 已持有内核从 cache 恢复的上次选择，
+        // 即「网络先可用，优选后收敛」。
+        let new_sel = std::sync::Arc::new(AutoSelector::new(sel_cfg, probe.table()));
+        probe.attach_selector(new_sel.clone()).await;
+        Some(new_sel)
+    };
     probe.ensure_loop();
 
     // 健康守卫：故障转移的主检测器。每 1s 测一次**主实例**当前节点（用户
     // 真实路径），连续 2 次失败即切换。内核做不到这件事——urltest 只在
     // interval 定时点重测，而 370 节点下缩短 interval 会产生 74 req/s 的
     // 探测洪峰（实测 10 成员 interval=5s 即 10 req/s）。
-    let slot = app.state::<GuardSlot>();
-    let mut g = slot.0.lock().unwrap_or_else(|e| e.into_inner());
-    if g.is_none() {
-        let guard = std::sync::Arc::new(ActiveHealthGuard::new(
-            HealthGuardConfig::default(),
-            probe.table(),
-            sel,
-        ));
-        guard.clone().spawn_loop();
-        *g = Some(guard);
+    if let Some(sel) = sel {
+        let slot = app.state::<GuardSlot>();
+        let mut g = slot.0.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            let guard = std::sync::Arc::new(ActiveHealthGuard::new(
+                HealthGuardConfig::default(),
+                probe.table(),
+                sel,
+            ));
+            guard.clone().spawn_loop();
+            *g = Some(guard);
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod pipeline_config_tests {
+    use super::pipeline_configs_from_settings;
+    use super::SelectorConfig;
+    use crate::probe::scheduler::ProbeConfig;
+    use crate::commands::settings::{AppSettings, GroupTestConfig};
+
+    fn auto_group(
+        interval: Option<u64>,
+        tolerance: Option<u64>,
+        url: Option<&str>,
+    ) -> AppSettings {
+        let mut s = AppSettings::default();
+        s.group_configs.insert(
+            "auto".to_string(),
+            GroupTestConfig {
+                interval,
+                tolerance,
+                url: url.map(str::to_string),
+            },
+        );
+        s
+    }
+
+    #[test]
+    fn group_settings_reach_probe_and_selector() {
+        let (probe, sel) =
+            pipeline_configs_from_settings(&auto_group(Some(900), Some(120), Some("  http://example.com/204  ")));
+        assert_eq!(probe.standby_interval_ms, 900_000);
+        assert_eq!(probe.url, "http://example.com/204");
+        assert_eq!(sel.min_gain_ms, 120);
+    }
+
+    #[test]
+    fn tolerance_and_interval_are_clamped_into_usable_range() {
+        assert_eq!(pipeline_configs_from_settings(&auto_group(None, Some(5000), None)).1.min_gain_ms, 1000);
+        assert_eq!(pipeline_configs_from_settings(&auto_group(None, Some(0), None)).1.min_gain_ms, 1);
+        // 上界 1h、下界 30s：interval=0 视为未设置，不得把调度间隔打成 0
+        assert_eq!(pipeline_configs_from_settings(&auto_group(Some(99999), None, None)).0.standby_interval_ms, 3_600_000);
+        assert_eq!(
+            pipeline_configs_from_settings(&auto_group(Some(0), None, None)).0.standby_interval_ms,
+            ProbeConfig::default().standby_interval_ms
+        );
+    }
+
+    #[test]
+    fn empty_url_keeps_the_probe_default_target() {
+        let (probe, _) = pipeline_configs_from_settings(&auto_group(None, None, Some("   ")));
+        assert_eq!(probe.url, ProbeConfig::default().url);
+    }
+
+    #[test]
+    fn only_the_auto_group_feeds_the_pipeline() {
+        // 其余分组的测速设置目前没有落点（消费点只有 auto），
+        // 若将来支持多组需要在 pipeline_configs_from_settings 里显式扩展
+        let mut s = AppSettings::default();
+        s.group_configs.insert(
+            "其他分组".to_string(),
+            GroupTestConfig {
+                interval: Some(1),
+                tolerance: Some(999),
+                url: Some("http://ignored/204".to_string()),
+            },
+        );
+        let (probe, sel) = pipeline_configs_from_settings(&s);
+        assert_eq!(probe.standby_interval_ms, ProbeConfig::default().standby_interval_ms);
+        assert_eq!(sel.min_gain_ms, SelectorConfig::default().min_gain_ms);
+        assert_eq!(probe.url, ProbeConfig::default().url);
+    }
 }
