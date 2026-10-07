@@ -26,6 +26,97 @@
 
 > 尚未发布的改动将在此累积。
 
+## [0.9.1] — 2026-10-07
+
+> **0.9.0 之后的稳定性修复**：自动切换、内核生命周期与节点管理界面三组缺陷修复，
+> 加一轮复盘补修的六处「机制到位、触发点缺失」。
+
+### Fixed
+
+- **自动切换稳定性：手选保护、pin 节流、切换互斥、管线补建**（`6cf508c`）
+  - 手动选点不再在一两个 tick 内被优选覆盖：`proxy_select_node` 通知 `AutoSelector`
+    记录用户 pin，驻留期（`hold_ms`）内常规优选不得越过，仅故障转移可越过；
+    `decide` 在当前节点缺少新鲜结果时改判 Hold——旧行为是「有候选就切」
+  - pin 节流：仅当内核当前选择发生变化时才 `pin_active`（立即探测新选择），稳态走
+    `touch_active` 只维持 Active 层不归零到期时间——此前当前节点被 1Hz 探测
+    （60 倍配额）且每 tick 全量拉 `/proxies`，构成自持循环
+  - `run_once` 全程持 `switch_lock`：探测 tick 与守卫故障转移并发进入时不再双重 PUT 连切
+  - `ensure_pipeline` 幂等入口：启动阶段 refresh 失败后，由订阅刷新与 settings 分组配置
+    变化补齐调度循环/选点器/守卫——此前自动切换会整场静默失效直到重启应用；
+    refresh 改为「先 `ensure_running` 后 `reset_to`」，拉起失败不再把新节点全部打入指数退避
+  - 守卫区分 ClashAPI 不可达（`DelayTestError::Transport`，跳过、不计失败、不写表）
+    与节点失败（按 504/503 映射 `FailureClass`）；`NoCandidate` 仅在状态变化时告警
+  - 测速隔离：单节点/批量测速走 selector 降级路径时挂起 `AutoSelector` 与守卫，
+    还原失败重试一次；手动测延迟失败改记 `record_manual_failure`（不进退避）
+  - 抗抖动选点：`best_of` 与当前节点取值改用近期样本中位数（`stable_rtt`），
+    抖动节点的单次离群低值不再夺得最优
+  - 「分组测速设置」的 interval/tolerance/url 经 `pipeline_configs_from_settings`
+    首次真正被消费（此前 UI 有入口、后端不消费）；`ClashApiClient` base_url 动态化，
+    改端口后选点器与守卫立即生效
+
+- **内核生命周期与配置层：崩溃自愈、原子写、remote DoH 强制项**（`2d2a527`）
+  - 崩溃自愈：sidecar 退出监听检测到非主动停机的退出后按 1s/4s/16s 有限次退避自动重启
+    （复用最近配置路径，`intentional_stop` 防误重启，用尽后交由 proxy_guard 收敛）——
+    旧实现只把状态置回 Stopped，用户「无声无息失去代理」
+  - 服务模式同型 supervisor：`crates/auroweave-svc` 的 CoreManager 补生命周期串行锁，
+    并发 `RELOAD_CONFIG` 不再双 spawn/状态说谎；服务模式不再依赖 GUI 兜底
+  - Windows：`stop_direct_tun_task` 移出 run_mode 分支判断之前（该函数按进程名强杀
+    aurodaemon/sing-box，无条件调用等于每次变更先杀系统服务）；服务 IPC 就绪等待放宽；
+    TUN 计划任务超时降级前先清场防双内核；服务模式失败回退增加自动恢复
+  - remote DoH 强制项：`canonical_remote_doh_server_value` 共享 helper，server 为域名时
+    自动补 `domain_resolver`（依据 `docs/sing-box_docs/dns/server/https.md`），URL 形态
+    自动剥离；`ConfigBuilder::build` 与 `rebuild_config_from_settings` 同源
+  - `auto` 组 `interrupt_exist_connections: true`：故障转移后挂在死节点上的存量连接
+    立即重建，不再等 TCP 超时（手动组保持 false）
+  - `settings_save` 改按配置内容哈希判定是否重启内核——字段白名单曾漏掉 DNS/分组等字段，
+    导致「改了静默不生效」
+  - 订阅链路 config.json 改原子写且序列化失败即报错（旧实现 `unwrap_or_default` 可写入
+    `null`）；IPC 客户端加整体超时（GET 10s / RELOAD 30s），守护循环不再被服务端 hang 冻结
+
+- **节点管理界面与 WebSocket 通道稳定性**（`cd79e95`）
+  - `proxy.store` 的 `fetchGroups` 补 catch：IPC 超时不再炸断 `onActivated` 链——这正是
+    15s 轮询定时器未创建、后续初始化全部被跳过的根源；`refreshGroups` 仅在结构或 `now`
+    变化时换血，消除每 15s 的全量重算与 RegExp 空跑；RegExp/关键词匹配预编译出节点循环
+  - `subscription.store` 导入/刷新/激活后清缓存并按原缓存键补拉节点，订阅变更后
+    `custom:*` 虚拟分组不再渲染陈旧节点池
+  - `ProxiesView` 的 `onActivated` 逐段兜底；切组失败回滚选中分组，不再显示误导性
+    「暂无可用节点」
+  - `speedtest.store` 以 `initDone` 哨兵等待未完成的 init（监听注册须先于 invoke），
+    已完成时不让出微任务以保住 0/total 进度同步契约；测速操作补错误 toast 与收尾保护
+  - `DnsPanel` 的 DoH 地址输入做规整校验（URL 形态剥离、IPv6 兼容），主备同址提示后
+    不再继续保存
+
+- **复盘补修：六处「机制到位、触发点缺失」**
+  - `clash-ws`：secret 拉取失败此前只有模块加载那一次预热，此后三条 WS 每次重连都裸着
+    出去（启用鉴权时全部 401）。现在构建 WS URL 时若 secret 仍缺失就地触发补齐，且
+    `success=false` 不再把空串写入缓存（空串会让 `!== null` 短路所有后续重试）
+  - `proxy.store`：`selectNode` 的序列号守卫此前写在 `await fetchGroupNodes()` 之后，而
+    `fetchGroupNodes` 内部已无条件写过 Map，过期回拉照样覆盖乐观状态、闪回依旧。
+    过期判定移到写入点
+  - `probe::ensure_pipeline`：选点器已存在时提前 return，跳过了守卫补建——「守卫按需
+    补建」只在选点器新建那一路成立。两条路径现在都走到；并加入口锁，避免订阅刷新与
+    settings 保存并发各建一个选点器（守卫槽里会留下被弃用的那个，其 `switch_lock`、
+    手选 pin、挂起标志与在跑的选点器脱钩）
+  - `sidecar`：崩溃监督器此前只在取 `lifecycle_lock` **之前**查 `intentional_stop`，
+    而 `stop_silent` 正是持该锁置位——退避窗口内的主动停机会被复活（拿到锁后只复查
+    status，而主动停机后的 status 同样是 Stopped，区分不了两种来源）。现在锁内复查
+  - `sidecar`：重启额度改为**跨崩溃事件**计数、内核活满 300s 才复位（与 svc 侧同型）。
+    旧计数只在单次事件内有效，「拉起→几秒再崩」的循环每轮都能拿满 1s/4s/16s 重试
+  - Windows 残留清理：`stop_direct_tun_task` 读 `svc.pid`/`singbox.pid`，但全仓没有
+    写入方，恒退化为按进程名子串强杀——服务模式宿主同为 `AuroDaemon.exe`，等于把用户
+    正在用的系统服务打死且不会自复位。现在提权计划任务模式（`run-task`）落这两个
+    PID 文件并在正常收尾时清除；读取侧先校验该 PID 当前镜像名（PID 文件天然滞后且
+    Windows 会复用 PID），按名兜底时排除 SCM 服务宿主，服务在跑时不按名强杀 sing-box
+
+### Tests
+
+- 新增 `tests/unit/clash-ws-secret.test.ts`（secret 补齐触发点与非空 token 最终带出）、
+  `tests/unit/proxy-select-node.test.ts`（过期回拉被丢弃 / 未超越的回拉正常写回）、
+  `src-tauri/src/probe/mod.rs` 内 `pipeline_config_tests`（分组设置到探测面与选点面的
+  映射、tolerance/interval 夹紧、空 URL 保默认、只有 auto 组有落点）
+- 基线：`cargo test --workspace` 228 passed / 7 ignored，`vitest` 12 文件 60 用例，
+  `vue-tsc --noEmit` 无错误
+
 ## [0.9.0] — 2026-09-29
 
 > **探测面重构与系统代理正确性修复**：把节点延迟收敛为唯一真相源，
