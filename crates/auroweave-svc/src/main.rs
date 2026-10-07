@@ -283,6 +283,9 @@ fn run_direct_task() -> Result<(), Box<dyn std::error::Error>> {
         let core_manager = crate::core_manager::CoreManager::new();
         core_manager.start(&config_content).await.map_err(|e| format!("启动 sing-box 失败: {}", e))?;
         tracing::info!("sing-box 进程启动成功，任务模式开始挂起。");
+        // 落 PID 文件：主程序 stop_direct_tun_task 依据这两个文件按 PID 精确清理
+        // 计划任务残留。只有本任务模式写，服务模式不写，二者因此不互相冒名。
+        write_task_pid_files(&cache_dir.join("config"), core_manager.get_status().await.1);
         
         // 读取 parent.pid 文件并监控
         let pid_file = cache_dir.join("config").join("parent.pid");
@@ -371,11 +374,49 @@ fn run_direct_task() -> Result<(), Box<dyn std::error::Error>> {
         
         // 优雅停止 core_manager
         let _ = core_manager.stop().await;
+        // 任务正常收尾：清掉自己的 PID 文件，避免主程序下一次读到陈旧 PID
+        clear_task_pid_files(&cache_dir.join("config"));
 
         Ok::<(), String>(())
     })?;
 
     Ok(())
+}
+
+/// 写入计划任务模式自身的与被托管内核的 PID 文件
+///
+/// 主程序清理提权计划任务残留时优先按 PID 精确终止；这两个文件缺失时它只能退化为
+/// 按进程名兜底，而服务模式的宿主同为 `AuroDaemon.exe`，按名兜底有误杀服务的风险。
+/// 文件天然滞后（任务被 `schtasks /end` 打断时来不及清理），读取方会先校验该 PID
+/// 当前的镜像名再动手。
+fn write_task_pid_files(config_dir: &std::path::Path, core_pid: Option<u32>) {
+    if let Err(e) = std::fs::create_dir_all(config_dir) {
+        tracing::warn!("创建 config 目录失败，PID 文件未写入: {}", e);
+        return;
+    }
+    if let Err(e) = std::fs::write(
+        config_dir.join("svc.pid"),
+        std::process::id().to_string(),
+    ) {
+        tracing::warn!("写入 svc.pid 失败: {}", e);
+    }
+    match core_pid {
+        Some(pid) => {
+            if let Err(e) = std::fs::write(config_dir.join("singbox.pid"), pid.to_string()) {
+                tracing::warn!("写入 singbox.pid 失败: {}", e);
+            }
+        }
+        None => {
+            let _ = std::fs::remove_file(config_dir.join("singbox.pid"));
+        }
+    }
+}
+
+/// 任务正常退出时移除 PID 文件
+fn clear_task_pid_files(config_dir: &std::path::Path) {
+    for name in ["svc.pid", "singbox.pid"] {
+        let _ = std::fs::remove_file(config_dir.join(name));
+    }
 }
 
 /// 查询指定 PID 进程的创建时间（Windows FILETIME，100ns 刻度，u64）

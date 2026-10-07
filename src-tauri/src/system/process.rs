@@ -87,6 +87,56 @@ pub fn find_pids_by_name(exe_name: &str) -> Vec<u32> {
         .collect()
 }
 
+/// 校验指定 PID 当前的镜像名是否包含关键词（不含 .exe 后缀，大小写不敏感）
+///
+/// PID 文件天然滞后：计划任务被 `schtasks /end` 打断时守护进程没机会清理文件，
+/// 而 Windows 会复用 PID。按 PID 强杀前先验名，避免把文件里的旧 PID 打到
+/// 一个已经换人的无辜进程上。
+#[cfg(target_os = "windows")]
+pub fn pid_matches_name(pid: u32, keyword: &str) -> bool {
+    let keyword = keyword.trim_end_matches(".exe").to_lowercase();
+    let mut sys = System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All);
+    sys.processes()
+        .iter()
+        .find(|(p, _)| p.as_u32() == pid)
+        .map(|(_, proc_)| {
+            proc_.name().to_string_lossy().to_lowercase().contains(&keyword)
+        })
+        .unwrap_or(false)
+}
+
+/// 查询 Windows 服务宿主进程的 PID（服务未安装/未运行时为 None）
+///
+/// 服务模式与提权计划任务模式跑的是同一个 `AuroDaemon.exe`，按进程名强杀会
+/// 连带杀掉 SCM 托管的服务宿主（SYSTEM 权限，taskkill 之后服务被打成
+/// stopped 且不会自复位）。这里取其 PID 供调用方**排除**。
+///
+/// 走 `sc queryex` 而非 `QueryServiceStatusEx`：与模块内既有的 schtasks/taskkill
+/// 调用方式一致，且不引入新的 FFI 结构体。
+#[cfg(target_os = "windows")]
+pub fn service_host_pid(service_name: &str) -> Option<u32> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let out = std::process::Command::new("sc")
+        .args(["queryex", service_name])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    // 形如 `        PID : 1234`（中文系统同样保留 "PID" 标签）；未运行时为 0
+    let line = text
+        .lines()
+        .find(|l| l.to_ascii_uppercase().contains("PID"))?;
+    let pid = line
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|t| !t.is_empty())?
+        .parse::<u32>()
+        .ok()?;
+    (pid > 0).then_some(pid)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemProcess {
     pub pid: u32,

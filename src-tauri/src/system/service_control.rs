@@ -34,7 +34,7 @@ mod win {
     /// 120 秒足够用户在正常节奏下完成密码输入/取消。
     const UAC_WAIT_TIMEOUT_MS: u32 = 120_000;
 
-    const SERVICE_NAME: &str = "AuroweaveCoreService";
+    pub(crate) const SERVICE_NAME: &str = "AuroweaveCoreService";
 
     /// 查询系统服务当前状态
     ///
@@ -438,54 +438,91 @@ pub async fn stop_direct_tun_task() -> Result<(), String> {
     let has_daemon = *running_status.get(crate::system::process::PROCESS_NAME_DAEMON).unwrap_or(&false);
     let has_singbox = *running_status.get(crate::system::process::PROCESS_NAME_SINGBOX).unwrap_or(&false);
 
-    // 提权任务模式下 AuroDaemon 会将 sing-box 的 PID 写入 config_dir 下的 pid 文件
+    // 提权计划任务模式（AuroDaemon run-task）把自身 PID 写入 svc.pid、被托管内核
+    // 的 PID 写入 singbox.pid；服务模式不写这两个文件，因此它们唯一指向任务残留。
     let daemon_pid = read_core_pid_file("singbox.pid");
     let svc_pid = read_core_pid_file("svc.pid");
 
     if has_daemon {
         log::info!("AuroDaemon 残留，按 PID 精确终止...");
-        let killed = match svc_pid {
-            Some(pid) => crate::system::process::force_kill_by_pid(pid),
-            None => {
-                // PID 不可得：按名查 PID 再逐个终止，避免 taskkill /IM 全局误杀
-                let pids = crate::system::process::find_pids_by_name(
-                    &format!("{}.exe", crate::system::process::PROCESS_NAME_DAEMON),
+        // PID 文件天然滞后（任务被打断时来不及清理）且 Windows 会复用 PID，
+        // 所以按 PID 杀之前先验镜像名
+        let precise = svc_pid
+            .filter(|pid| {
+                crate::system::process::pid_matches_name(
+                    *pid,
+                    crate::system::process::PROCESS_NAME_DAEMON,
+                )
+            })
+            .map(crate::system::process::force_kill_by_pid)
+            .unwrap_or(false);
+        if svc_pid.is_some() && !precise {
+            log::warn!("svc.pid 的 PID 已不属于 AuroDaemon（陈旧或被复用），改按名排查");
+        }
+        if !precise {
+            // 按名兜底必须排除 SCM 托管的服务宿主：服务模式的宿主同为
+            // AuroDaemon.exe，误杀等于把用户正在用的系统服务打死且不会自复位
+            let protected = crate::system::process::service_host_pid(win::SERVICE_NAME);
+            let pids: Vec<u32> = crate::system::process::find_pids_by_name(&format!(
+                "{}.exe",
+                crate::system::process::PROCESS_NAME_DAEMON
+            ))
+            .into_iter()
+            .filter(|pid| Some(*pid) != protected)
+            .collect();
+            if pids.is_empty() {
+                log::warn!(
+                    "AuroDaemon 残留只剩服务宿主（PID {:?}），跳过按名强杀",
+                    protected
                 );
-                if pids.is_empty() {
-                    crate::system::process::force_kill_process(&format!(
-                        "{}.exe",
-                        crate::system::process::PROCESS_NAME_DAEMON
-                    ))
-                } else {
-                    pids.iter().all(|pid| crate::system::process::force_kill_by_pid(*pid))
-                }
+            } else if !pids
+                .iter()
+                .all(|pid| crate::system::process::force_kill_by_pid(*pid))
+            {
+                log::warn!("AuroDaemon 残留进程终止失败（可能已自行退出）");
             }
-        };
-        if !killed {
-            log::warn!("AuroDaemon 残留进程终止失败（可能已自行退出）");
         }
     }
 
     if has_singbox {
         log::info!("sing-box 残留，按 PID 精确终止...");
-        let killed = match daemon_pid {
-            Some(pid) => crate::system::process::force_kill_by_pid(pid),
-            None => {
-                let pids = crate::system::process::find_pids_by_name(
-                    &format!("{}.exe", crate::system::process::PROCESS_NAME_SINGBOX),
-                );
+        let precise = daemon_pid
+            .filter(|pid| {
+                crate::system::process::pid_matches_name(
+                    *pid,
+                    crate::system::process::PROCESS_NAME_SINGBOX,
+                )
+            })
+            .map(crate::system::process::force_kill_by_pid)
+            .unwrap_or(false);
+        if daemon_pid.is_some() && !precise {
+            log::warn!("singbox.pid 的 PID 已不属于 sing-box（陈旧或被复用），改按名排查");
+        }
+        if !precise {
+            // 服务模式的内核同为 sing-box.exe，其 PID 只存在于服务侧，此处无法
+            // 区分「服务在跑的内核」与「任务残留」——服务在跑时不按名强杀
+            let service_alive = win::query_service_status()
+                .map(|s| s != "stopped" && s != "not_installed")
+                .unwrap_or(false);
+            if service_alive {
+                log::warn!("服务模式在跑，不按名强杀 sing-box（无法区分服务内核与任务残留）");
+            } else {
+                let pids = crate::system::process::find_pids_by_name(&format!(
+                    "{}.exe",
+                    crate::system::process::PROCESS_NAME_SINGBOX
+                ));
                 if pids.is_empty() {
                     crate::system::process::force_kill_process(&format!(
                         "{}.exe",
                         crate::system::process::PROCESS_NAME_SINGBOX
-                    ))
-                } else {
-                    pids.iter().all(|pid| crate::system::process::force_kill_by_pid(*pid))
+                    ));
+                } else if !pids
+                    .iter()
+                    .all(|pid| crate::system::process::force_kill_by_pid(*pid))
+                {
+                    log::warn!("sing-box 残留进程终止失败（可能已自行退出）");
                 }
             }
-        };
-        if !killed {
-            log::warn!("sing-box 残留进程终止失败（可能已自行退出）");
         }
     }
 
