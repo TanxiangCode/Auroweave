@@ -4,14 +4,25 @@
  */
 import { defineConfig } from "vite";
 import vue from "@vitejs/plugin-vue";
+import { readFileSync } from "fs";
 import { resolve } from "path";
 
 // @ts-expect-error process is a nodejs global
 const host = process.env.TAURI_DEV_HOST;
 
+// 版本号只有 package.json 一处真源；构建期注入给前端，界面上的版本号不再手写
+// （router/index.ts 曾写死 "Auroweave v0.1.0"，与真源漂了 8 个 patch 都没人发现）
+const appVersion = (
+  JSON.parse(readFileSync(resolve(__dirname, "package.json"), "utf8")) as { version: string }
+).version;
+
 // https://vite.dev/config/
 export default defineConfig(async () => ({
   plugins: [vue()],
+
+  define: {
+    __APP_VERSION__: JSON.stringify(appVersion),
+  },
 
   // 路径别名（@ → src/）
   resolve: {

@@ -14,7 +14,7 @@ const router = createRouter({
       path: "/",
       name: "dashboard",
       component: () => import("@/views/DashboardView/index.vue"),
-      meta: { title: "Auroweave v0.1.0" },
+      meta: { title: `Auroweave v${__APP_VERSION__}` },
     },
     {
       path: "/stats",
