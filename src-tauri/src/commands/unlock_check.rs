@@ -115,7 +115,7 @@ impl UnlockCheckScheduler {
                     })
                     .collect();
 
-            // ---- test-core 主路径：分批（32/批）并发 ----
+            // ---- test-core 主路径：分批（TEST_CORE_BATCH_SIZE/批）并发 ----
             for batch_indices in plan_batches(nodes_for_tags.len(), TEST_CORE_BATCH_SIZE) {
                 if cancelled || rx.try_recv().is_ok() {
                     cancelled = true;
@@ -181,7 +181,9 @@ impl UnlockCheckScheduler {
                     });
                 }
 
-                let mut batch_results: Vec<(String, UnlockCheckResult)> = Vec::new();
+                // 每节点探测完成即推送（进度跨批累计）。攒到批末才发在 32/批的
+                // 旧配置下已经要等一整批，如今一轮装得下整个订阅（480/批），
+                // 攒批发等于整轮跑完前前端零更新。
                 while let Some(joined) = join_set.join_next().await {
                     if rx.try_recv().is_ok() {
                         cancelled = true;
@@ -189,25 +191,20 @@ impl UnlockCheckScheduler {
                         break;
                     }
                     if let Ok(r) = joined {
-                        batch_results.push((r.node_tag.clone(), r));
+                        persist_batch.push(r.clone());
+                        done_index += 1;
+                        let _ = app.emit(
+                            "unlock-check-progress",
+                            UnlockBatchProgress {
+                                current_index: done_index.min(total),
+                                total,
+                                current_node: r.node_tag.clone(),
+                                result: Some(r),
+                            },
+                        );
                     }
                 }
                 core_manager.stop().await;
-
-                // 本批结果推送（进度跨批累计）
-                for (tag, r) in batch_results {
-                    persist_batch.push(r.clone());
-                    done_index += 1;
-                    let _ = app.emit(
-                        "unlock-check-progress",
-                        UnlockBatchProgress {
-                            current_index: done_index.min(total),
-                            total,
-                            current_node: tag,
-                            result: Some(r),
-                        },
-                    );
-                }
             }
 
             // ---- 降级路径：从尚未完成的节点起走 selector 轮换（v1 语义） ----

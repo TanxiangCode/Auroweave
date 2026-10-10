@@ -50,6 +50,16 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
   // 并发延迟测试计数：支持多批次同时进行
   let activeLatencyTests = 0;
 
+  // 批量测速预铺 loading 的节点快照：终止事件/启动失败据此清理
+  let activeBatchTags: string[] = [];
+
+  function clearBatchTestingNodes() {
+    if (activeBatchTags.length === 0) return;
+    activeBatchTags.forEach((tag) => testingNodes.value.delete(tag));
+    testingNodes.value = new Set(testingNodes.value);
+    activeBatchTags = [];
+  }
+
   // 初始化监听
   let unlistenProgress: (() => void) | null = null;
   let unlistenLatencyProgress: (() => void) | null = null;
@@ -99,6 +109,7 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
             isBatchTesting.value = false;
             batchCancelled.value = false;
             batchProgress.value = null;
+            clearBatchTestingNodes();
             void syncThroughputResults();
             return;
           }
@@ -116,6 +127,9 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
               ...throughputMap.value,
               [payload.current_node]: payload.result,
             };
+            // 该节点已出结果，撤掉它预铺的 loading（其余待测节点保持转圈）
+            testingNodes.value.delete(payload.current_node);
+            testingNodes.value = new Set(testingNodes.value);
           }
         });
       }
@@ -140,6 +154,9 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
               ...latencyMap.value,
               [payload.current_node]: payload.delay,
             };
+            // 出结果的节点即刻撤掉预铺 loading，未测节点继续转圈
+            testingLatencyNodes.value.delete(payload.current_node);
+            testingLatencyNodes.value = new Set(testingLatencyNodes.value);
           }
 
           const hasActiveBatch = latencyBatchProgress.value !== null;
@@ -261,6 +278,11 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
     if (!initDone) await init();
     isBatchTesting.value = true;
     batchCancelled.value = false;
+    // 点击即把本批全部节点标为测速中：旧结果不再顶着"已完成"的观感，
+    // 之后每收到一条结果事件撤掉对应节点（终止事件兜底清剩余）
+    activeBatchTags = [...nodeTags];
+    activeBatchTags.forEach((tag) => testingNodes.value.add(tag));
+    testingNodes.value = new Set(testingNodes.value);
     // 立即铺一条 0/total 进度：批次首个节点结束前后端不发事件，
     // 留空会让进度条（连带取消按钮）在整批首轮探测期间缺席
     batchProgress.value = {
@@ -276,6 +298,7 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
       if (!res.success) {
         isBatchTesting.value = false;
         batchProgress.value = null;
+        clearBatchTestingNodes();
         useToast().error("批量测速启动失败", res.error ?? "请确认 Sing-box 核心是否在运行。");
       }
       return res;
@@ -283,6 +306,7 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
       // invoke 本身抛错（超时/后端异常）→ 批次未启动，复位并提示
       isBatchTesting.value = false;
       batchProgress.value = null;
+      clearBatchTestingNodes();
       useToast().error("批量测速启动失败", "与后端通信异常，请稍后重试。");
       throw e;
     }

@@ -93,6 +93,27 @@ describe("批量解锁检测进度", () => {
     expect(store.batchProgress).toBe(null);
     expect(store.batchCancelled).toBe(false);
   });
+
+  it("启动即把全部待测节点标为检测中，逐条结果撤掉、终止清剩余", async () => {
+    const store = useUnlockStore();
+    await store.init();
+    await store.startBatchCheck("proxy", ["a", "b", "c"]);
+    expect([...store.checkingNodes].sort()).toEqual(["a", "b", "c"]);
+
+    hub.unlockProgressCb!({
+      current_index: 1,
+      total: 3,
+      current_node: "a",
+      result: { node_tag: "a" },
+    });
+    expect(store.unlockMap.a).toBeTruthy();
+    expect(store.checkingNodes.has("a")).toBe(false);
+    expect(store.checkingNodes.has("b")).toBe(true);
+
+    // c 未出结果（被后端过滤/取消）：终止事件兜底清掉
+    hub.unlockProgressCb!({ current_index: 3, total: 3, current_node: "" });
+    expect(store.checkingNodes.size).toBe(0);
+  });
 });
 
 describe("批量延迟测试进度", () => {
@@ -123,6 +144,29 @@ describe("批量延迟测试进度", () => {
     resolveLatency!({ success: true, data: { a: 0, b: 123 } });
     await testing;
     expect(store.isTestingLatency).toBe(false);
+  });
+
+  it("启动即把全部待测节点标为测延迟中，逐条结果撤掉对应节点", async () => {
+    const store = useSpeedtestStore();
+    await store.init();
+
+    let resolveLatency: ((value: { success: boolean; data: Record<string, number> }) => void) | null = null;
+    vi.mocked(runLatencyTest).mockImplementationOnce(
+      () => new Promise((resolve) => { resolveLatency = resolve; })
+    );
+
+    const testing = store.testLatency("proxy", ["a", "b", "c"]);
+    expect([...store.testingLatencyNodes].sort()).toEqual(["a", "b", "c"]);
+
+    hub.latencyProgressCb!({ current_index: 1, total: 3, current_node: "a", delay: 42 });
+    expect(store.latencyMap.a).toBe(42);
+    expect(store.testingLatencyNodes.has("a")).toBe(false);
+    expect(store.testingLatencyNodes.has("c")).toBe(true);
+
+    hub.latencyProgressCb!({ current_index: 3, total: 3, current_node: "", delay: 0 });
+    resolveLatency!({ success: true, data: { a: 42 } });
+    await testing;
+    expect(store.testingLatencyNodes.size).toBe(0);
   });
 
   it("取消后冻结在途事件，终止事件统一复位", async () => {
@@ -164,5 +208,25 @@ describe("批量吞吐量测速进度", () => {
     hub.speedProgressCb!({ current_index: 2, total: 2, current_node: "" });
     expect(store.isBatchTesting).toBe(false);
     expect(store.batchProgress).toBe(null);
+  });
+
+  it("启动即把全部待测节点标为测速中，结果事件逐条撤掉", async () => {
+    const store = useSpeedtestStore();
+    await store.init();
+    await store.startBatchTest("proxy", ["a", "b"]);
+    expect([...store.testingNodes].sort()).toEqual(["a", "b"]);
+
+    hub.speedProgressCb!({
+      current_index: 1,
+      total: 2,
+      current_node: "a",
+      result: { download_bps: 1024, upload_bps: 512, tested_at: 0 },
+    });
+    expect(store.throughputMap.a?.download_bps).toBe(1024);
+    expect(store.testingNodes.has("a")).toBe(false);
+    expect(store.testingNodes.has("b")).toBe(true);
+
+    hub.speedProgressCb!({ current_index: 2, total: 2, current_node: "" });
+    expect(store.testingNodes.size).toBe(0);
   });
 });

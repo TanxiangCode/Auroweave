@@ -95,7 +95,7 @@ pub fn node_fingerprint(nodes: &[crate::core::parser::ParsedOutbound]) -> u64 {
     h
 }
 
-/// 节点索引分片（32/批；返回原节点列表的下标分批，避免克隆 raw_json）
+/// 节点索引分片（按 `batch_size` 切；返回原节点列表的下标分批，避免克隆 raw_json）
 pub fn plan_batches(len: usize, batch_size: usize) -> Vec<Vec<usize>> {
     let batch_size = batch_size.max(1);
     (0..len)

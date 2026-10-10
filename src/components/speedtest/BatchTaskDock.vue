@@ -76,10 +76,13 @@ const hasActiveTasks = computed(() => activeTaskCount.value > 0);
   z-index: 20;
   margin-top: var(--space-2);
   padding-top: var(--space-2);
-  background: var(--bg-surface-glass, rgba(18, 18, 20, 0.85));
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border-top: 1px solid var(--border-subtle, var(--border-normal));
+  /* --layer-2 而非卡片自身的 --layer-1：Dock 要比卡片深/浅一档才分得开层次。
+     原先引用的 --bg-surface-glass 在两套主题里都没有定义，恒命中深色回退值，
+     浅色模式下整条吸底区因此是黑的。 */
+  background: var(--layer-2);
+  backdrop-filter: var(--blur-panel);
+  -webkit-backdrop-filter: var(--blur-panel);
+  border-top: 1px solid var(--border-subtle);
 }
 
 .task-dock-grid {

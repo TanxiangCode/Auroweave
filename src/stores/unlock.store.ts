@@ -71,6 +71,16 @@ export const useUnlockStore = defineStore("unlock", () => {
   let unlistenProgress: (() => void) | null = null;
   let initPromise: Promise<void> | null = null;
 
+  // 批量检测预铺 loading 的节点快照：终止事件/启动失败据此清理
+  let activeBatchTags: string[] = [];
+
+  function clearBatchCheckingNodes() {
+    if (activeBatchTags.length === 0) return;
+    activeBatchTags.forEach((tag) => checkingNodes.value.delete(tag));
+    checkingNodes.value = new Set(checkingNodes.value);
+    activeBatchTags = [];
+  }
+
   /** 初始化：回填历史最近结果 + 注册进度监听（幂等） */
   async function init() {
     if (initPromise) return initPromise;
@@ -95,6 +105,7 @@ export const useUnlockStore = defineStore("unlock", () => {
             isBatchChecking.value = false;
             batchCancelled.value = false;
             batchProgress.value = null;
+            clearBatchCheckingNodes();
             return;
           }
 
@@ -107,6 +118,9 @@ export const useUnlockStore = defineStore("unlock", () => {
               ...unlockMap.value,
               [payload.current_node]: payload.result,
             };
+            // 出结果的节点即刻撤掉预铺 loading，未测节点继续转圈
+            checkingNodes.value.delete(payload.current_node);
+            checkingNodes.value = new Set(checkingNodes.value);
           }
         });
       }
@@ -144,8 +158,13 @@ export const useUnlockStore = defineStore("unlock", () => {
   ) {
     isBatchChecking.value = true;
     batchCancelled.value = false;
-    // 立即铺一条 0/total 进度：test-core 按批（32 节点）探测，整批跑完才发首个
-    // 事件——留空会让进度条在数十秒内完全缺席，取消按钮也就无从点起
+    // 点击即把本批全部节点标为检测中，旧徽章不再顶着"已完成"的观感；
+    // 之后每收到一条结果事件撤掉对应节点（终止事件兜底清剩余）
+    activeBatchTags = [...nodeTags];
+    activeBatchTags.forEach((tag) => checkingNodes.value.add(tag));
+    checkingNodes.value = new Set(checkingNodes.value);
+    // 立即铺一条 0/total 进度：首个事件要等 test-core 拉起并跑完第一个节点才发，
+    // 留空会让进度条在开头一段时间内完全缺席，取消按钮也就无从点起
     batchProgress.value = {
       current_index: 0,
       total: nodeTags.length,
@@ -156,6 +175,7 @@ export const useUnlockStore = defineStore("unlock", () => {
       if (!res.success) {
         isBatchChecking.value = false;
         batchProgress.value = null;
+        clearBatchCheckingNodes();
         useToast().error(
           "批量解锁检测启动失败",
           res.error ?? "请确认 Sing-box 核心是否在运行。"
@@ -165,6 +185,7 @@ export const useUnlockStore = defineStore("unlock", () => {
     } catch (e) {
       isBatchChecking.value = false;
       batchProgress.value = null;
+      clearBatchCheckingNodes();
       useToast().error("批量解锁检测启动失败", "与后端通信异常，请稍后重试。");
       throw e;
     }
