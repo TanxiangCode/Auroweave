@@ -196,23 +196,29 @@ feat(speedtest): add single-node throughput test command
 | `package.json` | **npm 侧真源** |
 | `Cargo.toml` 的 `[workspace.package]` | **Rust 侧真源** |
 
-其余 7 处全部自动派生，**永远不要手改**：
+其余 8 处全部自动派生，**永远不要手改**：
 
 | 派生位置 | 由谁同步 |
 | --- | --- |
-| `package-lock.json` ×2 | `npm install --package-lock-only` |
+| `package-lock.json` ×2 | 手工改两处 `version` 字段（根 + `packages[""]`），见下方说明 |
 | `src-tauri/tauri.conf.json` | 写的是 `"version": "../package.json"`，Tauri 直接读 package.json |
 | `src-tauri/Cargo.toml`、`crates/auroweave-svc/Cargo.toml` | 均为 `version.workspace = true`，继承 workspace 根 |
 | `Cargo.lock` ×2 | `cargo metadata` |
+| 首页左上角版本号 | vite `define` 注入 `__APP_VERSION__`（构建期读 package.json），前端不得再出现版本号字面量 |
 
-一条命令完成升版（`--` 不可省，npm 需要它把参数转给脚本）：
+升版四步（`--` 不可省，npm 需要它把参数转给脚本）：
 
 ```bash
-npm run version:set -- 0.8.0    # 写 2 处真源
-npm install --package-lock-only # 派生 npm 侧
-cargo metadata --format-version 1 > /dev/null   # 派生 Rust 侧
-npm run version:check           # 校验全部一致（漂移则 exit 1）
+npm run version:set -- 0.9.2                          # 写 2 处真源
+# package-lock.json 手工改 2 处 version 字段（根 + packages[""]）
+cargo metadata --format-version 1 > /dev/null         # 派生 Rust 侧
+npm run version:check                                 # 校验全部一致（漂移则 exit 1）
 ```
+
+> **不要跑 `npm install --package-lock-only`**：本机 npm registry 是
+> `registry.npmjs.org`，而锁文件里绝大多数条目的 `resolved` 指向 npmmirror，
+> 这条命令会把整批 `resolved` URL 改写成混合 registry 的形式。手工只动
+> `version` 两个字段即可。
 
 > 第一次改 `tauri.conf.json` 时，把 `version` 的值填成字符串路径
 > `"../package.json"` 即可，官方 schema 明确支持（也支持省略后回退读
@@ -222,7 +228,12 @@ npm run version:check           # 校验全部一致（漂移则 exit 1）
 
 - `0.y.0`：新增功能、架构演进、里程碑交付（哪怕只是内部能力）
 - `0.y.z`：仅缺陷修复、文案与样式调整
-- **每次合并到 `main` 的功能/修复类改动都要按上表升版本**，不要累积多个版本再补
+- **每一次缺陷修复都要升版本，且与修复本身落在同一次提交里**——不要攒到发版再补。
+  历史上正是"先修完再说"导致 202 个提交长期没有对应版本条目
+- 边界说明：`version:check` 只比对**各处的版本号是否一致**，它看不见
+  「这次修复有没有升版」。所以这条规则目前靠人守，配套的两道闸是
+  `tests/unit/app-version.test.ts`（界面版本号必须等于真源）与
+  CHANGELOG 的条目必须能对上提交哈希
 
 发版流程：
 

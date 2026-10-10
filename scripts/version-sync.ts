@@ -11,7 +11,9 @@
  *   2. `Cargo.toml` 的 `[workspace.package]`  —— Rust workspace 真源
  *
  * 自动派生的部分（本脚本只校验、不写入）：
- *   - `package-lock.json` ×2      由 `npm install --package-lock-only` 写
+ *   - `package-lock.json` ×2      手工改两处 version 字段（根 + `packages[""]`）；
+ *                                 **不要**跑 `npm install --package-lock-only`，
+ *                                 它会把 resolved URL 改写成混合 registry 的形式
  *   - `Cargo.lock` ×2             由 `cargo metadata` 写
  *   - `src-tauri/tauri.conf.json` 已改为 `"version": "../package.json"`，
  *                                 Tauri 直接读 package.json（官方 schema 支持该写法）
@@ -216,7 +218,9 @@ function check(): number {
   if (bad > 0) {
     console.error(
       `\n[version] ❌ ${bad} 处派生值漂移。修法：` +
-        `\n     npm install --package-lock-only && cargo metadata --format-version 1 > /dev/null`
+        `\n     1. 手工把 package-lock.json 两处 version 改掉（根 + packages[""]）` +
+        `\n     2. cargo metadata --format-version 1 > /dev/null` +
+        `\n     不要跑 npm install --package-lock-only：会把 resolved URL 改写成混合 registry`
     );
     return 1;
   }
@@ -231,9 +235,11 @@ function set(target: string): number {
   }
   for (const site of SOURCES) site.write?.(target);
   console.log(`[version] 已写入真源：${SOURCES.map((s) => s.label).join(" / ")} = ${target}`);
-  console.log("[version] 请接着执行，让派生值跟上：");
-  console.log("  npm install --package-lock-only");
-  console.log("  cargo metadata --format-version 1 > /dev/null");
+  console.log("[version] 请接着让派生值跟上：");
+  console.log(`  1. 手工把 package-lock.json 两处 version 改成 ${target}（根 + packages[""]）`);
+  console.log("  2. cargo metadata --format-version 1 > /dev/null");
+  console.log("  3. npm run version:check");
+  console.log("     （跳过 npm install --package-lock-only：会改写 resolved URL 为混合 registry）");
   return 0;
 }
 

@@ -26,6 +26,48 @@
 
 > 尚未发布的改动将在此累积。
 
+## [0.9.2] — 2026-10-10
+
+> **批量任务反馈与测速健壮性**：批量解锁/测速的进度改到逐节点，吸底进度区修掉
+> 浅色模式下的暗色残留，并处理掉当日运行日志暴露出的三处问题。界面版本号不再写死。
+
+### Fixed
+
+- **批量解锁检测进度改逐节点上报，吸底 Dock 配色主题化**（`8880208`）
+  - `unlock_check` 主路径原把整批结果攒进 `batch_results`，等 JoinSet 排空且
+    `core_manager.stop()` 之后才逐条 emit。`TEST_CORE_BATCH_SIZE` 已从 32 提到 480
+    （一轮装得下整个订阅），攒批发因此从「等 32 个节点」变成「等整轮跑完」——367
+    节点在收尾前前端零更新。现改为 `join_next` 循环内每节点完成即发，与吞吐测速同型
+  - 吞吐测速与解锁批量启动时不铺节点级状态，旧结果在整批期间顶着「已完成」的观感
+    （延迟批量早有 `testingLatencyNodes`，另两条缺）。三条链路统一为：点击即把本批
+    tags 铺进 `testingNodes`/`checkingNodes`，每条结果事件撤掉对应节点，终止事件兜底
+    清未出结果的（被后端过滤的公告/失效节点），启动失败两分支回滚
+  - `BatchTaskDock` 背景引用的 `--bg-surface-glass` 在 tokens.css 深浅两套里都没有
+    定义，恒命中硬编码的 `rgba(18,18,20,0.85)` 回退，浅色主题下整条吸底区仍是暗色。
+    改用 `--layer-2` + `--blur-panel`（卡片本体是 `--layer-1`，差一档才分得开层次）
+  - `plan_batches` 与 `unlock.store` 注释里的「32/批」按 480 现状更正
+
+- **test-core 端口预检带出 OS 错误，测速首包超时单独收口**（`939faff`）
+  - `check_ports_free` 只回 bool，调用方据此把任何 bind 失败一概说成「测试端口被
+    占用」。改为 `port_conflict` 返回 `(端口, OS 错误)` 并写进失败信息；预检从「一次
+    占住 count 个监听 fd」改为逐端口 bind→放；偏移搜索由 3 段扩到 12 段 × 2 轮
+    （第二轮前等 200ms）——超出即整批降级 selector 轮换，代价是切用户出口
+  - 下载/上传「等响应头」一步单独收在 `duration+1` 秒：到本地 mixed 端口的 TCP 连接
+    是瞬成的，卡住的一定是节点出站，原先每个源都白等满 client 的 `duration+5` 整体
+    超时，死节点一轮 4 源实测 31s/节点，批量并发 1 时按订阅规模线性放大
+  - `speedtest_run_latency` 的 `dscacheutil` 刷新改走 `spawn_blocking`：其内部是
+    `Command::output()` 同步等子进程退出，直接在 async 命令里调用会占住 tokio worker
+
+### Changed
+
+- **界面版本号改为构建期派生**（`8bbca48`）：`src/router/index.ts` 的首页标题曾写死
+  `Auroweave v0.1.0`，此后真源一路走到 0.9.x 而界面无感——`npm run version:check`
+  只比对 manifest 与锁文件，看不见前端字符串。现由 vite `define` 注入
+  `__APP_VERSION__`（构建期读 `package.json`），并补 `tests/unit/app-version.test.ts`
+  钉住这条不变量
+- **`CONTRIBUTING.md` 版本号规范补明**：修复类改动与版本号迭代必须落在**同一次提交**，
+  不留到发版再补（本轮 0.9.2 就是两个 fix 提交漏升版后补的）
+
 ## [0.9.1] — 2026-10-07
 
 > **0.9.0 之后的稳定性修复**：自动切换、内核生命周期与节点管理界面三组缺陷修复，
