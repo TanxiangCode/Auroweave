@@ -189,18 +189,26 @@ pub fn test_config_path_for(port_base: u16) -> PathBuf {
     crate::get_config_dir().join(format!("config_test_{port_base}.json"))
 }
 
-/// 批次端口可用性预检：TcpListener 试占全部端口后立即释放
-/// （SO_REUSEADDR 语义由 OS 保证 listen→drop→sing-box bind 的时间窗口极短）
-pub fn check_ports_free(port_base: u16, count: usize) -> bool {
-    let mut held: Vec<std::net::TcpListener> = Vec::with_capacity(count);
+/// 批次端口可用性预检：返回第一个不可用的端口及其 OS 错误
+///
+/// 两点与旧实现的差别：
+/// 1. **逐端口 bind→drop，全程只持有 1 个监听 fd**（旧实现一次占住 count 个，
+///    480 节点批次就是 480 个 fd，与 maxfiles 软上限抢资源）；
+/// 2. **把 OS 错误带出去**。旧实现只回 bool，上层据此把任何 bind 失败一概说成
+///    「测试端口被占用」——今天日志里那次三个候选基址同时「被占用」、实测又查不到
+///    监听者的现象，就是这句话把线索吃掉了。
+///
+/// 占用任一端口即视为该段不可用；SO_REUSEADDR 语义由 OS 保证
+/// listen→drop→sing-box bind 的时间窗口极短。
+pub fn port_conflict(port_base: u16, count: usize) -> Option<(u16, std::io::Error)> {
     for i in 0..count {
-        match std::net::TcpListener::bind(("127.0.0.1", port_base + i as u16)) {
-            Ok(l) => held.push(l),
-            Err(_) => return false,
+        let port = port_base + i as u16;
+        match std::net::TcpListener::bind(("127.0.0.1", port)) {
+            Ok(l) => drop(l), // 占得住就立刻放
+            Err(e) => return Some((port, e)),
         }
     }
-    drop(held); // 全部占得住才认为可用，统一释放
-    true
+    None
 }
 
 // ============================================================
@@ -280,24 +288,44 @@ impl TestCoreManager {
             return Err(AppError::Validation("测试节点列表为空".to_string()));
         }
 
-        // 端口预检：冲突整体 +1000 重试（最多 3 次），避免与主配置/其他应用撞口
+        // 端口预检：从请求基址起按 1000 步进找一段全可用端口（步长 > 单批上限
+        // 480，候选段互不重叠）。整轮没找到时短暂等待再扫一轮，覆盖「上一个
+        // test-core 刚被回收」的窗口；失败信息带上首个不可用端口的 OS 错误，
+        // 免得 EMFILE 这类问题被一概说成「端口被占用」。
+        const PORT_OFFSET_STEP: usize = 1000;
+        const PORT_OFFSET_MAX: usize = 12;
         let count = nodes.len();
-        let mut effective_base = port_base;
-        let mut attempts = 0;
-        loop {
-            if check_ports_free(effective_base, count) {
+        let mut effective_base = 0u16;
+        let mut located = false;
+        let mut last_conflict = String::from("无");
+        for round in 0..2 {
+            if round > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            for attempt in 0..PORT_OFFSET_MAX {
+                let candidate = port_base as usize + attempt * PORT_OFFSET_STEP;
+                if candidate + count > u16::MAX as usize {
+                    break;
+                }
+                let candidate = candidate as u16;
+                match port_conflict(candidate, count) {
+                    None => {
+                        effective_base = candidate;
+                        located = true;
+                        break;
+                    }
+                    Some((port, e)) => last_conflict = format!("{} ({})", port, e),
+                }
+            }
+            if located {
                 break;
             }
-            attempts += 1;
-            if attempts >= 3 {
-                return Err(AppError::Sidecar(format!(
-                    "测试端口 {}..{} 被占用（已尝试偏移 {} 次）",
-                    effective_base,
-                    effective_base + count as u16 - 1,
-                    attempts
-                )));
-            }
-            effective_base += 1000;
+        }
+        if !located {
+            return Err(AppError::Sidecar(format!(
+                "测试端口自 {} 起连续 {} 段均不可用，末次不可用端口 {}",
+                port_base, PORT_OFFSET_MAX, last_conflict
+            )));
         }
 
         // 生成 + 原子写配置（复用 fs_utils；写盘在 async 上下文但量小可忽略）
@@ -622,11 +650,27 @@ mod tests {
         // 端口 1 通常需要 root，macOS/Linux 上 bind 失败即占用语义成立；
         // 若环境允许绑定（罕见），跳过断言不误报
         if let Err(_) = std::net::TcpListener::bind(("127.0.0.1", 1)) {
-            assert!(!check_ports_free(1, 2));
+            assert!(port_conflict(1, 2).is_some());
         }
-        // 高位无冲突区间应返回 true（40040+ 常规空闲）
+        // 高位无冲突区间应整段可用（40040+ 常规空闲）
         if std::net::TcpListener::bind(("127.0.0.1", 49999)).is_ok() {
-            assert!(check_ports_free(49999, 2));
+            assert!(port_conflict(49999, 2).is_none());
         }
+    }
+
+    #[test]
+    fn port_probe_names_the_conflicting_port() {
+        // 预检必须报出「哪个端口、什么 OS 错误」：旧实现只回 bool，上层把任何
+        // bind 失败一概说成「测试端口被占用」，真凶（权限/fd/别的监听者）看不出来
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let (reported, err) = port_conflict(port, 3).expect("被占用的端口必须报冲突");
+        assert_eq!(reported, port);
+        assert!(
+            !err.to_string().is_empty(),
+            "错误必须带出去，不能退化成布尔值"
+        );
+        drop(held);
+        assert!(port_conflict(port, 1).is_none(), "释放后应立即可用");
     }
 }

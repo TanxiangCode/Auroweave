@@ -113,6 +113,15 @@ pub async fn run_single_throughput_test_with_url(
     })
 }
 
+/// 只约束「等到响应头」这一步的时长。
+///
+/// 到本地 mixed 端口的 TCP 连接是瞬成的，卡住的一定是节点出站，所以首包超时
+/// 可以远小于 client 的整体 timeout（duration+5）。死节点原先每个下载源都要
+/// 白等满 8s、上传再等 8s，一轮 4 源实测 31s/节点；批量并发 1 时按订阅规模线性放大。
+fn header_wait(duration_secs: u64) -> Duration {
+    Duration::from_secs(duration_secs + 1)
+}
+
 async fn measure_download_with_fallback(
     client: &reqwest::Client,
     duration_secs: u64,
@@ -151,9 +160,16 @@ async fn measure_download(
 ) -> Result<u64, AppError> {
     let start = Instant::now();
     let duration = Duration::from_secs(duration_secs);
-    let mut response = client.get(test_url).send().await.map_err(|e| {
-        AppError::Network(format!("下载测速请求失败: {}", e))
-    })?;
+    let wait = header_wait(duration_secs);
+    let mut response = match timeout(wait, client.get(test_url).send()).await {
+        Ok(r) => r.map_err(|e| AppError::Network(format!("下载测速请求失败: {}", e)))?,
+        Err(_) => {
+            return Err(AppError::Network(format!(
+                "下载测速首包超过 {}s 未返回",
+                wait.as_secs()
+            )))
+        }
+    };
 
     let status = response.status();
     if !status.is_success() {
@@ -208,12 +224,23 @@ async fn measure_upload(client: &reqwest::Client, duration_secs: u64) -> Result<
         Box::leak(vec![0u8; 1024 * 1024].into_boxed_slice())
     });
 
+    let wait = header_wait(duration_secs);
     while start.elapsed() < duration {
-        let res = client
-            .post("https://speed.cloudflare.com/__up")
-            .body(reqwest::Body::from(payload))
-            .send()
-            .await;
+        let res = match timeout(
+            wait,
+            client
+                .post("https://speed.cloudflare.com/__up")
+                .body(reqwest::Body::from(payload))
+                .send(),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                log::warn!("[throughput] 上传测速首包超时（区别于真实 0 带宽）");
+                break;
+            }
+        };
 
         if let Ok(r) = res {
             if r.status().is_success() {
@@ -253,6 +280,61 @@ mod tests {
     fn custom_download_source_is_respected_without_overriding() {
         let urls = download_candidates("https://example.com/speed.bin");
         assert_eq!(urls, vec!["https://example.com/speed.bin"]);
+    }
+
+    /// 只 accept、永不回话的本地出站端口——模拟「节点黑洞式失联」：连接建得起来，
+    /// 响应头永远等不到。
+    async fn black_hole_egress() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    // 必须把连接留住：stream 一 drop 对端就收到 EOF，reqwest 会
+                    // 立刻报错，那就测成「连接被拒」而不是「首包超时」了
+                    Ok((stream, _)) => {
+                        tokio::spawn(async move {
+                            let _held = stream;
+                            loop {
+                                tokio::time::sleep(Duration::from_secs(3600)).await;
+                            }
+                        });
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn unreachable_egress_fails_at_header_wait_not_client_timeout() {
+        // 死节点上每个备用源都要白等满 client 的 duration+5 秒整体超时（3s 测速
+        // 即 8s/源），一轮 4 源实测 31s/节点。首包超时单独收在 duration+1 之后，
+        // 单次探测必须远早于 8s 返回。
+        let port = black_hole_egress().await;
+        let client = reqwest::Client::builder()
+            .proxy(Proxy::all(format!("http://127.0.0.1:{}", port)).unwrap())
+            .timeout(Duration::from_secs(3 + 5))
+            .build()
+            .unwrap();
+
+        let started = Instant::now();
+        let err = measure_download(&client, 3, "https://example.com/10MB.bin")
+            .await
+            .expect_err("黑洞出站不该测出带宽");
+        let took = started.elapsed();
+
+        assert!(
+            took < Duration::from_secs(6),
+            "首包超时未生效，单源耗时 {:?}",
+            took
+        );
+        assert!(
+            err.to_string().contains("首包"),
+            "失败原因应写明是首包超时: {}",
+            err
+        );
     }
 
     #[tokio::test]

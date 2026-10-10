@@ -103,7 +103,9 @@ pub async fn speedtest_run_latency(
     LATENCY_CANCELLED.store(false, Ordering::Relaxed);
 
     // 测速前轻量刷新本地系统 DNS 缓存（环境自洁，杜绝旧客户端 Fake-IP 残留导致 15 秒假死）
-    crate::system::sysproxy::flush_system_dns_cache();
+    // 走 spawn_blocking：其内部是 Command::output() 同步等子进程退出，直接在 async
+    // 命令里调用会占住一个 tokio worker。await 保住「刷新先于探测发出」的顺序。
+    let _ = tokio::task::spawn_blocking(crate::system::sysproxy::flush_system_dns_cache).await;
 
     // 统一延迟模式走 test-core + 持久连接二次请求；关闭时继续使用 ClashAPI /delay。
     if settings.latency_unified_delay {
