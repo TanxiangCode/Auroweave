@@ -89,12 +89,12 @@ main          ← 稳定版本，只接受来自 develop 的 PR
 
 ## 提交规范
 
-遵循 [Conventional Commits](https://www.conventionalcommits.org)，**提交信息使用英文**：
+遵循 [Conventional Commits](https://www.conventionalcommits.org)，**提交信息使用中文**（`<类型>` 与 `<范围>` 前缀保留英文小写）：
 
 ```
 <类型>(<范围>): <简短描述>
 
-[正文（可选，用中文描述技术细节）]
+[正文（可选，逐条列出改了哪些代码与配置）]
 
 [页脚（可选，关联 issue）]
 ```
@@ -115,7 +115,7 @@ main          ← 稳定版本，只接受来自 develop 的 PR
 ### 示例
 
 ```
-feat(speedtest): add single-node throughput test command
+feat(speedtest): 新增单节点吞吐测速命令
 
 - 实现 speedtest_run_single IPC 命令
 - 通过对应出站代理向测速服务器发起分块请求

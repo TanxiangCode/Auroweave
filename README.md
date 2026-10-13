@@ -236,7 +236,7 @@ Auroweave/
 详见 [CONTRIBUTING.md](CONTRIBUTING.md)，核心要点：
 
 - **源码标识符用英文，注释/文档用中文**
-- 提交信息遵循 [Conventional Commits](https://www.conventionalcommits.org) 英文规范
+- 提交信息遵循 [Conventional Commits](https://www.conventionalcommits.org)，前缀用英文、描述用中文
 - 禁止在组件内直接调用 `invoke()`，必须通过 `src/api/ipc/` 封装层
 - Rust 端禁止 `unwrap()` / `expect()` 用于可能失败的业务逻辑
 - 所有装饰性动画必须接入 `useReducedMotion()`
