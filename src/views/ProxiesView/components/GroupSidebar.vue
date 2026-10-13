@@ -9,6 +9,7 @@ import BaseIcon from "@/components/common/BaseIcon.vue";
 import { ref, computed } from "vue";
 import SvgIcon from "@/components/common/SvgIcon.vue";
 import type { ProxyGroup } from "@/types";
+import { useProxyStore } from "@/stores/proxy.store";
 
 const props = defineProps<{
   /** 系统分组列表 */
@@ -37,6 +38,23 @@ const emit = defineEmits<{
 }>();;
 
 const groupSearch = ref("");
+
+const proxyStore = useProxyStore();
+const pipelineStatus = computed(() => proxyStore.pipelineStatus);
+
+/** 自动优选诊断徽标文案（候选池规模 + 守卫观测） */
+const autoHealthTitle = computed(() => {
+  const s = pipelineStatus.value;
+  if (!s) return "";
+  const parts = [`健康候选 ${s.healthy}/${s.total}`];
+  if (s.guard_leaf) parts.push(`守卫实测出口: ${s.guard_leaf}`);
+  if (s.guard_host_group) parts.push(`宿主组: ${s.guard_host_group}`);
+  if (s.consecutive_fails > 0) parts.push(`连续失败 ${s.consecutive_fails} 次`);
+  if (s.window_fail_ratio > 0) {
+    parts.push(`30s 窗口失败率 ${(s.window_fail_ratio * 100).toFixed(0)}%`);
+  }
+  return parts.join(" · ");
+});
 
 const filteredSystemGroups = computed(() => {
   if (!groupSearch.value.trim()) return props.systemGroups;
@@ -214,8 +232,26 @@ function getGroupTypeLabel(tag: string, type: string): string {
                 {{ group.now }}
               </span>
               <span v-else class="group-current-node muted">测速优选中...</span>
+              <!-- 自动优选诊断：候选池规模；出口不受管时转警示色 -->
+              <span
+                v-if="group.tag === 'auto' && pipelineStatus"
+                class="auto-health-badge"
+                :class="{ warn: !pipelineStatus.managing_effective }"
+                :title="autoHealthTitle"
+              >
+                候选 {{ pipelineStatus.healthy }}/{{ pipelineStatus.total }}
+              </span>
             </div>
           </button>
+
+          <!-- 当前出口不受自动优选管理时显性提示（2026-10-13 排障结论：
+               用户经地区组上网时，优选盯的被控组不是流量出口，零反应） -->
+          <div
+            v-if="group.tag === 'auto' && pipelineStatus && !pipelineStatus.managing_effective && pipelineStatus.guard_host_group"
+            class="auto-not-managing-hint"
+          >
+            当前出口经「{{ pipelineStatus.guard_host_group }}」组，不受自动优选管理
+          </div>
 
           <!-- 编辑策略组按钮 -->
           <button
@@ -686,6 +722,35 @@ function getGroupTypeLabel(tag: string, type: string): string {
 .group-current-node.highlight-active {
   color: var(--accent-cyan);
   font-weight: var(--weight-medium);
+}
+
+/* 自动优选诊断徽标：候选池规模（健康/总数） */
+.auto-health-badge {
+  flex-shrink: 0;
+  font-size: 10px;
+  line-height: 1;
+  padding: 3px 6px;
+  border-radius: var(--radius-sm, 4px);
+  color: var(--text-tertiary);
+  background: var(--bg-tertiary, rgba(255, 255, 255, 0.06));
+  border: 1px solid var(--border-normal, transparent);
+  white-space: nowrap;
+}
+
+/* 出口不受优选管理：警示色（用户经地区组上网时的显性提示） */
+.auto-health-badge.warn {
+  color: var(--accent-amber, #ffc53d);
+  border-color: var(--accent-amber, #ffc53d);
+}
+
+.auto-not-managing-hint {
+  margin: 0 8px 6px;
+  padding: 4px 8px;
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--accent-amber, #ffc53d);
+  background: rgba(255, 197, 61, 0.08);
+  border-radius: var(--radius-sm, 4px);
 }
 
 .group-current-node.muted {

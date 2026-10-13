@@ -27,6 +27,37 @@ export async function selectGroupNode(
   return invokeWithTimeout<ApiResponse<void>>("proxy_select_node", { groupTag, nodeTag });
 }
 
+/** 优选管线状态快照（后端 proxy_get_pipeline_status） */
+export interface PipelineStatus {
+  /** 探测面健康节点数（新鲜且成功） */
+  healthy: number;
+  /** 探测面节点总数 */
+  total: number;
+  /** 守卫最近实测的生效叶子节点 */
+  guard_leaf: string | null;
+  /** 叶子的宿主组（auto / 地区组 / proxy） */
+  guard_host_group: string | null;
+  /** 被控组 tag（优选负责的组） */
+  selector_group: string;
+  /** 生效出口是否落在被控组内（false = 优选没在管你当前的出口） */
+  managing_effective: boolean;
+  /** 守卫连续失败计数（未达阈值为 0） */
+  consecutive_fails: number;
+  /** 守卫窗口失败率（0.0 ~ 1.0） */
+  window_fail_ratio: number;
+}
+
+/**
+ * 获取优选管线状态
+ *
+ * 诊断「为什么自动优选不动」：候选池规模、守卫在测谁、当前出口是否
+ * 受优选管理。2026-10-13 排障结论——用户把 proxy 切到地区组时，优选
+ * 盯的被控组根本不是流量出口，UI 必须把这件事显性化。
+ */
+export async function getPipelineStatus(): Promise<ApiResponse<PipelineStatus | null>> {
+  return invokeWithTimeout<ApiResponse<PipelineStatus | null>>("proxy_get_pipeline_status");
+}
+
 /** 获取当前代理模式 */
 export async function getProxyMode(): Promise<
   ApiResponse<"global" | "rule" | "direct">

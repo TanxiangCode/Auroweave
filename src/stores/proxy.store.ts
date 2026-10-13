@@ -5,7 +5,8 @@
 import { defineStore } from "pinia";
 import { ref, computed } from "vue";
 import type { ApiResponse, ProxyGroup, ProxyNode, CustomGroupRule } from "@/types";
-import { getProxyGroups, getGroupNodes, selectGroupNode, setProxyMode, getProxyMode, updateGroupConfig as updateGroupConfigApi } from "@/api/ipc/proxy";
+import { getProxyGroups, getGroupNodes, selectGroupNode, setProxyMode, getProxyMode, updateGroupConfig as updateGroupConfigApi, getPipelineStatus } from "@/api/ipc/proxy";
+import type { PipelineStatus } from "@/api/ipc/proxy";
 import { RECENT_GROUPS_MAX } from "@/constants";
 import { useToast } from "@/composables/useToast";
 import { useUnlockStore } from "@/stores/unlock.store";
@@ -21,6 +22,13 @@ export const useProxyStore = defineStore("proxy", () => {
   const proxyMode = ref<"global" | "rule" | "direct">("rule");
   const loading = ref(false);
   const error = ref<string | null>(null);
+  /**
+   * 优选管线状态快照（诊断用）
+   *
+   * 回答「为什么自动优选不动」：候选池规模（healthy/total）、守卫在测
+   * 哪个节点、当前出口是否受优选管理。随 fetchGroups 一并刷新。
+   */
+  const pipelineStatus = ref<PipelineStatus | null>(null);
 
   // ---- 自定义分组规则（settings.json 为真相源；localStorage 仅旧数据迁移兼容） ----
   const customGroupRules = ref<CustomGroupRule[]>([]);
@@ -278,6 +286,18 @@ export const useProxyStore = defineStore("proxy", () => {
     setProxyModeState(await readAppliedProxyMode(fallback));
   }
 
+  /** 拉取优选管线状态（诊断信息，失败静默） */
+  async function fetchPipelineStatus(): Promise<void> {
+    try {
+      const res = await getPipelineStatus();
+      if (res.success) {
+        pipelineStatus.value = res.data ?? null;
+      }
+    } catch {
+      // 诊断信息拉取失败不应影响代理页主流程
+    }
+  }
+
   async function fetchGroups(): Promise<boolean> {
     // mode 同步与分组拉取并行：串行时进入代理页要等两次 HTTP 往返
     // （/configs + /proxies）叠加完成才进入 loading，加剧路由切换卡顿
@@ -315,6 +335,8 @@ export const useProxyStore = defineStore("proxy", () => {
           groupUsage.value[primary.tag] = 2; // 兜底：主策略组初始有 2 次，算作常用
           localStorage.setItem("auroweave_group_usage", JSON.stringify(groupUsage.value));
         }
+        // 优选管线状态随分组刷新（不阻塞主流程：失败只影响诊断展示）
+        fetchPipelineStatus();
         return true;
       }
       error.value = res.error ?? "获取分组失败";
@@ -540,6 +562,8 @@ export const useProxyStore = defineStore("proxy", () => {
     proxyMode,
     loading,
     error,
+    pipelineStatus,
+    fetchPipelineStatus,
     activeGroup,
     workingNodeName,
     recentGroups,

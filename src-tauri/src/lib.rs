@@ -97,6 +97,16 @@ pub fn run() {
                 .level_for("tauri", log::LevelFilter::Warn)
                 .level_for("tao", log::LevelFilter::Warn)
                 .level_for("wry", log::LevelFilter::Warn)
+                // 时区显式本地化：插件默认 UseUtc，与 singbox.log 的 +0800
+                // 相差 8 小时——排障时两个日志对不上时间线（2026-10-13 实录：
+                // 会话日志被误读成"凌晨 6 点的短会话"）。
+                .timezone_strategy(tauri_plugin_log::TimezoneStrategy::UseLocal)
+                // 轮转显式配置：插件默认 40KB + KeepOne（超限直接删除整个文件）。
+                // Trace 级下一场 15 分钟的会话即可越界——[probe]/[selector]/[guard]
+                // 的证据在排障前就被日志系统自己吃掉（2026-10-13 实录）。
+                // 10MB + 保留 5 个历史档：单会话约 2 小时量级，跨天可追溯。
+                .max_file_size(10 * 1024 * 1024)
+                .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(5))
                 .build()
         )
         .plugin(tauri_plugin_opener::init())
@@ -116,6 +126,7 @@ pub fn run() {
             commands::proxy::proxy_get_groups,
             commands::proxy::proxy_get_group_nodes,
             commands::proxy::proxy_select_node,
+            commands::proxy::proxy_get_pipeline_status,
             commands::proxy::proxy_get_mode,
             commands::proxy::proxy_set_mode,
             commands::proxy::proxy_get_singbox_version,

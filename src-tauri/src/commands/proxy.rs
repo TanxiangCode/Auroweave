@@ -119,6 +119,94 @@ pub async fn proxy_select_node(
     }
 }
 
+/// 优选管线状态快照（前端「为什么优选不动」诊断用）
+///
+/// 汇总三件事：候选池规模（探测面健康数）、守卫观测（生效出口与失败
+/// 判据进度）、生效链路是否落在被控组内。2026-10-13 排障结论：用户把
+/// proxy 切到地区组时，优选与守卫盯的组根本不是流量出口——此时
+/// `managing_effective` 为 false，UI 应明确告知「当前出口不受自动优选
+/// 管理」，避免用户对着一个没在管自己路径的功能干等。
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct PipelineStatus {
+    /// 探测面健康节点数（新鲜且成功）
+    pub healthy: usize,
+    /// 探测面节点总数
+    pub total: usize,
+    /// 守卫最近实测的生效叶子节点
+    pub guard_leaf: Option<String>,
+    /// 叶子的宿主组（auto / 地区组 / proxy）
+    pub guard_host_group: Option<String>,
+    /// 被控组 tag（优选负责的组）
+    pub selector_group: String,
+    /// 生效出口是否落在被控组内（false = 优选没在管你当前的出口）
+    pub managing_effective: bool,
+    /// 守卫连续失败计数（未达阈值为 0）
+    pub consecutive_fails: u32,
+    /// 守卫窗口失败率（0.0 ~ 1.0）
+    pub window_fail_ratio: f32,
+}
+
+#[tauri::command]
+pub async fn proxy_get_pipeline_status(
+    app_handle: tauri::AppHandle,
+) -> ApiResponse<Option<PipelineStatus>> {
+    let Some(sch) = app_handle
+        .try_state::<std::sync::Arc<crate::probe::scheduler::ProbeScheduler>>()
+        .map(|s| s.inner().clone())
+    else {
+        return ApiResponse::ok(None);
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    let fresh_ms = sch.config().await.fresh_ms;
+    let table = sch.table();
+    let (healthy, total) = {
+        let t = table.read().await;
+        t.health_summary(now, fresh_ms)
+    };
+
+    // 守卫状态（未挂载时为 None——管线尚未建立）
+    // 先取出 Arc 再释放 std Mutex，避免持锁跨 await
+    let guard_arc = {
+        let slot = app_handle.state::<crate::probe::GuardSlot>();
+        let g = slot.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.clone()
+    };
+    let (guard_leaf, guard_host_group, consecutive_fails, window_fail_ratio, selector_group) =
+        match guard_arc.as_ref() {
+            Some(guard) => {
+                let st = guard.status();
+                let group = match sch.selector_arc().await {
+                    Some(s) => s.config().await.group_tag.clone(),
+                    None => "auto".to_string(),
+                };
+                (
+                    st.leaf,
+                    st.host_group,
+                    st.consecutive_fails,
+                    st.window_fail_ratio,
+                    group,
+                )
+            }
+            None => (None, None, 0, 0.0, "auto".to_string()),
+        };
+
+    let managing_effective = guard_host_group
+        .as_deref()
+        .map(|h| h == selector_group)
+        .unwrap_or(false);
+
+    ApiResponse::ok(Some(PipelineStatus {
+        healthy,
+        total,
+        guard_leaf,
+        guard_host_group,
+        selector_group,
+        managing_effective,
+        consecutive_fails,
+        window_fail_ratio,
+    }))
+}
+
 /// 获取当前代理模式
 #[tauri::command]
 pub async fn proxy_get_mode() -> ApiResponse<String> {
