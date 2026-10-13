@@ -85,6 +85,66 @@ impl DelayTestError {
     }
 }
 
+/// 生效出口链路：从顶层 selector 组递归解析到叶子出站
+///
+/// `groups` 含顶层组，如 `proxy → SG-auto` 时为 `["proxy", "SG-auto"]`；
+/// `leaf` 是最终承载流量的节点 tag（`direct` / `block` 亦原样返回，由
+/// 调用方判定是否可测量）。
+#[derive(Debug, Clone)]
+pub struct EffectivePath {
+    pub groups: Vec<String>,
+    pub leaf: String,
+}
+
+impl EffectivePath {
+    /// 叶子节点的直接宿主组（链路中最后一个组）；裸节点直挂顶层组时为顶层组
+    pub fn host_group(&self) -> Option<&str> {
+        self.groups.last().map(|s| s.as_str())
+    }
+
+    /// 出口是否为代理节点（排除 direct / block / 空）
+    pub fn is_proxy_leaf(&self) -> bool {
+        !self.leaf.is_empty() && self.leaf != "direct" && self.leaf != "block"
+    }
+}
+
+/// 从 `/proxies` 快照解析生效链路（纯函数，便于单测）
+///
+/// 字段语义以 sing-box ClashAPI 响应为准（与 proxy_get_groups 等既有消费方
+/// 一致，勿与配置文件的拼法混淆）：
+/// - `type`：**首字母大写**——`Selector` / `URLTest` / `Direct` / `AnyTLS` …
+/// - `now`：selector 组的当前选择；
+/// - `all`：组成员数组（配置文件里叫 `outbounds`，API 响应里叫 `all`）。
+///
+/// `Fallback` / `LoadBalance` 无稳定单一 `now`，解析到它们即停止——
+/// 调用方按「无法测量」处理。
+pub fn resolve_path_from_snapshot(
+    proxies: &serde_json::Value,
+    root_tag: &str,
+    max_depth: usize,
+) -> Option<EffectivePath> {
+    let depth_limit = max_depth.max(1);
+    let mut groups: Vec<String> = Vec::new();
+    let mut current = root_tag.to_string();
+    for _ in 0..depth_limit {
+        let node = proxies.get(&current)?;
+        let node_type = node.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        let now = match node_type {
+            "Selector" | "URLTest" => node
+                .get("now")
+                .and_then(|n| n.as_str())
+                .filter(|s| !s.is_empty())?,
+            // Fallback/LoadBalance 无稳定单一出口：无法测量，交调用方跳过
+            "Fallback" | "LoadBalance" => return None,
+            // Direct/Block/Reject/DNS/节点出站：叶子，停止递归
+            _ => break,
+        };
+        groups.push(current);
+        current = now.to_string();
+    }
+    Some(EffectivePath { groups, leaf: current })
+}
+
 impl ClashApiClient {
     pub fn new(base_url: Option<String>) -> Self {
         // 所有请求默认携带 Authorization: Bearer <secret>
@@ -274,6 +334,39 @@ impl ClashApiClient {
         Ok(())
     }
 
+    /// 解析用户**真实生效出口**：root 组 →（组链）→ 叶子节点
+    ///
+    /// 为什么需要：健康守卫原先只读 `auto.now`——用户把 proxy 切到地区组
+    /// （SG-auto / JP-auto…）时，优选与守卫盯的组根本不是流量出口，节点
+    /// 坏死也毫无反应（2026-10-13 实录：用户在日本节点上 6 分钟 40 次
+    /// 15s 超时，守卫全程在测 auto→台湾，一次都没触发）。
+    ///
+    /// 复用 /proxies 的 1s TTL 快照，无额外请求。深度上限防环：配置本身
+    /// 不可能成环，但快照与切换的竞态窗口可能出现自引用。
+    pub async fn resolve_effective_path(&self, root_tag: &str, max_depth: usize) -> Option<EffectivePath> {
+        let json = self.get_proxies().await.ok()?;
+        resolve_path_from_snapshot(json.get("proxies")?, root_tag, max_depth)
+    }
+
+    /// 读取组成员列表（selector/urltest 的成员数组）
+    ///
+    /// 供守卫在地区组内做故障转移时限定候选范围（保持用户的地区选择）。
+    /// 字段名：ClashAPI /proxies 响应用 `all`（与 proxy_get_groups 等既有
+    /// 消费方一致）；`outbounds` 是配置文件的拼法，作容错回退。
+    pub async fn get_group_members(&self, group_tag: &str) -> Option<Vec<String>> {
+        let json = self.get_proxies().await.ok()?;
+        let node = json.get("proxies")?.get(group_tag)?;
+        let arr = node
+            .get("all")
+            .or_else(|| node.get("outbounds"))?
+            .as_array()?;
+        Some(
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect(),
+        )
+    }
+
     // 注意：不存在"配置热重载"能力——sing-box 的 PUT /configs 在全部版本（含 1.14）
     // 都是恒返回 204 的空实现，不会执行任何重载。让新 config.json 生效必须通过
     // 进程重启（本地：SidecarManager 重启；服务模式：RELOAD_CONFIG IPC 触发服务端
@@ -378,5 +471,109 @@ impl Default for ClashApiClient {
         let client = Self::new(None);
         *guard = Some(client.client.clone());
         client
+    }
+}
+
+#[cfg(test)]
+mod effective_path_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// 构造 /proxies 快照（type 首字母大写、成员字段为 all——与 API 响应一致）
+    fn snapshot() -> serde_json::Value {
+        json!({
+            "proxies": {
+                "proxy": { "type": "Selector", "now": "SG-auto", "all": ["auto", "balance", "SG-auto"] },
+                "auto": { "type": "Selector", "now": "🇯🇵 日本-极速-anytls-001", "all": ["🇯🇵 日本-极速-anytls-001", "🇩🇪 德国-anytls-001"] },
+                "SG-auto": { "type": "Selector", "now": "🇸🇬 新加坡极速-anytls-001", "all": ["🇸🇬 新加坡极速-anytls-001", "🇸🇬 新加坡极速-anytls-002"] },
+                "urltest-ish": { "type": "URLTest", "now": "node-x", "all": ["node-x", "node-y"] },
+                "balance": { "type": "Selector", "now": "auto", "all": ["auto", "SG-auto"] },
+                "🇸🇬 新加坡极速-anytls-001": { "type": "AnyTLS" },
+                "🇯🇵 日本-极速-anytls-001": { "type": "AnyTLS" },
+                "node-x": { "type": "Shadowsocks" },
+                "direct": { "type": "Direct" },
+                "block": { "type": "Block" }
+            }
+        })
+    }
+
+    #[test]
+    fn resolves_through_region_group_chain() {
+        // 2026-10-13 实录场景：用户经 SG-auto 上网，守卫必须看见新加坡节点
+        let p = resolve_path_from_snapshot(&snapshot()["proxies"], "proxy", 8).unwrap();
+        assert_eq!(p.groups, vec!["proxy".to_string(), "SG-auto".to_string()]);
+        assert_eq!(p.leaf, "🇸🇬 新加坡极速-anytls-001");
+        assert_eq!(p.host_group(), Some("SG-auto"));
+        assert!(p.is_proxy_leaf());
+    }
+
+    #[test]
+    fn resolves_through_auto_group_chain() {
+        // 验证 auto 链：proxy→auto→节点（宿主组为被控组，failover 4a 的输入）
+        let mut snap = snapshot();
+        snap["proxies"]["proxy"]["now"] = json!("auto");
+        let p = resolve_path_from_snapshot(&snap["proxies"], "proxy", 8).unwrap();
+        assert_eq!(p.groups, vec!["proxy".to_string(), "auto".to_string()]);
+        assert_eq!(p.leaf, "🇯🇵 日本-极速-anytls-001");
+        assert_eq!(p.host_group(), Some("auto"));
+    }
+
+    #[test]
+    fn bare_node_directly_under_root() {
+        let mut snap = snapshot();
+        snap["proxies"]["proxy"]["now"] = json!("🇸🇬 新加坡极速-anytls-001");
+        let p = resolve_path_from_snapshot(&snap["proxies"], "proxy", 8).unwrap();
+        assert_eq!(p.groups, vec!["proxy".to_string()]);
+        assert_eq!(p.leaf, "🇸🇬 新加坡极速-anytls-001");
+        // 裸节点直挂顶层：宿主组即顶层组（failover 4c 的输入）
+        assert_eq!(p.host_group(), Some("proxy"));
+    }
+
+    #[test]
+    fn urltest_type_is_also_a_group() {
+        let p = resolve_path_from_snapshot(&snapshot()["proxies"], "urltest-ish", 8).unwrap();
+        assert_eq!(p.leaf, "node-x");
+        assert_eq!(p.host_group(), Some("urltest-ish"));
+    }
+
+    #[test]
+    fn direct_and_block_are_not_proxy_leaves() {
+        let mut snap = snapshot();
+        snap["proxies"]["proxy"]["now"] = json!("direct");
+        let p = resolve_path_from_snapshot(&snap["proxies"], "proxy", 8).unwrap();
+        assert_eq!(p.leaf, "direct");
+        assert!(!p.is_proxy_leaf(), "direct 出口不应触发守卫测量");
+    }
+
+    #[test]
+    fn missing_root_group_returns_none() {
+        assert!(resolve_path_from_snapshot(&snapshot()["proxies"], "nonexistent", 8).is_none());
+    }
+
+    #[test]
+    fn group_without_now_returns_none() {
+        // Selector 尚无 now（不应发生，但快照竞态时可能出现）→ 无法解析
+        let mut snap = snapshot();
+        snap["proxies"]["proxy"]["now"] = json!("");
+        assert!(resolve_path_from_snapshot(&snap["proxies"], "proxy", 8).is_none());
+    }
+
+    #[test]
+    fn depth_limit_stops_recursion() {
+        // depth=1：只解析根组，叶子即根组的 now（组 tag）
+        let p = resolve_path_from_snapshot(&snapshot()["proxies"], "proxy", 1).unwrap();
+        assert_eq!(p.groups, vec!["proxy".to_string()]);
+        assert_eq!(p.leaf, "SG-auto");
+    }
+
+    #[test]
+    fn loadbalance_group_returns_none() {
+        // Fallback/LoadBalance 无稳定 now——无法测量单一节点，返回 None
+        // 让守卫按「跳过」处理（而不是把组 tag 当叶子去测，那只会误触发转移）
+        let mut snap = snapshot();
+        snap["proxies"]["proxy"]["now"] = json!("balance");
+        snap["proxies"]["balance"]["type"] = json!("LoadBalance");
+        snap["proxies"]["balance"]["now"] = json!(serde_json::Value::Null);
+        assert!(resolve_path_from_snapshot(&snap["proxies"], "proxy", 8).is_none());
     }
 }
