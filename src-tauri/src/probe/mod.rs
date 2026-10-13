@@ -36,7 +36,7 @@ pub mod scheduler;
 pub mod selector;
 pub mod guard;
 
-pub use guard::{ActiveHealthGuard, GuardOutcome, HealthGuardConfig};
+pub use guard::{ActiveHealthGuard, GuardOutcome, GuardStatus, HealthGuardConfig};
 pub use scheduler::ProbeScheduler;
 pub use selector::{AutoSelector, Decision, SelectorConfig};
 pub use table::{AdaptiveTimeout, FailureClass, NodeProbe, ProbeTable, ProbeTier};

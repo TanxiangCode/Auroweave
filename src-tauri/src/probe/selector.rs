@@ -65,11 +65,17 @@ pub enum Decision {
     ///
     /// `emergency` 为真表示这是**故障转移**（当前节点已确认失效），而非
     /// 常规优选——故障转移不受驻留期与增益阈值约束。
+    ///
+    /// `fast` 为真表示这是**可用性优先的立即切换**：当前节点没有新鲜基线
+    /// （无从判断收益），但已有新鲜健康候选——先切过去把网通上，迟滞与
+    /// 增益阈值留给之后的常规优选收敛。手选 pin 场景在上游已被拦截，
+    /// 不会误伤用户手选。
     Switch {
         from: String,
         to: String,
         rtt_ms: u16,
         emergency: bool,
+        fast: bool,
     },
 }
 
@@ -78,23 +84,24 @@ pub enum Decision {
 /// 抽成纯函数是为了能单测——选点逻辑是「用户网络体验」的最后一道闸，
 /// 任何误判都直接表现为用户被切到坏节点，或卡死在坏节点上。
 ///
-/// # 两类切换，两套规则
+/// # 三类切换，三套规则
 ///
-/// | | 常规优选 | 故障转移（`current_failed`） |
-/// |---|---|---|
-/// | 触发 | 别的节点明显更快 | 当前节点已被探测确认失效 |
-/// | 驻留期 | 遵守 | **忽略**（不可用时谈驻留没意义） |
-/// | 增益阈值 | 遵守 | **忽略**（没有更快的也要切） |
-/// | 语义 | 优化 | 可用性 |
+/// | | 立即切换（`fast`） | 常规优选 | 故障转移（`current_failed`） |
+/// |---|---|---|---|
+/// | 触发 | 当前无基线但有健康候选 | 别的节点明显更快 | 当前节点已确认失效 |
+/// | 驻留期 | 遵守（切换后照常计时） | 遵守 | **忽略** |
+/// | 增益阈值 | 不适用（无基线可比） | 遵守 | **忽略** |
+/// | 语义 | 可用性优先：先通网 | 优化 | 可用性 |
 ///
 /// `current_rtt` 为 `None` 且 `current_failed` 为 false 的场景是「当前节点尚未
-/// 有新鲜探测数据」（刚被手选、内核刚从 cache 恢复选择等）。此时**无从判断
-/// 切换的收益**，宁可保持——健康守卫会在 1~2s 内经主实例实测当前节点并回写
-/// 表，数据到位后下一轮再正常决策。旧行为「有候选就切」会把手选的未探测节点
-/// 在 1~2 个 tick 内覆盖掉，方向恰好反了。
+/// 有新鲜探测数据」（内核刚从 cache 恢复选择、数据过期、从未探测）。此时无从
+/// 判断切换收益，但**可用性优先于最优性**：已有新鲜健康候选时立即切过去，
+/// 先把网通上，迟滞与增益留给之后的常规优选收敛。旧行为「无基线恒 Hold」
+/// 会让内核恢复的坏选择继续服役（2026-10-13 实录：用户因此在死节点上干等
+/// 数分钟）。用户手选场景由 `user_pinned` 在上游拦截，不受本规则影响。
 ///
 /// `user_pinned` 为 true 表示当前节点是用户近期手选的（驻留窗口内）：常规优选
-/// 不得覆盖（仅故障转移可越过）。
+/// 与立即切换均不得覆盖（仅故障转移可越过）。
 pub fn decide(
     current: &str,
     current_rtt: Option<u16>,
@@ -120,6 +127,7 @@ pub fn decide(
             to: candidate.to_string(),
             rtt_ms: rtt,
             emergency: true,
+            fast: false,
         };
     }
 
@@ -135,20 +143,30 @@ pub fn decide(
         }
     }
     // 常规优选的迟滞：增益不足（用 u32 避免 u16 加法溢出）。
-    // current_rtt=None（未探过/无新鲜数据）同样 Hold：无基线就无「收益」可言。
     match current_rtt {
         Some(cur) => {
             if (rtt as u32) + (cfg.min_gain_ms as u32) > cur as u32 {
                 return Decision::Hold;
             }
         }
-        None => return Decision::Hold,
+        // 当前节点无新鲜基线：无从比较收益，但可用性优先——已有新鲜
+        // 健康候选就立即切换，先把网通上，后续优选再收敛到最优。
+        None => {
+            return Decision::Switch {
+                from: current.to_string(),
+                to: candidate.to_string(),
+                rtt_ms: rtt,
+                emergency: false,
+                fast: true,
+            };
+        }
     }
     Decision::Switch {
         from: current.to_string(),
         to: candidate.to_string(),
         rtt_ms: rtt,
         emergency: false,
+        fast: false,
     }
 }
 
@@ -307,7 +325,7 @@ impl AutoSelector {
             user_pinned,
         );
 
-        if let Decision::Switch { to, rtt_ms, emergency, .. } = &d {
+        if let Decision::Switch { to, rtt_ms, emergency, fast, .. } = &d {
             match self.client.select_node(&cfg.group_tag, to).await {
                 Ok(()) => {
                     *self.last_switch_at.write().await = Some(now);
@@ -316,6 +334,14 @@ impl AutoSelector {
                     if *emergency {
                         log::warn!(
                             "[selector] 故障转移：{} 已失效，{} -> {}（{}ms）",
+                            cfg.group_tag,
+                            current,
+                            to,
+                            rtt_ms
+                        );
+                    } else if *fast {
+                        log::info!(
+                            "[selector] {} 立即切换（先保可用）: {} -> {}（{}ms）",
                             cfg.group_tag,
                             current,
                             to,
@@ -383,7 +409,7 @@ mod tests {
         let d = decide("A", Some(900), false, Some(("B", 200)), &cfg(), None, NOW, false);
         assert_eq!(
             d,
-            Decision::Switch { from: "A".into(), to: "B".into(), rtt_ms: 200, emergency: false }
+            Decision::Switch { from: "A".into(), to: "B".into(), rtt_ms: 200, emergency: false, fast: false }
         );
     }
 
@@ -402,12 +428,31 @@ mod tests {
     }
 
     #[test]
-    fn unknown_current_rtt_holds_until_measured() {
-        // current_rtt=None（手选未探测节点/内核刚恢复选择）→ 无基线无从谈收益，
-        // 必须 Hold。旧行为「有候选就切」会在 1~2 个 tick 内覆盖用户手选。
-        // 健康守卫 1~2s 内实测当前节点回写表后，下一轮自然恢复正常决策。
+    fn unknown_current_switches_immediately_when_healthy_candidate_exists() {
+        // current_rtt=None（内核刚恢复选择/数据过期）→ 无基线无从谈收益，
+        // 但可用性优先：已有新鲜健康候选就立即切换，先把网通上。
+        // （旧行为「无基线恒 Hold」会让内核恢复的死选择继续服役：
+        // 2026-10-13 实录中用户因此在坏节点上干等了数分钟。）
         let d = decide("A", None, false, Some(("B", 800)), &cfg(), None, NOW, false);
-        assert_eq!(d, Decision::Hold, "无基线时不得切换");
+        assert_eq!(
+            d,
+            Decision::Switch { from: "A".into(), to: "B".into(), rtt_ms: 800, emergency: false, fast: true },
+            "无基线但有健康候选时必须立即切换"
+        );
+    }
+
+    #[test]
+    fn unknown_current_with_user_pin_still_holds() {
+        // 反向保护：无基线的当前节点若是用户手选的，立即切换同样不得覆盖
+        let d = decide("A", None, false, Some(("B", 100)), &cfg(), Some(NOW), NOW, true);
+        assert_eq!(d, Decision::Hold, "手选 pin 期间立即切换也不得触发");
+    }
+
+    #[test]
+    fn unknown_current_without_candidate_still_holds() {
+        // 无基线且无健康候选：宁可保持，也不要切到陈旧数据指向的节点
+        let d = decide("A", None, false, None, &cfg(), None, NOW, false);
+        assert_eq!(d, Decision::Hold);
     }
 
     #[test]

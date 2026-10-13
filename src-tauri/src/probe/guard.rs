@@ -22,6 +22,26 @@
 /// 测的是**主实例内该节点出站**，与用户流量同进程、同连接资源——它测的就是
 /// 用户真实的体验。这让「节点是否可用」成为可观测事实，而非间接推断。
 ///
+/// # 为什么必须测「生效出口」而不是被控组的 now
+///
+/// 路由链是 `proxy`（顶层 selector）→ 地区组/auto → 叶子节点。用户完全可能
+/// 把 proxy 切到地区组——此时被控组（auto）的 now 与流量出口无关，守卫测它
+/// 等于对着空气值班（2026-10-13 实录：用户经 JP-auto 用日本节点翻车 6 分钟，
+/// 守卫全程在测 auto→台湾，零触发）。故每轮先经 `resolve_effective_path`
+/// 递归解析出真实叶子再测；故障转移同样按生效链路决策（地区组内优移 →
+/// 全灭则顶层回退被控组）。
+///
+/// # 判定策略：连续失败 + 窗口失败率双判据
+///
+/// 单次失败可能是网络抖动，直接切换会造成不必要的连接重建。两条判据互补：
+/// 1. **连续 N 次失败**（默认 2 次，约 2s）——快速兜住彻底死亡的节点；
+/// 2. **窗口失败率**（默认 30s 内 ≥40%，至少 5 个样本）——专治间歇性坏死：
+///    连续计数会被偶发成功不断清零，而比率维度照常生效（实录：日本节点
+///    6 分钟 40 次 15s 超时但从不连续失败 2 次，旧实现零触发）。
+///
+/// 二者满足其一即判定失效并转移。`Transport` 类错误（内核不可达）不计入
+/// 任何判据——「内核不在」不是「节点死了」。
+///
 /// # 为什么不用 /logs 事件驱动（已评估并否决）
 ///
 /// 实测 `/logs` WebSocket 确实毫秒级推送 `{"type":"error","payload":...}`，
@@ -40,7 +60,7 @@
 /// （约 2s）才判定失效——既过滤抖动，又远快于内核的 180s。
 use super::selector::{AutoSelector, Decision};
 use super::table::{AdaptiveTimeout, FailureClass, ProbeTable};
-use crate::core::clash_api::{ClashApiClient, DelayTestError};
+use crate::core::clash_api::{ClashApiClient, DelayTestError, EffectivePath};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -63,6 +83,23 @@ pub struct HealthGuardConfig {
     pub interval_ms: u64,
     /// 连续失败多少次判定失效
     pub fail_threshold: u32,
+    /// 滑动窗口时长（毫秒）
+    ///
+    /// 窗口内失败率 ≥ `window_fail_ratio` 且样本数 ≥ `window_min_samples`
+    /// 即判定失效——专治「间歇性坏死」节点：连续失败计数会被偶发成功不断
+    /// 清零（2026-10-13 实录：日本节点 6 分钟 40 次 15s 超时，但 14:31
+    /// 整分钟无错，「连续 2 次」从未凑齐，用户干熬 6 分钟）。
+    pub window_ms: i64,
+    /// 窗口失败率判据（0.0 ~ 1.0）
+    pub window_fail_ratio: f32,
+    /// 窗口判据所需的最少样本数
+    pub window_min_samples: u32,
+    /// 顶层 selector 组 tag（route.final）：生效链路解析起点
+    ///
+    /// 守卫必须测量**用户真实生效出口**而非被控组的 now——用户把 proxy
+    /// 切到地区组（SG-auto / JP-auto…）时，被控组根本不是流量出口
+    /// （2026-10-13 实录：用户在日本节点上翻车，守卫全程在测 auto→台湾）。
+    pub root_group: String,
 }
 
 impl Default for HealthGuardConfig {
@@ -72,6 +109,10 @@ impl Default for HealthGuardConfig {
             timeout_ms: 3000,
             interval_ms: 1000,
             fail_threshold: 2,
+            window_ms: 30_000,
+            window_fail_ratio: 0.4,
+            window_min_samples: 5,
+            root_group: "proxy".to_string(),
         }
     }
 }
@@ -79,16 +120,77 @@ impl Default for HealthGuardConfig {
 /// 单次守卫检查的结果
 #[derive(Debug, Clone, PartialEq)]
 pub enum GuardOutcome {
-    /// 内核不可达或组无选择，本轮跳过
+    /// 内核不可达、组无选择或出口为直连/阻断，本轮跳过
     Skipped,
     /// 当前节点健康，且已把实测延迟写回节点表
     Healthy { node: String, rtt_ms: u16 },
     /// 本轮失败但未达阈值（仍在观察）
     Suspect { node: String, fails: u32 },
     /// 已确认失效并完成故障转移
+    ///
+    /// `to` 通常是节点 tag；当地址组全灭回退到被控组时，`to` 为组 tag
+    /// （如 "auto"）——优选将在下一 tick 接管选点。
     Failover { from: String, to: String },
     /// 已确认失效，但没有任何健康候选可切（应告警）
     NoCandidate { node: String },
+}
+
+/// 滑动窗口失败率追踪（纯逻辑，便于单测）
+///
+/// 「连续 N 次失败」斗不过间歇性坏死：一次偶发成功即清零计数。窗口
+/// 失败率从**比率**维度判定——30s 内 40% 以上的检查失败即认为节点
+/// 不可靠，无论失败是否连续。
+#[derive(Debug, Default)]
+pub struct FailureWindow {
+    /// (时间戳 ms, 是否成功)
+    samples: std::collections::VecDeque<(i64, bool)>,
+}
+
+impl FailureWindow {
+    /// 记录一次观测（ok=true 为成功）
+    pub fn record(&mut self, now: i64, ok: bool) {
+        self.samples.push_back((now, ok));
+    }
+
+    /// 淘汰窗口外的过期样本
+    pub fn prune(&mut self, now: i64, window_ms: i64) {
+        while let Some(&(ts, _)) = self.samples.front() {
+            if now - ts > window_ms {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// 窗口内样本数
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    /// 窗口是否为空
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    /// 窗口内失败率（0.0 ~ 1.0；空窗口返回 0.0）
+    pub fn fail_ratio(&self) -> f32 {
+        if self.samples.is_empty() {
+            return 0.0;
+        }
+        let fails = self.samples.iter().filter(|(_, ok)| !ok).count();
+        fails as f32 / self.samples.len() as f32
+    }
+
+    /// 是否达到窗口判据：样本数足够且失败率越限
+    pub fn exceeded(&self, ratio: f32, min_samples: u32) -> bool {
+        self.samples.len() as u32 >= min_samples && self.fail_ratio() >= ratio
+    }
+
+    /// 清空（切换后给新节点完整的观察窗口）
+    pub fn clear(&mut self) {
+        self.samples.clear();
+    }
 }
 
 /// 连续失败计数器（纯逻辑，便于单测）
@@ -116,6 +218,20 @@ impl FailureCounter {
 
 
 
+/// 守卫观测状态快照（供前端「为什么优选不动」诊断）
+#[derive(Debug, Clone)]
+pub struct GuardStatus {
+    /// 最近实测的生效叶子节点
+    pub leaf: Option<String>,
+    /// 叶子的宿主组（auto / 地区组 / proxy）
+    pub host_group: Option<String>,
+    /// 当前连续失败次数
+    pub consecutive_fails: u32,
+    /// 窗口内样本数与失败率
+    pub window_len: usize,
+    pub window_fail_ratio: f32,
+}
+
 /// 主动健康守卫
 pub struct ActiveHealthGuard {
     cfg: HealthGuardConfig,
@@ -123,11 +239,15 @@ pub struct ActiveHealthGuard {
     client: Arc<ClashApiClient>,
     /// 节点表（写回实测延迟 / 标记失效）
     table: Arc<RwLock<ProbeTable>>,
-    /// 选点器（执行故障转移）
+    /// 选点器（执行 auto 组内故障转移）
     selector: Arc<AutoSelector>,
     /// 自适应超时：按节点自身历史 RTT 推导本次探测预算
     adaptive: AdaptiveTimeout,
     fails: AtomicU32,
+    /// 滑动窗口：间歇性坏死节点的失败率判据
+    window: std::sync::Mutex<FailureWindow>,
+    /// 最近一次解析出的生效出口（诊断用：前端展示「优选在管谁」）
+    last_path: RwLock<Option<EffectivePath>>,
     stopped: AtomicBool,
     /// 「无健康候选」告警去重：全池皆坏时每秒一条 error 日志纯属刷屏，
     /// 只在状态变化（进入/离开该状态）时记录
@@ -150,6 +270,8 @@ impl ActiveHealthGuard {
             selector,
             adaptive,
             fails: AtomicU32::new(0),
+            window: std::sync::Mutex::new(FailureWindow::default()),
+            last_path: RwLock::new(None),
             stopped: AtomicBool::new(false),
             no_candidate_logged: AtomicBool::new(false),
         }
@@ -170,20 +292,51 @@ impl ActiveHealthGuard {
         &self.cfg
     }
 
+    /// 读取守卫内部状态（无 IO）
+    pub fn status(&self) -> GuardStatus {
+        let w = self.window.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self
+            .last_path
+            .try_read()
+            .ok()
+            .and_then(|g| g.clone());
+        GuardStatus {
+            leaf: path.as_ref().map(|p| p.leaf.clone()),
+            host_group: path
+                .as_ref()
+                .and_then(|p| p.host_group().map(|s| s.to_string())),
+            consecutive_fails: self.fails.load(Ordering::Relaxed),
+            window_len: w.len(),
+            window_fail_ratio: w.fail_ratio(),
+        }
+    }
+
     /// 执行一轮检查
+    ///
+    /// 流程：解析用户**真实生效出口**（root 组 → 组链 → 叶子）→ 经主实例
+    /// 实测该叶子 → 双判据（连续失败 or 窗口失败率）→ 路径感知故障转移。
     pub async fn run_once(&self) -> GuardOutcome {
         // 批量测速 selector 轮换期间挂起：轮换中的临时选择不代表用户真实出口，
         // 对它做健康检查会把坏节点记进表、甚至触发伪故障转移
         if self.selector.is_suspended() {
             return GuardOutcome::Skipped;
         }
-        // 1. 问内核当前用的是谁
-        let Some(current) = self.selector.current_selection().await else {
+        // 1. 问内核：用户流量此刻真正经过哪个节点
+        //    （proxy → 地区组/auto → 叶子。旧实现只读 auto.now——用户切到
+        //    地区组时守卫盯的组根本不是出口，节点坏死也毫无反应）
+        let Some(path) = self
+            .client
+            .resolve_effective_path(&self.cfg.root_group, 8)
+            .await
+        else {
             return GuardOutcome::Skipped;
         };
-        if current.is_empty() {
+        if !path.is_proxy_leaf() {
+            // 直连 / 阻断：没有代理节点需要测量
             return GuardOutcome::Skipped;
         }
+        *self.last_path.write().await = Some(path.clone());
+        let current = path.leaf.clone();
 
         // 2. 测「主实例内该节点出站」——与用户流量同路径。
         //    超时按该节点自身历史 RTT 推导：高速节点不必等满上界（检测更快），
@@ -200,6 +353,7 @@ impl ActiveHealthGuard {
         let timeout = self
             .adaptive
             .timeout_ms_for_with(node_snapshot.as_ref(), samples.as_deref());
+        let now = now_ms();
         match self
             .client
             .get_node_delay_typed(&current, &self.cfg.url, timeout)
@@ -208,36 +362,50 @@ impl ActiveHealthGuard {
             Ok(rtt) => {
                 self.fails.store(0, Ordering::Relaxed);
                 self.no_candidate_logged.store(false, Ordering::Relaxed);
+                {
+                    let mut w = self.window.lock().unwrap_or_else(|e| e.into_inner());
+                    w.prune(now, self.cfg.window_ms);
+                    w.record(now, true);
+                }
                 // 更新全局 EWMA 先验：让「从未探测过的新节点」也能拿到
                 // 合理的初始超时，而非一律用兜底值
                 self.adaptive.observe(rtt);
                 // 实测延迟写回节点表：比探测面更权威（同一进程同一资源），
                 // 且顺带免除探测面对该节点的重复探测
                 if let Some(n) = self.table.write().await.get_mut(&current) {
-                    n.record_observed(rtt, now_ms());
+                    n.record_observed(rtt, now);
                 }
                 GuardOutcome::Healthy {
                     node: current,
                     rtt_ms: rtt,
                 }
             }
-            Err(DelayTestError::Transport(msg)) => {
+            Err(DelayTestError::Transport(_msg)) => {
                 // ClashAPI/内核本身不可达（重启窗口、端口变更、本机网络栈故障）：
-                // 不计失败、不写表——把「内核不在」误标成「节点死了」会在内核
+                // 不计失败、不进窗口——把「内核不在」误标成「节点死了」会在内核
                 // 恢复前的窗口内触发伪 emergency 切换
-                debug_assert!(!msg.is_empty());
                 self.fails.store(0, Ordering::Relaxed);
                 GuardOutcome::Skipped
             }
             Err(DelayTestError::NodeFailure { status, .. }) => {
                 let n = self.fails.fetch_add(1, Ordering::Relaxed) + 1;
-                if n < self.cfg.fail_threshold.max(1) {
+                {
+                    let mut w = self.window.lock().unwrap_or_else(|e| e.into_inner());
+                    w.prune(now, self.cfg.window_ms);
+                    w.record(now, false);
+                }
+                // 双判据：连续失败（快，~2s）or 窗口失败率（治间歇性坏死）
+                let window_hit = {
+                    let w = self.window.lock().unwrap_or_else(|e| e.into_inner());
+                    w.exceeded(self.cfg.window_fail_ratio, self.cfg.window_min_samples)
+                };
+                if n < self.cfg.fail_threshold.max(1) && !window_hit {
                     return GuardOutcome::Suspect {
                         node: current,
                         fails: n,
                     };
                 }
-                // 3. 确认失效：标记后交给选点器做 emergency 切换。
+                // 3. 确认失效：标记后按生效链路做故障转移。
                 //    失败分类按 HTTP 状态映射（504=超时 / 503=不可达），
                 //    退避权重随之区分「慢」与「下线」
                 let class = match status {
@@ -248,30 +416,117 @@ impl ActiveHealthGuard {
                 if let Some(node) = self.table.write().await.get_mut(&current) {
                     node.record_failure(class, now_ms());
                 }
-                match self.selector.run_once().await {
-                    Decision::Switch { to, .. } => {
-                        // 复位计数，给新节点完整的观察窗口（避免全池皆坏时疯狂抖动）
-                        self.fails.store(0, Ordering::Relaxed);
-                        self.no_candidate_logged.store(false, Ordering::Relaxed);
-                        log::warn!(
-                            "[guard] 故障转移: {} -> {}（连续 {} 次探测失败）",
-                            current,
-                            to,
-                            n
+                let reason = if window_hit && n < self.cfg.fail_threshold.max(1) {
+                    format!(
+                        "{}s 窗口失败率 {:.0}%",
+                        self.cfg.window_ms / 1000,
+                        self.window
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .fail_ratio()
+                            * 100.0
+                    )
+                } else {
+                    format!("连续 {} 次探测失败", n)
+                };
+                self.failover(&path, &reason).await
+            }
+        }
+    }
+
+    /// 路径感知的故障转移：按用户真实生效链路决定切换目标
+    ///
+    /// - 宿主组是被控组（auto）→ 交给 AutoSelector（emergency / 立即切换）
+    /// - 宿主组是地区组 → 优先组内健康成员（保持用户的地区选择）
+    /// - 地区组全灭 / 裸节点直挂顶层 → 顶层切回被控组，优选下一 tick 接管
+    async fn failover(&self, path: &EffectivePath, reason: &str) -> GuardOutcome {
+        let from = path.leaf.clone();
+        let sel_cfg = self.selector.config().await;
+        let selector_group = sel_cfg.group_tag.clone();
+        let fresh_ms = sel_cfg.fresh_ms;
+        let host = path
+            .host_group()
+            .unwrap_or(self.cfg.root_group.as_str())
+            .to_string();
+
+        // 复位观测窗口与连续计数：给新节点完整的观察期
+        // （避免全池皆坏时疯狂抖动，也避免旧节点的失败样本污染新节点判定）
+        self.fails.store(0, Ordering::Relaxed);
+        self.window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.no_candidate_logged.store(false, Ordering::Relaxed);
+
+        // 4a. 宿主组就是被控组：走 AutoSelector 的既有决策
+        //     （current_failed → emergency；无基线 → 立即切换）
+        if host == selector_group {
+            return match self.selector.run_once().await {
+                Decision::Switch { to, .. } => {
+                    log::warn!("[guard] 故障转移: {} -> {}（{}）", from, to, reason);
+                    GuardOutcome::Failover { from, to }
+                }
+                _ => {
+                    if !self.no_candidate_logged.swap(true, Ordering::Relaxed) {
+                        log::error!(
+                            "[guard] 节点 {} 已失效但无健康候选，保持当前（网络不可用）",
+                            from
                         );
-                        GuardOutcome::Failover { from: current, to }
                     }
-                    _ => {
-                        // 全池皆坏：只在进入该状态时记一次 error（每秒一条纯属刷屏）
-                        if !self.no_candidate_logged.swap(true, Ordering::Relaxed) {
-                            log::error!(
-                                "[guard] 节点 {} 已失效但无健康候选，保持当前（网络不可用）",
-                                current
+                    GuardOutcome::NoCandidate { node: from }
+                }
+            };
+        }
+
+        // 4b. 宿主组是地区组：优先组内健康成员（尊重用户的地区选择）
+        if let Some(members) = self.client.get_group_members(&host).await {
+            let best = {
+                let t = self.table.read().await;
+                t.best_of(&members, now_ms(), fresh_ms)
+            };
+            if let Some((to, _)) = best {
+                if to != from {
+                    match self.client.select_node(&host, &to).await {
+                        Ok(()) => {
+                            log::warn!(
+                                "[guard] 故障转移（地区组 {}）: {} -> {}（{}）",
+                                host, from, to, reason
                             );
+                            return GuardOutcome::Failover { from, to };
                         }
-                        GuardOutcome::NoCandidate { node: current }
+                        Err(e) => {
+                            log::warn!("[guard] 地区组 {} 切换到 {} 失败: {}", host, to, e);
+                        }
                     }
                 }
+            }
+        }
+
+        // 4c. 地区组无健康成员 / 裸节点直挂顶层：把顶层切回被控组，
+        //     优选将在下一 tick 接管（其 emergency / 立即切换负责选点）
+        match self
+            .client
+            .select_node(&self.cfg.root_group, &selector_group)
+            .await
+        {
+            Ok(()) => {
+                log::warn!(
+                    "[guard] {} 无健康候选，顶层 {} -> {}，交由优选接管（{}）",
+                    host, self.cfg.root_group, selector_group, reason
+                );
+                GuardOutcome::Failover {
+                    from,
+                    to: selector_group,
+                }
+            }
+            Err(e) => {
+                if !self.no_candidate_logged.swap(true, Ordering::Relaxed) {
+                    log::error!(
+                        "[guard] 节点 {} 已失效，回退 {} 失败: {}（网络不可用）",
+                        from, selector_group, e
+                    );
+                }
+                GuardOutcome::NoCandidate { node: from }
             }
         }
     }
@@ -350,6 +605,84 @@ mod tests {
         // 1s 间隔 + 2 次阈值 → 故障转移延迟约 2s（对比内核 urltest 的 180s）
         assert!(c.interval_ms <= 2000);
         assert!(c.fail_threshold >= 2, "单次失败即切会因抖动误切");
+        // 窗口判据：30s / 40% / 5 样本——治间歇性坏死（连续计数斗不过的那种）
+        assert_eq!(c.window_ms, 30_000);
+        assert!((c.window_fail_ratio - 0.4).abs() < f32::EPSILON);
+        assert_eq!(c.window_min_samples, 5);
+        // 生效链路解析起点：顶层 selector（route.final）
+        assert_eq!(c.root_group, "proxy");
+    }
+
+    // ---- 滑动窗口失败率（2026-10-13 新增）----
+
+    #[test]
+    fn window_fail_ratio_counts_intermittent_failures() {
+        // 间歇性坏死：失败从不连续，但 30s 窗口内 5 个样本挂了 2 个 → 40% 命中
+        let mut w = FailureWindow::default();
+        let now = 1_700_000_000_000i64;
+        // ok, fail, ok, fail, ok —— 无连续 2 次失败
+        for (i, ok) in [true, false, true, false, true].iter().enumerate() {
+            w.record(now + i as i64 * 1000, *ok);
+        }
+        assert_eq!(w.len(), 5);
+        assert!((w.fail_ratio() - 0.4).abs() < 0.01, "失败率应为 40%");
+        assert!(w.exceeded(0.4, 5), "5 样本 40% 失败必须命中窗口判据");
+    }
+
+    #[test]
+    fn window_below_threshold_does_not_trigger() {
+        let mut w = FailureWindow::default();
+        let now = 1_700_000_000_000i64;
+        // 5 样本仅 1 失败 = 20% < 40%
+        for (i, ok) in [false, true, true, true, true].iter().enumerate() {
+            w.record(now + i as i64 * 1000, *ok);
+        }
+        assert!(!w.exceeded(0.4, 5), "20% 失败率不得触发");
+    }
+
+    #[test]
+    fn window_requires_min_samples() {
+        let mut w = FailureWindow::default();
+        let now = 1_700_000_000_000i64;
+        // 3 样本 100% 失败，但未达最少样本数 → 不触发（连续判据已覆盖此场景）
+        for i in 0..3 {
+            w.record(now + i as i64 * 1000, false);
+        }
+        assert!(!w.exceeded(0.4, 5), "样本不足不得触发窗口判据");
+    }
+
+    #[test]
+    fn window_prunes_expired_samples() {
+        let mut w = FailureWindow::default();
+        let now = 1_700_000_000_000i64;
+        w.record(now - 60_000, false); // 60s 前，窗口 30s → 应被淘汰
+        w.record(now - 10_000, false); // 10s 前，保留
+        w.prune(now, 30_000);
+        assert_eq!(w.len(), 1, "过期样本必须淘汰");
+        assert!((w.fail_ratio() - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn window_clear_resets_observation() {
+        let mut w = FailureWindow::default();
+        let now = 1_700_000_000_000i64;
+        for i in 0..10 {
+            w.record(now + i as i64 * 1000, false);
+        }
+        w.clear();
+        assert!(w.is_empty());
+        assert_eq!(w.fail_ratio(), 0.0);
+    }
+
+    #[test]
+    fn success_in_window_dilutes_failure_ratio() {
+        // 健康节点偶发一次失败不应触发：10 样本 1 失败 = 10%
+        let mut w = FailureWindow::default();
+        let now = 1_700_000_000_000i64;
+        for i in 0..10 {
+            w.record(now + i as i64 * 1000, i != 3);
+        }
+        assert!(!w.exceeded(0.4, 5), "偶发失败不得误判");
     }
 
     #[tokio::test]
