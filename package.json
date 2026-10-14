@@ -11,7 +11,7 @@
     "preview": "vite preview",
     "tauri": "tauri dev",
     "build:installer": "tauri build",
-    "build:install": "tsx scripts/build-install.ts",
+    "build:install": "tsx scripts/build-install.ts --clean",
     "version:check": "tsx scripts/version-sync.ts",
     "version:set": "tsx scripts/version-sync.ts",
     "lint": "eslint . --fix",

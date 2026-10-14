@@ -11,10 +11,13 @@
  *      - Windows: NSIS `*.exe` 走 `/S` 静默（提权），无 NSIS 则退到 MSI（msiexec /qn 提权）
  *      - macOS:   关闭运行中的进程 → 覆盖替换 /Applications/Auroweave.app → 去隔离属性
  *      - Linux:   `.deb` 走 apt/dpkg、`.rpm` 走 rpm、`.AppImage` 落到 ~/.local/bin
+ *   4. 安装成功后清理 `<target>/release` 构建缓存（实测 2.5G+）释放空间
+ *      （显式 opt-in：需 --clean，npm script 默认携带）
  *
  * 用法:
- *   npm run build:install                  # 打包 + 安装
- *   npm run build:install -- --skip-build  # 跳过打包，只安装已有产物
+ *   npm run build:install                     # 打包 + 安装 + 清理 release（默认带 --clean）
+ *   npm run build:install -- --skip-build     # 跳过打包，只安装已有产物
+ *   npm run build:install -- --keep-release   # 安装后保留 release 构建缓存（--no-clean 同义）
  */
 
 import fs from "node:fs";
@@ -66,6 +69,9 @@ let BUNDLE_DIR = resolveBundleDir();
 
 const args = process.argv.slice(2);
 const skipBuild = args.includes("--skip-build");
+// 清理为显式 opt-in：npm script 默认携带 --clean；--keep-release / --no-clean 优先
+const cleanRelease = args.includes("--clean");
+const keepRelease = args.includes("--keep-release") || args.includes("--no-clean");
 
 function log(msg: string) {
   console.log(`[build:install] ${msg}`);
@@ -111,10 +117,87 @@ function newest(files: string[], label: string): string {
   return picked;
 }
 
+/** 打包开始时间：tauri build 失败时据此甄别「本次新产物」与「上次的残留」 */
+let buildStartedAt = 0;
+
+/** 产物是否本次构建新产出。.app 是目录，目录 mtime 只在直接子项增删时变化，补看内部文件 */
+function isFreshArtifact(p: string): boolean {
+  const fresh = (f: string) => {
+    try {
+      return fs.statSync(f).mtimeMs >= buildStartedAt;
+    } catch {
+      return false;
+    }
+  };
+  if (fresh(p)) return true;
+  if (p.toLowerCase().endsWith(".app")) {
+    if (fresh(path.join(p, "Contents", "Info.plist"))) return true;
+    const macOSDir = path.join(p, "Contents", "MacOS");
+    try {
+      for (const entry of fs.readdirSync(macOSDir)) {
+        if (fresh(path.join(macOSDir, entry))) return true;
+      }
+    } catch {
+      // .app 结构异常时忽略，交回 installXxx 报「未找到产物」
+    }
+  }
+  return false;
+}
+
+/** 各平台 installXxx 实际消费的产物类型，用于打包失败时判断能否继续安装 */
+function installableExts(): string[] {
+  if (process.platform === "win32") return [".exe", ".msi"];
+  if (process.platform === "darwin") return [".app"];
+  return [".deb", ".rpm", ".appimage"];
+}
+
+/**
+ * 更新产物签名私钥。tauri.conf.json 配了 updater pubkey 且
+ * bundle.createUpdaterArtifacts=true，tauri build 末尾必须给 .app.tar.gz 签名，
+ * 缺 key 时整个构建失败（"A public key has been found, but no private key"），
+ * 安装步骤被连带跳过。本机约定：`npx tauri signer generate -w ~/.tauri/<app>.key`
+ * 生成的私钥（无密码）。环境变量已配置（CI / 手动 export）时尊重现状；
+ * 否则自动注入本机私钥路径（build 命令的 TAURI_SIGNING_PRIVATE_KEY 接受路径）。
+ */
+function ensureSigningKey(): void {
+  if (process.env.TAURI_SIGNING_PRIVATE_KEY || process.env.TAURI_SIGNING_PRIVATE_KEY_PATH) return;
+  const homeKey = path.join(os.homedir(), ".tauri", `${APP_NAME.toLowerCase()}.key`);
+  if (fs.existsSync(homeKey)) {
+    process.env.TAURI_SIGNING_PRIVATE_KEY = homeKey;
+    // 空密码显式声明：密钥是 minisign 加密格式，缺该变量可能触发交互索要密码挂住构建
+    if (!process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD) {
+      process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD = "";
+    }
+    log(`签名私钥：自动使用 ${homeKey.replace(os.homedir(), "~")}`);
+    return;
+  }
+  log(
+    "⚠ 未找到更新产物签名私钥：tauri build 将在签名步骤失败。本地安装不受影响" +
+      "（继续安装已生成产物）；发布 release 需恢复 " +
+      `${homeKey.replace(os.homedir(), "~")} 或设置 TAURI_SIGNING_PRIVATE_KEY` +
+      "（注意：更换密钥会导致已发布的旧版本无法升级）"
+  );
+}
+
 function buildApp() {
   log("开始 tauri build（release）…");
+  ensureSigningKey();
   const npm = process.platform === "win32" ? "npm.cmd" : "npm";
-  run(npm, ["run", "build:installer"]);
+  buildStartedAt = Date.now();
+  const res = spawnSync(npm, ["run", "build:installer"], { stdio: "inherit" });
+  // 打包链是「先出 .app/安装包，再打 dmg、再出更新产物」：后段失败（hdiutil
+  // 卡死、磁盘满……）不该顺带葬送安装。本次构建已产出可安装产物就继续装，
+  // 仅有上次残留时照旧退出——installXxx 对「产物缺失」有更具体的报错。
+  if (res.error) die(`执行 ${npm} 失败：${res.error.message}`);
+  if (res.status !== 0) {
+    BUNDLE_DIR = resolveBundleDir();
+    const fresh = findArtifacts(installableExts()).some((f) => isFreshArtifact(f));
+    if (!fresh) die(`tauri build 失败（退出码 ${res.status}），且未发现本次构建的可安装产物`);
+    log(`⚠ tauri build 退出码 ${res.status}，但本次构建的安装产物已生成，继续安装…`);
+    return;
+  }
+  // 构建前 BUNDLE_DIR 可能只探测到 fallback 路径；此刻目录已存在，重新解析一次
+  BUNDLE_DIR = resolveBundleDir();
 }
 
 function installWindows() {
@@ -222,6 +305,90 @@ function installLinux() {
   log("安装完成：把该目录加入 PATH 后可直接用 `auroweave` 启动");
 }
 
+/** cargo 的 target 目录（workspace 布局下在仓库根），与 resolveBundleDir 同源 */
+function resolveTargetDir(): string {
+  const meta = spawnSync("cargo", ["metadata", "--format-version", "1", "--no-deps"], {
+    encoding: "utf8",
+  });
+  if (meta.status === 0 && meta.stdout) {
+    try {
+      const target = JSON.parse(meta.stdout).target_directory as string | undefined;
+      if (target) return target;
+    } catch {
+      // 解析失败走兜底
+    }
+  }
+  return path.join(ROOT, "target");
+}
+
+/** 递归统计目录占用（KB）。纯 JS 实现，跨平台；不可统计项跳过 */
+function dirSizeKB(p: string): number {
+  let bytes = 0;
+  const walk = (dir: string) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      try {
+        if (entry.isDirectory()) walk(full);
+        else if (entry.isFile()) bytes += fs.statSync(full).size;
+      } catch {
+        // 跳过不可统计项
+      }
+    }
+  };
+  walk(p);
+  return Math.round(bytes / 1024);
+}
+
+function formatSize(kb: number): string {
+  if (kb <= 0) return "未知大小";
+  const units = ["K", "M", "G", "T"];
+  let value = kb;
+  let i = 0;
+  while (value >= 1024 && i < units.length - 1) {
+    value /= 1024;
+    i += 1;
+  }
+  return `${value.toFixed(1)}${units[i]}`;
+}
+
+/**
+ * 安装成功后清理 `<target>/release`：release 构建缓存（deps / build / bundle 等）
+ * 实测 2.5G+，装完即可弃；代价是下次 release 构建全量重编。
+ * `--keep-release`（别名 `--no-clean`）保留。只删 cargo target 下的 release
+ * 这一级，路径由 resolveTargetDir 拼出，不碰其他任何目录。
+ */
+function cleanReleaseDir() {
+  if (keepRelease) {
+    log("--keep-release / --no-clean：保留 release 构建缓存");
+    return;
+  }
+  if (!cleanRelease) {
+    log("未指定 --clean：保留 release 构建缓存（需要清理请加 --clean）");
+    return;
+  }
+  const releaseDir = path.join(resolveTargetDir(), "release");
+  if (!fs.existsSync(releaseDir)) {
+    log("release 目录不存在，无需清理");
+    return;
+  }
+  const sizeKB = dirSizeKB(releaseDir);
+  log(`清理 release 构建缓存：${path.relative(ROOT, releaseDir)}（约 ${formatSize(sizeKB)}）…`);
+  try {
+    fs.rmSync(releaseDir, { recursive: true, force: true });
+  } catch (err) {
+    // 清理失败不该让整条命令以失败收场——安装毕竟已成功
+    log(`⚠ release 清理失败：${(err as Error).message}`);
+    return;
+  }
+  log(`已释放约 ${formatSize(sizeKB)}（下次 release 构建将全量重编；需要保留请加 --keep-release）`);
+}
+
 function main() {
   log(`平台：${process.platform} / ${process.arch}`);
   if (!skipBuild) buildApp();
@@ -231,6 +398,7 @@ function main() {
   else if (process.platform === "linux") installLinux();
   else die(`暂不支持的平台：${process.platform}`);
 
+  cleanReleaseDir();
   log("全部完成 🎉");
 }
 

@@ -148,6 +148,7 @@ npm run build:installer   # 等价于 tauri build
 ```bash
 npm run build:install                  # 打包 + 安装（自动识别 Windows / macOS / Linux）
 npm run build:install -- --skip-build  # 跳过打包，只重新安装上一次产物
+npm run build:install -- --keep-release  # 安装后保留 release 构建缓存（默认 --clean 清理）
 ```
 
 安装行为按平台自动分流：
@@ -164,6 +165,13 @@ npm run build:install -- --skip-build  # 跳过打包，只重新安装上一次
 > xattr -cr /Applications/Auroweave.app
 > ```
 
+安装成功后会清理 `target/release` 构建缓存（当前约 2.5G，随依赖增长）以释放空间，
+代价是下次 release 构建全量重编。清理为显式 opt-in：需 `--clean`，npm script 默认
+携带；需要保留产物（如接着发布 dmg）时加 `--keep-release`（别名 `--no-clean`）。
+
+> 若 `tauri build` 仅在打包链后段失败（如 dmg 的 hdiutil 卡死），只要本次构建的
+> 可安装产物已生成，脚本会告警后继续安装，不会白白跳过安装步骤。
+
 ### 软件自更新
 
 设置 →「高级与内置」→ 「应用版本与自动更新」可检查并一键安装新版本，
@@ -172,13 +180,18 @@ npm run build:install -- --skip-build  # 跳过打包，只重新安装上一次
 > ⚠️ **自更新依赖 GitHub Release**：需为每个版本发布
 > `latest.json` + 已签名的更新产物，否则应用内检查会一直报"已是最新"。
 
-发版时必须带签名密钥构建：
+发版时必须带签名密钥构建。私钥位于 `~/.tauri/auroweave.key`（`tauri signer generate -w`
+生成，无密码，对应公钥已固定在 `tauri.conf.json` 的 `plugins.updater.pubkey`）；
+`build` 命令的 `TAURI_SIGNING_PRIVATE_KEY` 接受路径或密钥内容本身：
 
 ```bash
-export TAURI_SIGNING_PRIVATE_KEY_PATH=~/.tauri/auroweave.key
+export TAURI_SIGNING_PRIVATE_KEY="$HOME/.tauri/auroweave.key"
 export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""   # 本机密钥无密码
 npx tauri build --bundles app,dmg,nsis
 ```
+
+> `npm run build:install` 会自动发现 `~/.tauri/auroweave.key` 并注入上述变量，无需
+> 手动设置；换新机器构建发版时才需要手动 export。
 
 产物位于 `target/release/bundle/`，其中 `*.sig` 为更新签名，
 `latest.json` 需作为 Release 附件上传到 `releases/latest/download/latest.json`

@@ -26,6 +26,23 @@
 
 > 尚未发布的改动将在此累积。
 
+### Changed（工具链）
+
+- **`build:install` release 构建缓存清理改为显式 opt-in**：release 产物
+  （`deps`/`build`/`bundle` 等）实测占 2.5G+，安装完成即可弃。清理需显式
+  `--clean`（npm script 默认携带），`--keep-release`/`--no-clean` 保留；清理失败
+  不影响安装结果，下次 release 构建将全量重编
+- **`build:install` 自动注入更新产物签名私钥**：修复 `tauri build` 因缺少
+  `TAURI_SIGNING_PRIVATE_KEY` 在更新产物签名步骤失败（"A public key has been
+  found, but no private key"）导致安装被连带跳过的问题。环境变量已配置时尊重
+  现状，否则自动使用本机 `~/.tauri/auroweave.key`（无密码）并显式声明空密码，
+  避免交互索要密码挂住构建
+- **`build:install` 打包链后段失败不再阻断安装**：`tauri build` 的打包顺序是
+  先出 `.app`/安装包、再打 dmg、再出更新产物，后段失败（如 dmg 的 hdiutil
+  卡死）过去会直接中止整条命令，安装步骤被白白跳过（表现为「macOS 下
+  build:install 不拷贝」）。现按构建起始时间甄别产物新旧，只要本次构建已
+  产出可安装产物即告警继续；仅有上次残留时照旧报错
+
 ## [0.9.2] — 2026-10-10
 
 > **批量任务反馈与测速健壮性**：批量解锁/测速的进度改到逐节点，吸底进度区修掉
