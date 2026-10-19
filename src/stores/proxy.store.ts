@@ -241,10 +241,10 @@ export const useProxyStore = defineStore("proxy", () => {
     }
 
     if (path.length > 0) {
-      // P1 修复：balance 现为「地区聚合」组（selector），不再是独立优选，
-      // 文案随之同步避免与 GroupSidebar 标签不一致。
+      // balance 为「节点聚合」组（selector）：聚合 auto + 各地区组 + 全部节点，
+      // 文案与 GroupSidebar / utils/region 保持一致。
       const groupLabel = path[0] === "balance"
-        ? "地区聚合"
+        ? "节点聚合"
         : path[0] === "auto"
         ? "自动选择"
         : path[0];

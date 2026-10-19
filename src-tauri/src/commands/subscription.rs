@@ -882,6 +882,34 @@ pub async fn region_exclusions_apply(
     ApiResponse::ok(())
 }
 
+/// 应用「节点聚合」（balance）负载均衡设置：落盘 settings + 就地热更新管理器
+///
+/// 前端 GroupEditModal 的开关/间隔变更调用。轮换语义详见
+/// probe::load_balance 模块文档（应用侧 round-robin，非按请求分发）。
+#[tauri::command]
+pub async fn load_balance_apply(
+    app_handle: AppHandle,
+    enabled: bool,
+    interval_secs: u32,
+) -> ApiResponse<()> {
+    let interval = interval_secs.clamp(10, 600);
+    if let Err(e) = crate::commands::settings::update_settings_internal(
+        &app_handle,
+        serde_json::json!({
+            "load_balance_enabled": enabled,
+            "load_balance_interval_secs": interval
+        }),
+    ) {
+        return ApiResponse::err(format!("保存负载均衡设置失败: {}", e), 500);
+    }
+    if let Some(slot) = app_handle.try_state::<crate::probe::LbSlot>() {
+        if let Some(mgr) = slot.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            mgr.update_config(enabled, (interval as i64) * 1000);
+        }
+    }
+    ApiResponse::ok(())
+}
+
 /// 获取所有已保存订阅（从 subscriptions.json 读取）
 ///
 /// 附带 node_count 自愈：该字段曾被写入"聚合总数"（导入/刷新/切换路径的历史

@@ -4,7 +4,12 @@ import BaseIcon from "@/components/common/BaseIcon.vue";
  * 分组配置编辑弹窗
  * 作者: TanXiang
  */
-defineProps<{
+import { ref, watch } from "vue";
+import { useSettingsStore } from "@/stores/settings.store";
+import { useToast } from "@/composables/useToast";
+import { applyLoadBalance } from "@/api/ipc/proxy";
+
+const props = defineProps<{
   visible: boolean;
   groupTag: string;
   groupType: string;
@@ -15,6 +20,45 @@ const emit = defineEmits<{
   close: [];
   save: [];
 }>();
+
+const settingsStore = useSettingsStore();
+const toast = useToast();
+
+// ==================== balance 负载均衡 ====================
+const lbEnabled = ref(false);
+const lbInterval = ref(30);
+const lbApplying = ref(false);
+
+watch(
+  () => props.visible,
+  (v) => {
+    if (v) {
+      lbEnabled.value = settingsStore.settings.load_balance_enabled ?? false;
+      lbInterval.value = settingsStore.settings.load_balance_interval_secs ?? 30;
+    }
+  },
+  { immediate: true }
+);
+
+/** LB 开关/间隔变更：立即持久化并热更新管理器 */
+async function applyLb() {
+  lbApplying.value = true;
+  try {
+    const res = await applyLoadBalance(lbEnabled.value, lbInterval.value);
+    if (res.success) {
+      settingsStore.settings.load_balance_enabled = lbEnabled.value;
+      settingsStore.settings.load_balance_interval_secs = lbInterval.value;
+      toast.success(
+        lbEnabled.value ? "负载均衡已开启" : "负载均衡已关闭",
+        `轮换间隔 ${lbInterval.value} 秒`
+      );
+    } else {
+      toast.error("负载均衡设置保存失败", res.error || "未知异常");
+    }
+  } finally {
+    lbApplying.value = false;
+  }
+}
 </script>
 
 <template>
@@ -52,9 +96,43 @@ const emit = defineEmits<{
             </div>
           </template>
           <p v-else class="form-hint">
-            「地区聚合」组：在自动优选与各地区优选组之间手动切换，
+            「节点聚合」组：聚合自动优选、各地区优选组与全部节点，
             不单独发起延迟测试，因此无可配置的测速参数。
           </p>
+
+          <!-- 负载均衡（仅 balance）：应用侧定时轮换选中出口 -->
+          <template v-if="groupTag === 'balance'">
+            <div class="form-row">
+              <label>负载均衡</label>
+              <div class="lb-row">
+                <input
+                  type="checkbox"
+                  v-model="lbEnabled"
+                  class="switch"
+                  :disabled="lbApplying"
+                  @change="applyLb"
+                />
+                <span class="form-hint">
+                  开启后每间隔在健康成员间轮换选中出口（分流连接负载）。轮换只影响新连接；
+                  开启期间本组内手动选择会被下一次轮换覆盖，关闭即恢复纯手动。
+                </span>
+              </div>
+            </div>
+            <div class="form-row" v-if="lbEnabled">
+              <label>轮换间隔</label>
+              <select
+                v-model.number="lbInterval"
+                class="form-input"
+                :disabled="lbApplying"
+                @change="applyLb"
+              >
+                <option :value="30">30 秒</option>
+                <option :value="60">1 分钟</option>
+                <option :value="120">2 分钟</option>
+                <option :value="300">5 分钟</option>
+              </select>
+            </div>
+          </template>
         </div>
         <div class="modal-actions">
           <button class="btn text" @click="emit('close')">取消</button>
@@ -70,6 +148,21 @@ const emit = defineEmits<{
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
+}
+
+.lb-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.lb-row .switch {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.lb-row .form-hint {
+  line-height: 1.5;
 }
 
 h3 {

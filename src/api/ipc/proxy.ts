@@ -1,9 +1,19 @@
-/**
- * IPC 封装层 — 代理节点相关命令
+/** IPC 封装层 — 代理节点相关命令
  * 作者: TanXiang
  */
 import type { ApiResponse, ProxyGroup, ProxyNode } from "@/types";
 import { invokeWithTimeout } from "./client";
+
+/** 应用「节点聚合」（balance）负载均衡设置：落盘 + 就地热更新管理器 */
+export async function applyLoadBalance(
+  enabled: boolean,
+  intervalSecs: number
+): Promise<ApiResponse<void>> {
+  return invokeWithTimeout<ApiResponse<void>>("load_balance_apply", {
+    enabled,
+    intervalSecs,
+  });
+}
 
 /** 获取所有代理分组 */
 export async function getProxyGroups(): Promise<ApiResponse<ProxyGroup[]>> {

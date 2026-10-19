@@ -35,8 +35,10 @@ pub mod table;
 pub mod scheduler;
 pub mod selector;
 pub mod guard;
+pub mod load_balance;
 
 pub use guard::{ActiveHealthGuard, GuardOutcome, GuardStatus, HealthGuardConfig};
+pub use load_balance::{LoadBalanceConfig, LoadBalanceManager};
 pub use scheduler::ProbeScheduler;
 pub use selector::{AutoSelector, Decision, SelectorConfig};
 pub use table::{AdaptiveTimeout, FailureClass, NodeProbe, ProbeTable, ProbeTier};
@@ -49,6 +51,10 @@ pub const PROBE_PROGRESS_EVENT: &str = "probe-progress";
 /// 健康守卫句柄槽（managed state）：Exit 停止、ensure_pipeline 补建
 #[derive(Default)]
 pub struct GuardSlot(pub std::sync::Mutex<Option<std::sync::Arc<ActiveHealthGuard>>>);
+
+/// 负载均衡管理器句柄槽（managed state）：配置热更新、Exit 停止
+#[derive(Default)]
+pub struct LbSlot(pub std::sync::Mutex<Option<std::sync::Arc<LoadBalanceManager>>>);
 
 /// 从「分组测速设置」推导探测调度与选点参数
 ///
@@ -157,10 +163,42 @@ pub async fn ensure_pipeline(
             let guard = std::sync::Arc::new(ActiveHealthGuard::new(
                 HealthGuardConfig::default(),
                 probe.table(),
-                sel,
+                sel.clone(),
             ));
+            let app_handle = app.clone();
+            guard.set_switch_listener(move |group: &str, node: &str| {
+                if group == "balance" {
+                    if let Some(slot) = app_handle.try_state::<LbSlot>() {
+                        if let Some(mgr) = slot.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                            mgr.notify_external_selection(node);
+                        }
+                    }
+                }
+            });
             guard.clone().spawn_loop();
             *g = Some(guard);
+        }
+
+        // 负载均衡管理器：balance 组的应用侧出口轮换（缺位补建、配置从
+        // settings 恢复；运行中由 load_balance_apply 命令就地热更新。
+        // update_config 为同步方法，整个块不跨 await）
+        let lb_slot = app.state::<LbSlot>();
+        let mut lb = lb_slot.0.lock().unwrap_or_else(|e| e.into_inner());
+        let lb_interval_ms = (settings.load_balance_interval_secs as i64).max(10) * 1000;
+        match lb.as_ref() {
+            Some(mgr) => mgr.update_config(settings.load_balance_enabled, lb_interval_ms),
+            None => {
+                let mgr = std::sync::Arc::new(LoadBalanceManager::new(
+                    LoadBalanceConfig {
+                        enabled: settings.load_balance_enabled,
+                        interval_ms: lb_interval_ms,
+                    },
+                    probe.table(),
+                    sel,
+                ));
+                mgr.spawn_loop();
+                *lb = Some(mgr);
+            }
         }
     }
     Ok(())

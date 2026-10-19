@@ -113,6 +113,14 @@ pub async fn proxy_select_node(
             {
                 sch.notify_user_selection(&group_tag, &node_tag).await;
             }
+            // LB 手选协同感知：若用户在 balance 组内手选节点，通知 LB 重置倒计时赋予静默保护期
+            if group_tag == "balance" {
+                if let Some(slot) = app_handle.try_state::<crate::probe::LbSlot>() {
+                    if let Some(mgr) = slot.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                        mgr.notify_external_selection(&node_tag);
+                    }
+                }
+            }
             ApiResponse::ok(())
         }
         Err(e) => ApiResponse::err(e, 500),

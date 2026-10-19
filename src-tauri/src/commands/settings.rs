@@ -46,6 +46,10 @@ fn default_latency_test_url() -> String {
 fn default_true() -> bool {
     true
 }
+
+fn default_lb_interval() -> u32 {
+    30
+}
 fn default_false() -> bool {
     false
 }
@@ -79,6 +83,8 @@ fn default_import_auto_aggregate() -> bool {
 }
 
 fn apply_settings_migrations(settings: &mut AppSettings) {
+    settings.load_balance_interval_secs = settings.load_balance_interval_secs.clamp(10, 600);
+
     if !settings.migrated_auto_group_v1 {
         if !settings.auto_group_on_import {
             // 用户此前显式关闭过「自动整理地区分组」，将存量订阅全部迁移为 auto_group: false
@@ -209,6 +215,14 @@ pub struct AppSettings {
     /// 自定义区域管理弹窗可恢复
     #[serde(default)]
     pub region_group_exclusions: Vec<String>,
+
+    /// 「节点聚合」（balance）负载均衡开关：开启后应用侧定时在健康成员间
+    /// round-robin 轮换选中出口（sing-box 无原生 LB 出站，应用侧实现）
+    #[serde(default)]
+    pub load_balance_enabled: bool,
+    /// 负载均衡轮换间隔（秒，10–600，默认 30）
+    #[serde(default = "default_lb_interval")]
+    pub load_balance_interval_secs: u32,
 
     /// 存量订阅地区分组偏好迁移标记
     #[serde(default = "default_false")]
@@ -346,6 +360,8 @@ impl Default for AppSettings {
             dns_mode: default_dns_mode(),
             custom_group_rules: Vec::new(),
             region_group_exclusions: Vec::new(),
+            load_balance_enabled: false,
+            load_balance_interval_secs: 30,
             migrated_auto_group_v1: true,
             tun_dns_mode: default_tun_dns_mode(),
             udp_nat_max: default_udp_nat_max(),
@@ -1056,6 +1072,13 @@ pub fn update_settings_internal(
         if let Some(obj) = merged.as_object_mut() {
             if let Some(patch_obj) = patch.as_object() {
                 for (k, v) in patch_obj {
+                    if k == "load_balance_interval_secs" {
+                        if let Some(num) = v.as_u64() {
+                            let clamped = (num as u32).clamp(10, 600);
+                            obj.insert(k.clone(), serde_json::json!(clamped));
+                            continue;
+                        }
+                    }
                     obj.insert(k.clone(), v.clone());
                 }
             }
@@ -1198,6 +1221,19 @@ pub async fn settings_save(
                 log::warn!("[settings] 分组测速配置同步探测面失败: {}", e);
             }
         });
+    }
+
+    // 负载均衡配置变化时同步热更新 LbSlot
+    if old_settings.load_balance_enabled != new_settings.load_balance_enabled
+        || old_settings.load_balance_interval_secs != new_settings.load_balance_interval_secs
+    {
+        if let Some(slot) = app_handle.try_state::<crate::probe::LbSlot>() {
+            let lb = slot.0.lock().unwrap_or_else(|e| e.into_inner());
+            let interval_ms = (new_settings.load_balance_interval_secs as i64).max(10) * 1000;
+            if let Some(mgr) = lb.as_ref() {
+                mgr.update_config(new_settings.load_balance_enabled, interval_ms);
+            }
+        }
     }
 
     ApiResponse::ok(())

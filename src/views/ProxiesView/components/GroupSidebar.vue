@@ -150,12 +150,15 @@ function getRegionBadge(tag: string): RegionBadgeInfo {
 function getGroupTypeLabel(tag: string, type: string): string {
   if (tag === "proxy") return "主选择器";
   if (tag === "auto") return "自动优选";
-  // P1 修复：balance 已由 urltest 改为 selector（消除与 auto 重复的健康检查），
-  // 标签改为「地区聚合」以反映真实语义——它是 auto + 各地区组的聚合选择器。
-  if (tag === "balance") return "地区聚合";
+  // balance = auto + 各地区组 + 全部节点的聚合选择器（与 utils/region 命名一致）；
+  // 负载均衡开启时徽标随行为切换
+  if (tag === "balance") {
+    return settingsStore.settings.load_balance_enabled ? "负载均衡" : "节点聚合";
+  }
   if (type === "urltest") return "URLTest";
   return type.toUpperCase();
 }
+
 /** 地区组代码 → 中文名（"AE-auto" 显示为"阿联酋"而非裸 tag，见 utils/region） */
 function regionName(code: string): string {
   return regionDisplayName(code);

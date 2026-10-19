@@ -70,6 +70,7 @@ pub fn run() {
         .manage(probe_scheduler.clone())
         // 健康守卫句柄槽：setup 启动、订阅刷新补建（ensure_pipeline）、Exit 停止
         .manage(probe::GuardSlot::default())
+        .manage(probe::LbSlot::default())
         // 注册单例插件，确保只运行一个实例
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             // 如果尝试启动新实例，将其聚焦（可以触发某些事件）
@@ -139,6 +140,7 @@ pub fn run() {
             commands::subscription::subscription_import_content,
             commands::subscription::subscription_update_meta,
             commands::subscription::region_exclusions_apply,
+            commands::subscription::load_balance_apply,
             commands::subscription::subscription_get_all,
 
             commands::subscription::subscription_delete,
@@ -317,6 +319,14 @@ pub fn run() {
                         .unwrap_or_else(|e| e.into_inner())
                         .take()
                         .map(|g| g.stop());
+                }
+                // 负载均衡轮换：停止循环
+                if let Some(slot) = app_handle.try_state::<probe::LbSlot>() {
+                    slot.0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .map(|m| m.stop());
                 }
                 let settings = commands::settings::settings_get_internal(app_handle);
                 if settings.core.run_mode == "service" {
