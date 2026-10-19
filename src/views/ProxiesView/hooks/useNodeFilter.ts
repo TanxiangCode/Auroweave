@@ -15,6 +15,7 @@ const sortLabels: Record<string, string> = {
   default: "默认排序",
   name: "按名称",
   latency: "按延迟",
+  speed: "按速度",
   protocol: "按协议",
   unlock: "按解锁",
 };
@@ -116,6 +117,23 @@ export function useNodeFilter(rawNodes: { value: ProxyNode[] }) {
 
         const wA = getWeight(aLat);
         const wB = getWeight(bLat);
+
+        if (wA !== wB) {
+          return (wA - wB) * multiplier;
+        }
+        return a.tag.localeCompare(b.tag, "zh-CN");
+      } else if (key === "speed") {
+        // 速度排序：下载吞吐降序直觉（↑ = 最快在前），故取负值做权重。
+        // 未测速 (undefined): 999999 排最后；测过但 0（失败）: 999990 次之。
+        const getWeight = (tag: string) => {
+          const r = speedtestStore.throughputMap[tag];
+          if (r === undefined) return 999999;
+          if (!r.download_bps) return 999990;
+          return -r.download_bps;
+        };
+
+        const wA = getWeight(a.tag);
+        const wB = getWeight(b.tag);
 
         if (wA !== wB) {
           return (wA - wB) * multiplier;

@@ -191,10 +191,14 @@ export const useProxyStore = defineStore("proxy", () => {
     })()
   );
 
-  // 常用分组列表：按使用次数从大到小排序，只取使用次数 > 1 的分组，上限 RECENT_GROUPS_MAX
+  // 常用分组列表：按使用次数从大到小排序，只取使用次数 > 1 且属于当前有效分组的组，上限 RECENT_GROUPS_MAX
   const recentGroups = computed(() => {
+    const validTags = new Set(groups.value.map((g) => g.tag));
+    for (const rule of customGroupRules.value) {
+      if (rule.enabled) validTags.add(`custom:${rule.name}`);
+    }
     return Object.entries(groupUsage.value)
-      .filter(([_, count]) => count > 1)
+      .filter(([tag, count]) => count > 1 && validTags.has(tag))
       .sort((a, b) => b[1] - a[1])
       .map(([tag]) => tag)
       .slice(0, RECENT_GROUPS_MAX);
@@ -457,15 +461,15 @@ export const useProxyStore = defineStore("proxy", () => {
 
   // selectNode 序列号：快速连点两个节点时，前一次 selectNode 的
   // fetchGroupNodes 回拉响应可能晚于后一次的乐观更新 resolve，把 is_active
-  // 短暂闪回旧节点。单调 token 保证只有最后一次的回拉写 Map。
-  let selectNodeToken = 0;
+  // 短暂闪回旧节点。单调序号保证只有最后一次的回拉写 Map。
+  let selectNodeSeq = 0;
 
   async function selectNode(groupTag: string, nodeTag: string) {
     const group = groups.value.find((g) => g.tag === groupTag);
     if (group && group.type !== "selector") {
       return { success: false, error: "该策略组为自动或非手动选择类型，不支持手动切换节点", code: 400 };
     }
-    const token = ++selectNodeToken;
+    const seq = ++selectNodeSeq;
     const res = await selectGroupNode(groupTag, nodeTag);
     if (res.success) {
       // 乐观更新 groups 中的 now 字段（左侧分组列表的"当前节点"文字）
@@ -490,7 +494,7 @@ export const useProxyStore = defineStore("proxy", () => {
       // 异步从后端重新拉取节点，以同步真实的 is_active 状态
       // （避免乐观更新与实际状态不一致的问题）。过期判定交给 fetchGroupNodes
       // 的写入点：新一次选择已接管该分组的展示时，本次回拉不得覆盖乐观状态。
-      await fetchGroupNodes(groupTag, () => token !== selectNodeToken);
+      await fetchGroupNodes(groupTag, () => seq !== selectNodeSeq);
     }
     return res;
   }

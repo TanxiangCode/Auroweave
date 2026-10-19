@@ -35,7 +35,10 @@ const { toasts, remove } = useToast();
   position: fixed;
   bottom: 24px;
   right: 24px;
-  z-index: 9999;
+  /* 必须高于所有弹层：全局 .modal-backdrop 为 99999、订阅弹窗 9999、
+     CommandPalette 10000。此前与弹窗同为 9999，弹窗 Teleport 到 body 后
+     DOM 顺序靠后而遮盖 toast（导入失败提示被弹窗遮住）。 */
+  z-index: 100001;
   display: flex;
   flex-direction: column;
   gap: 10px;

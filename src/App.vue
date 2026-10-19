@@ -194,6 +194,11 @@ button, a {
 input[type="checkbox"].switch {
   -webkit-appearance: none;
   appearance: none;
+  /* 固定尺寸的胶囊开关绝不允许在 flex 行内被压缩：
+     .setting-item 左侧说明文字较长时行内容溢出，默认 flex-shrink:1 会把
+     轨道从 36px 压到 ~20px，而滑块仍按 left:18px 定位，视觉上大幅溢出
+     轨道（2026-10-17 用户反馈的设置页开关变形根因）。 */
+  flex-shrink: 0;
   width: 36px;
   height: 20px;
   border-radius: var(--radius-full);
