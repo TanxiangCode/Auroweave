@@ -8,7 +8,6 @@ use crate::core::config_builder::ConfigBuilder;
 use crate::core::parser::{parse_subscription_content, SubscriptionFormat};
 use crate::core::sidecar::SidecarManager;
 use crate::error::{ApiResponse, AppError};
-use log::warn;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::sync::Arc;
@@ -48,6 +47,17 @@ pub struct Subscription {
     pub is_active: bool,
     pub user_info: Option<SubscriptionUserInfo>,
     pub filter_rule: Option<SubscriptionFilterRule>,
+    /// 本订阅是否参与「自动整理地区分组」
+    ///
+    /// 导入时取导入弹窗勾选；「配置订阅属性」可改。配置生成的地区组开关取
+    /// **所有活跃订阅该字段的并集**（任一开启即生成 {region}-auto 组），
+    /// 改动后触发从节点池重建（2026-10-17：取代设置页全局开关语义）。
+    #[serde(default = "default_auto_group")]
+    pub auto_group: bool,
+}
+
+fn default_auto_group() -> bool {
+    true
 }
 
 fn default_source_type() -> String {
@@ -100,7 +110,7 @@ pub fn load_subscriptions() -> Vec<Subscription> {
 
 /// 将订阅列表写入磁盘（同步辅助函数：lock → 原子写入全程持锁，
 /// 串行化所有读-改-写事务，防止前端并发保存与自动更新调度器互相覆盖）
-fn save_subscriptions(subs: &[Subscription]) -> Result<(), AppError> {
+pub(crate) fn save_subscriptions(subs: &[Subscription]) -> Result<(), AppError> {
     let path = get_subscriptions_path();
     let _guard = crate::fs_utils::acquire_persist_lock();
     crate::fs_utils::atomic_write_json(&path, &subs.to_vec())
@@ -505,21 +515,23 @@ async fn build_and_apply_config(
     let config_dir = crate::get_config_dir();
     let _ = fs::create_dir_all(&config_dir);
 
-    // 尝试下载 rule-set .srs 文件到本地（直连，不经代理）
-    let geosite_cn_path = download_rule_set(
-        &config_dir,
-        "geosite-cn",
-        "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs",
-        false,
-    )
-    .await;
-    let geoip_cn_path = download_rule_set(
-        &config_dir,
-        "geoip-cn",
-        "https://fastly.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-cn.srs",
-        false,
-    )
-    .await;
+    // 尝试下载 rule-set .srs 文件到本地（直连，不经代理）。
+    // 并发执行：两个远程源各自独立超时，串行会把冷缓存场景的耗时放大到
+    // 2×timeout（jsdelivr 不可达时约 20s）——订阅操作"非常慢"的元凶之一。
+    let (geosite_cn_path, geoip_cn_path) = tokio::join!(
+        download_rule_set(
+            &config_dir,
+            "geosite-cn",
+            "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs",
+            false,
+        ),
+        download_rule_set(
+            &config_dir,
+            "geoip-cn",
+            "https://fastly.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-cn.srs",
+            false,
+        ),
+    );
 
     let settings = crate::commands::settings::settings_get_internal(app_handle);
     let (mixed_port, clash_api_port) = crate::speedtest::get_configured_ports(app_handle);
@@ -569,10 +581,30 @@ async fn build_and_apply_config(
     // 应用 TUN / 端口等设置覆写
     let _ = crate::commands::settings::rebuild_config_from_settings(app_handle);
 
-    // 让新 config.json 生效：sing-box 的 PUT /configs 在全部版本（含 1.14）都是
-    // 恒返回 204 的空实现（不执行任何重载），不存在运行时配置重载 API——
-    // 因此这里不再调用 reload_config（它会假成功并跳过自愈），
-    // 统一走 apply_core_mode_with_fallback 让内核按新配置重启/拉起。
+    // 让新 config.json 生效：仅当内核确实在运行时才需要重启应用新配置
+    // （sing-box 1.14 无运行时重载 API，运行态必须重启；未运行态配置已落盘，
+    // 内核下次启动自然生效，订阅操作不应依赖也无法触发内核启动）。
+    //
+    // 旧行为在此处无条件调用 apply_core_mode_with_fallback，带来三个问题：
+    // 1. 直连模式（代理未启动）走 finalize_direct_release，其系统代理关闭一旦
+    //    失败（无 TCC 授权 / 第三方代理占用）即返回 Err，整个订阅操作被回滚
+    //    ——"未启动就添加失败"；
+    // 2. 该失败路径还会 spawn_core_only 把内核拉起来——"必须启动 sing-box
+    //    才能操作"的观感来源；
+    // 3. 运行态每次操作都 stop+start+3s API 等待+系统代理往返，叠加冷缓存
+    //    rule-set 下载，整体表现为"非常慢"。
+    let core_running = crate::commands::settings::core_query_running(app_handle.clone())
+        .await
+        .data
+        .unwrap_or(false);
+    if !core_running {
+        log::info!(
+            "[subscription] 内核未运行，新配置已写入 config.json（{} 个节点），将在内核下次启动时生效",
+            node_count
+        );
+        return Ok(node_count);
+    }
+
     let clash_client = ClashApiClient::default();
     if let Err(e) = crate::system::startup::apply_core_mode_with_fallback(app_handle).await {
         log::error!(
@@ -626,22 +658,8 @@ async fn build_and_apply_config(
         log::info!("[subscription] 已将节点集交由探测面，延迟测量不再阻塞刷新");
     }
 
-    // 同步系统代理状态
-    let settings = crate::commands::settings::settings_get_internal(app_handle);
-    if settings.proxy_mode != "direct" {
-        if let Err(e) = crate::system::sysproxy::set_system_proxy_with_backup(
-            app_handle,
-            true,
-            settings.mixed_port,
-        ) {
-            warn!("[subscription] 同步系统代理（开启）失败: {}", e);
-        }
-    } else if let Err(e) =
-        crate::system::sysproxy::set_system_proxy_with_backup(app_handle, false, 0)
-    {
-        // 直连态下关不掉 = 残留 127.0.0.1 代理；proxy_guard 会在 30s 内静默重试
-        warn!("[subscription] 同步系统代理（关闭）失败: {}", e);
-    }
+    // 系统代理同步由 apply_core_mode_with_fallback 按当前模式统一处理
+    // （走到这里的内核必然在运行），不再在此重复 networksetup 往返
 
     Ok(node_count)
 }
@@ -652,7 +670,7 @@ pub async fn subscription_import(
     app_handle: AppHandle,
     name: String,
     url: String,
-    _auto_group: bool,
+    auto_group: bool,
     sidecar_manager: State<'_, Arc<SidecarManager>>,
 ) -> Result<ApiResponse<Subscription>, AppError> {
     log::info!(
@@ -702,8 +720,13 @@ pub async fn subscription_import(
     );
 
     // 3+4+5. 生成配置并应用
-    // 注意：先把新订阅临时标记为活跃并聚合所有活跃订阅的节点，保证其他活跃订阅不被覆盖
-    // （聚合读取的是各订阅的 raw 缓存，新订阅的 raw 在 build 之前先落盘）
+    // 是否加入聚合由设置 import_auto_aggregate 决定（默认 false = 导入后备用，
+    // 不下场参与节点聚合）。注意：聚合读取的是各订阅的 raw 缓存，新订阅的 raw
+    // 在 build 之前先落盘；即使本订阅不加入，已有活跃订阅的聚合也要重建
+    // （导入动作本身不改变其他订阅的聚合结果，无需重建——见下方分支）。
+    let auto_aggregate =
+        crate::commands::settings::settings_get_internal(&app_handle).import_auto_aggregate;
+    let has_other_active = existing.iter().any(|s| s.is_active);
     let sub = Subscription {
         id: uuid::Uuid::new_v4().to_string(),
         name: name.clone(),
@@ -715,13 +738,15 @@ pub async fn subscription_import(
         auto_update_interval_hours: Some(12),
         last_updated: Some(chrono::Utc::now().timestamp_millis()),
         node_count: Some(outbounds.len() as u32),
-        is_active: true,
+        is_active: auto_aggregate,
         user_info,
         filter_rule: None,
+        // 导入弹窗勾选落为订阅属性（配置订阅属性可改；重建取活跃订阅并集）
+        auto_group,
     };
     save_raw_subscription(&sub.id, &raw_text);
     {
-        // 事务内：追加新订阅（直接置活跃加入聚合），其他订阅的活跃状态不动
+        // 事务内：追加新订阅，其他订阅的活跃状态不动
         // （多订阅语义：导入不下线已有聚合，与 activate/refresh 一致）
         let mut all_subs = existing.clone();
         all_subs.push(sub.clone());
@@ -731,23 +756,17 @@ pub async fn subscription_import(
         }
     }
 
-    // 聚合所有活跃订阅（含刚导入的）节点生成配置
-    let aggregated = match collect_active_outbounds() {
-        Ok(nodes) => nodes,
-        Err(e) => {
-            log::error!("[subscription] 聚合活跃订阅失败: {}", e);
-            let mut rollback_subs = existing.clone();
-            rollback_subs.retain(|item| item.id != sub.id);
-            let _ = save_subscriptions(&rollback_subs);
-            let _ = fs::remove_file(get_raw_subscription_path(&sub.id));
-            return Ok(ApiResponse::err(e, 500));
-        }
-    };
-    let node_count =
-        match build_and_apply_config(&app_handle, aggregated, sidecar_manager.inner()).await {
-            Ok(n) => n,
+    // 仅当新订阅加入聚合、或已有其他活跃订阅时，才需要重建配置：
+    // - 加入聚合：新订阅节点进入配置；
+    // - 有其他活跃订阅：聚合结果不变（本订阅未加入），配置无需重建；
+    // - 两者皆无（默认不聚合且无活跃订阅）：保持现有 config.json 不动，
+    //   用户点「加入聚合」时再生效——导入本身不依赖内核是否运行。
+    if auto_aggregate {
+        // 聚合所有活跃订阅（含刚导入的）节点生成配置
+        let aggregated = match collect_active_outbounds() {
+            Ok(nodes) => nodes,
             Err(e) => {
-                log::error!("[subscription] 应用配置失败: {}", e);
+                log::error!("[subscription] 聚合活跃订阅失败: {}", e);
                 let mut rollback_subs = existing.clone();
                 rollback_subs.retain(|item| item.id != sub.id);
                 let _ = save_subscriptions(&rollback_subs);
@@ -755,11 +774,34 @@ pub async fn subscription_import(
                 return Ok(ApiResponse::err(e, 500));
             }
         };
+        // 聚合节点已生成并写入 config.json（返回值仅作日志参考，订阅自身
+        // 节点数见下方持久化）；地区组开关取活跃订阅 auto_group 并集，
+        // 本订阅的字段来自导入弹窗勾选
+        if let Err(e) = build_and_apply_config(&app_handle, aggregated, sidecar_manager.inner())
+            .await
+        {
+            log::error!("[subscription] 应用配置失败: {}", e);
+            let mut rollback_subs = existing.clone();
+            rollback_subs.retain(|item| item.id != sub.id);
+            let _ = save_subscriptions(&rollback_subs);
+            let _ = fs::remove_file(get_raw_subscription_path(&sub.id));
+            return Ok(ApiResponse::err(e, 500));
+        }
+    } else {
+        log::info!(
+            "[subscription] 新订阅未加入聚合（备用态），config.json 保持现状；当前有其他活跃订阅: {}",
+            has_other_active
+        );
+    }
 
-    // 6. 持久化：更新最终 node_count（聚合总数）
+    // 6. 持久化：node_count 记录本订阅自身节点数。
+    // 历史缺陷：此处曾写入 build_and_apply_config 返回的聚合总数，导致新卡片
+    // 显示所有活跃订阅的节点量总和（用户观感："SKYLUMO 卡片节点数变成了新订阅
+    // 的数量"）；刷新/切换路径同病，均已改为自身过滤后的节点数。
+    let own_node_count = outbounds.len() as u32;
     let mut all_subs = existing;
     let mut final_sub = sub;
-    final_sub.node_count = Some(node_count);
+    final_sub.node_count = Some(own_node_count);
     all_subs.push(final_sub.clone());
     if let Err(e) = save_subscriptions(&all_subs) {
         log::error!("[subscription] 持久化订阅列表失败: {}", e);
@@ -773,9 +815,32 @@ pub async fn subscription_import(
 }
 
 /// 获取所有已保存订阅（从 subscriptions.json 读取）
+///
+/// 附带 node_count 自愈：该字段曾被写入"聚合总数"（导入/刷新/切换路径的历史
+/// 缺陷），导致卡片显示其他订阅的节点量。有 raw 缓存的订阅按自身解析结果
+/// （含过滤规则）重算；无缓存的保留原值（下次刷新/切换时自然修正）。
+/// 仅修正内存返回值，不在此读路径落盘。
 #[tauri::command]
 pub async fn subscription_get_all() -> ApiResponse<Vec<Subscription>> {
-    ApiResponse::ok(load_subscriptions())
+    let mut subs = load_subscriptions();
+    for sub in subs.iter_mut() {
+        let Some(raw) = load_raw_subscription(&sub.id) else {
+            continue;
+        };
+        if let Ok((_, nodes)) = parse_subscription_content(&raw) {
+            let own_count = apply_filter_rules(nodes, sub.filter_rule.as_ref()).len() as u32;
+            if sub.node_count != Some(own_count) {
+                log::info!(
+                    "[subscription] 自愈订阅 {} 的节点数: {:?} -> {}",
+                    sub.name,
+                    sub.node_count,
+                    own_count
+                );
+                sub.node_count = Some(own_count);
+            }
+        }
+    }
+    ApiResponse::ok(subs)
 }
 
 /// 删除订阅（从 subscriptions.json 中移除对应记录）
@@ -903,8 +968,8 @@ pub async fn subscription_refresh(
     }
     .to_string();
 
-    // 当前订阅的过滤结果仅用于本订阅的 node_count 统计；
-    // 实际配置使用所有活跃订阅的聚合结果
+    // 当前订阅的过滤结果用于本订阅的 node_count 统计（自身节点数，
+    // 而非聚合总数）；实际配置使用所有活跃订阅的聚合结果
     let own_outbounds = apply_filter_rules(outbounds, sub.filter_rule.as_ref());
 
     // 刷新只影响本订阅的活跃状态，不动其他订阅（多订阅聚合语义）：
@@ -922,34 +987,39 @@ pub async fn subscription_refresh(
         log::warn!("[subscription] 预写订阅列表失败: {}", e);
     }
 
-    // 全部活跃订阅为空时（该订阅本来就不活跃且无其他活跃订阅），聚合会失败——
-    // 此时自动把本订阅置为活跃，保证刷新后至少有可用配置
-    if !all_subs.iter().any(|s| s.is_active) {
-        for s in all_subs.iter_mut() {
-            if s.id == id {
-                s.is_active = true;
+    // 刷新不改变聚合状态：默认不聚合（import_auto_aggregate=false）后
+    // "全部备用"是常见态，旧逻辑在无活跃订阅时自动置活本订阅，会把用户
+    // 刻意备用的订阅强行拉进节点池。
+    // - 本订阅活跃：重建聚合配置（下方流程）；
+    // - 本订阅备用：仅更新内容缓存与元数据，config.json 不动。
+    if sub.is_active {
+        let aggregated = match collect_active_outbounds() {
+            Ok(a) => a,
+            Err(e) => {
+                log::error!("[subscription] 聚合活跃订阅失败: {}", e);
+                return Ok(ApiResponse::err(e, 500));
             }
-        }
-        let _ = save_subscriptions(&all_subs);
-    }
-
-    let aggregated = match collect_active_outbounds() {
-        Ok(a) => a,
-        Err(e) => {
-            log::error!("[subscription] 聚合活跃订阅失败: {}", e);
+        };
+        // 聚合节点已生成并写入 config.json（返回值仅作日志参考）；
+        // 刷新不改变分组结构：地区组开关取活跃订阅 auto_group 并集
+        if let Err(e) = build_and_apply_config(&app_handle, aggregated, sidecar_manager.inner())
+            .await
+        {
             return Ok(ApiResponse::err(e, 500));
         }
-    };
-    let node_count =
-        match build_and_apply_config(&app_handle, aggregated, sidecar_manager.inner()).await {
-            Ok(n) => n,
-            Err(e) => return Ok(ApiResponse::err(e, 500)),
-        };
+    } else {
+        log::info!(
+            "[subscription] 订阅 {} 为备用态，刷新仅更新内容缓存，不重建配置",
+            id
+        );
+    }
 
     for s in all_subs.iter_mut() {
         if s.id == id {
             s.last_updated = Some(chrono::Utc::now().timestamp_millis());
-            s.node_count = Some(node_count);
+            // node_count = 本订阅自身过滤后的节点数（历史缺陷：曾写聚合总数，
+            // 卡片会显示其他订阅的节点量）
+            s.node_count = Some(own_outbounds.len() as u32);
             s.format = format_str.clone();
             if user_info.is_some() {
                 s.user_info = user_info.clone();
@@ -965,7 +1035,6 @@ pub async fn subscription_refresh(
     }
 
     let updated = all_subs.iter().find(|s| s.id == id).cloned().unwrap_or(sub);
-    let _ = own_outbounds; // 过滤结果已并入聚合统计，node_count 以聚合结果为准
     Ok(ApiResponse::ok(updated))
 }
 
@@ -974,16 +1043,26 @@ pub async fn subscription_refresh(
 /// - 目标订阅未激活：重新拉取并加入聚合（其他活跃订阅保留）
 /// - 目标订阅已激活：从聚合中移除（toggle）。移除后若无任何活跃订阅，
 ///   拉取结果仍落盘缓存但返回提示，不再切换到其他订阅
+///
+/// `exclusive = true` 时为排他切换（订阅中心「仅用这个」按钮）：
+/// 目标订阅置活、其余订阅全部移出聚合，节点池只含目标订阅——
+/// 单订阅用户的"切换到某个订阅"一键操作；目标已是唯一活跃订阅时
+/// 为空操作（幂等成功，不拉取不重建）。
 #[tauri::command]
 pub async fn subscription_activate(
     app_handle: AppHandle,
     id: String,
+    exclusive: bool,
     sidecar_manager: State<'_, Arc<SidecarManager>>,
 ) -> Result<ApiResponse<Subscription>, AppError> {
     if let Err(e) = validate_subscription_id(&id) {
         return Ok(ApiResponse::err(e, 400));
     }
-    log::info!("[subscription] 切换订阅聚合开关: {}", id);
+    log::info!(
+        "[subscription] 切换订阅聚合开关: {} (exclusive={})",
+        id,
+        exclusive
+    );
 
     let mut all_subs = load_subscriptions();
     let sub = match all_subs.iter().find(|s| s.id == id) {
@@ -991,8 +1070,15 @@ pub async fn subscription_activate(
         None => return Ok(ApiResponse::err("找不到对应的订阅记录", 404)),
     };
 
-    // toggle：当前已激活 → 本次操作为移除聚合
-    let toggling_off = sub.is_active;
+    // 排他切换的空操作短路：目标已是唯一活跃订阅，无需拉取与重建
+    if exclusive && sub.is_active && all_subs.iter().filter(|s| s.is_active).count() <= 1 {
+        log::info!("[subscription] 目标已是唯一活跃订阅，排他切换为空操作: {}", id);
+        return Ok(ApiResponse::ok(sub));
+    }
+
+    // toggle：当前已激活 → 本次操作为移除聚合。
+    // 排他模式不走 toggle-off：目标活跃时其余移出即可（见下方置位逻辑）
+    let toggling_off = !exclusive && sub.is_active;
 
     if toggling_off {
         // 移除聚合：仅翻转状态，无需拉取
@@ -1016,8 +1102,8 @@ pub async fn subscription_activate(
                     return Ok(ApiResponse::err(e, 500));
                 }
             };
-            if let Err(e) =
-                build_and_apply_config(&app_handle, aggregated, sidecar_manager.inner()).await
+            if let Err(e) = build_and_apply_config(&app_handle, aggregated, sidecar_manager.inner())
+                .await
             {
                 return Ok(ApiResponse::err(e, 500));
             }
@@ -1034,7 +1120,11 @@ pub async fn subscription_activate(
         return Ok(ApiResponse::ok(updated));
     }
 
-    // ---- 加入聚合：拉取最新内容（本地文件源直读） ----
+    // ---- 加入聚合 / 排他切换公共路径：取订阅内容 ----
+    // 优先用本地 raw 缓存（导入/刷新时已落盘）：切换聚合是**状态操作**，
+    // 不应每次都用网络拉取拖慢交互（旧实现每次切换都请求一次订阅，
+    // 慢节点上用户看到刷新按钮旋转数秒）。仅缓存缺失/解析失败时才回退
+    // 网络拉取；内容更新由显式「刷新」负责。本地文件源直读文件。
     let (format, outbounds, user_info, raw_text) = if is_local_file_source(&sub) {
         let content = match read_local_subscription_file(&sub) {
             Ok(c) => c,
@@ -1050,7 +1140,29 @@ pub async fn subscription_activate(
                 return Ok(ApiResponse::err(e, 400));
             }
         }
+    } else if let Some(cached) = load_raw_subscription(&id) {
+        match parse_subscription_content(&cached) {
+            Ok((format, outbounds)) => {
+                log::info!(
+                    "[subscription] 切换订阅使用本地缓存（{} 字符），不发起网络请求",
+                    cached.len()
+                );
+                (format, outbounds, None, cached)
+            }
+            Err(e) => {
+                // 缓存损坏：回退网络拉取自救
+                log::warn!("[subscription] 本地缓存解析失败（{}），回退网络拉取", e);
+                match fetch_and_parse(&sub.url, sub.user_agent.as_deref()).await {
+                    Ok(res) => res,
+                    Err(e) => {
+                        log::error!("[subscription] 切换订阅拉取失败: {}", e);
+                        return Ok(ApiResponse::err(e, 400));
+                    }
+                }
+            }
+        }
     } else {
+        log::info!("[subscription] 无本地缓存，切换订阅走网络拉取");
         match fetch_and_parse(&sub.url, sub.user_agent.as_deref()).await {
             Ok(res) => res,
             Err(e) => {
@@ -1070,12 +1182,15 @@ pub async fn subscription_activate(
     }
     .to_string();
 
-    // 拉取结果仅用于本订阅统计；配置使用所有活跃订阅聚合结果
-    let _ = apply_filter_rules(outbounds, sub.filter_rule.as_ref());
+    // 拉取结果用于本订阅自身 node_count 统计；配置使用所有活跃订阅聚合结果
+    let own_outbounds = apply_filter_rules(outbounds, sub.filter_rule.as_ref());
 
-    // 仅置活本订阅，其他订阅的活跃状态不动（多订阅聚合）
+    // 置位：加入聚合 = 仅翻转目标订阅（其他活跃订阅保留）；
+    // 排他切换 = 目标置活且其余全部移出（节点池只含目标订阅）
     for s in all_subs.iter_mut() {
-        if s.id == id {
+        if exclusive {
+            s.is_active = s.id == id;
+        } else if s.id == id {
             s.is_active = true;
         }
     }
@@ -1090,20 +1205,20 @@ pub async fn subscription_activate(
             return Ok(ApiResponse::err(e, 500));
         }
     };
-    let node_count =
-        match build_and_apply_config(&app_handle, aggregated, sidecar_manager.inner()).await {
-            Ok(n) => n,
-            Err(e) => {
-                log::error!("[subscription] 切换订阅应用配置失败: {}", e);
-                return Ok(ApiResponse::err(e, 500));
-            }
-        };
+    // 聚合节点已生成并写入 config.json（返回值仅作日志参考）；
+    // 切换聚合不改变分组结构：地区组开关取活跃订阅 auto_group 并集
+    if let Err(e) = build_and_apply_config(&app_handle, aggregated, sidecar_manager.inner()).await {
+        log::error!("[subscription] 切换订阅应用配置失败: {}", e);
+        return Ok(ApiResponse::err(e, 500));
+    }
 
     for s in all_subs.iter_mut() {
         if s.id == id {
             s.is_active = true;
             s.last_updated = Some(chrono::Utc::now().timestamp_millis());
-            s.node_count = Some(node_count);
+            // node_count = 本订阅自身过滤后的节点数（历史缺陷：曾写聚合总数，
+            // "加入聚合"后卡片会显示所有活跃订阅的节点量总和）
+            s.node_count = Some(own_outbounds.len() as u32);
             s.format = format_str.clone();
             if user_info.is_some() {
                 s.user_info = user_info.clone();
@@ -1130,7 +1245,7 @@ pub async fn subscription_import_content(
     content: String,
     source_type: String,
     file_path: Option<String>,
-    _auto_group: bool,
+    auto_group: bool,
     sidecar_manager: State<'_, Arc<SidecarManager>>,
 ) -> Result<ApiResponse<Subscription>, AppError> {
     log::info!(
@@ -1155,7 +1270,14 @@ pub async fn subscription_import_content(
     }
     .to_string();
 
-    // 先构造订阅记录并落盘 raw 缓存，标记为活跃后聚合所有活跃订阅
+    // 是否加入聚合由设置 import_auto_aggregate 决定（与 URL 导入同语义：
+    // 默认 false = 导入后备用，不下场参与节点聚合）
+    let existing = load_subscriptions();
+    let auto_aggregate =
+        crate::commands::settings::settings_get_internal(&app_handle).import_auto_aggregate;
+    let has_other_active = existing.iter().any(|s| s.is_active);
+
+    // 先构造订阅记录并落盘 raw 缓存
     let sub = Subscription {
         id: uuid::Uuid::new_v4().to_string(),
         name: name.clone(),
@@ -1169,50 +1291,62 @@ pub async fn subscription_import_content(
         auto_update_interval_hours: None,
         last_updated: Some(chrono::Utc::now().timestamp_millis()),
         node_count: Some(outbounds.len() as u32),
-        is_active: true,
+        is_active: auto_aggregate,
         user_info: None,
         filter_rule: None,
+        // 导入弹窗勾选落为订阅属性（配置订阅属性可改；重建取活跃订阅并集）
+        auto_group,
     };
 
-    {
-        // 多订阅语义：直接加入聚合，不动其他订阅的活跃状态
-        let mut all_subs = load_subscriptions();
-        all_subs.push(sub.clone());
-        save_raw_subscription(&sub.id, &content);
-        if let Err(e) = save_subscriptions(&all_subs) {
-            log::warn!("[subscription] 预写订阅列表失败: {}", e);
-        }
+    // 预写订阅列表（其他订阅的活跃状态不动，多订阅聚合语义）
+    let mut all_subs = existing.clone();
+    all_subs.push(sub.clone());
+    save_raw_subscription(&sub.id, &content);
+    if let Err(e) = save_subscriptions(&all_subs) {
+        log::warn!("[subscription] 预写订阅列表失败: {}", e);
     }
 
-    // 聚合所有活跃订阅（含刚导入的本地/剪贴板订阅）
-    let aggregated = match collect_active_outbounds() {
-        Ok(a) => a,
-        Err(e) => {
-            log::error!("[subscription] 聚合活跃订阅失败: {}", e);
-            let mut rollback_subs = load_subscriptions();
-            rollback_subs.retain(|item| item.id != sub.id);
-            let _ = save_subscriptions(&rollback_subs);
-            let _ = fs::remove_file(get_raw_subscription_path(&sub.id));
-            return Ok(ApiResponse::err(e, 500));
-        }
-    };
-    let node_count =
-        match build_and_apply_config(&app_handle, aggregated, sidecar_manager.inner()).await {
-            Ok(n) => n,
+    // 仅当新订阅加入聚合时才需要重建配置；未加入时 config.json 保持现状
+    // （导入动作本身不改变其他订阅的聚合结果，无需重建）
+    if auto_aggregate {
+        // 聚合所有活跃订阅（含刚导入的本地/剪贴板订阅）
+        let aggregated = match collect_active_outbounds() {
+            Ok(a) => a,
             Err(e) => {
-                log::error!("[subscription] 应用配置失败: {}", e);
-                let mut rollback_subs = load_subscriptions();
+                log::error!("[subscription] 聚合活跃订阅失败: {}", e);
+                let mut rollback_subs = existing.clone();
                 rollback_subs.retain(|item| item.id != sub.id);
                 let _ = save_subscriptions(&rollback_subs);
                 let _ = fs::remove_file(get_raw_subscription_path(&sub.id));
                 return Ok(ApiResponse::err(e, 500));
             }
         };
+        // 聚合节点已生成并写入 config.json（返回值仅作日志参考）；
+        // 地区组开关取活跃订阅 auto_group 并集，本订阅的字段来自导入弹窗勾选
+        if let Err(e) = build_and_apply_config(&app_handle, aggregated, sidecar_manager.inner())
+            .await
+        {
+            log::error!("[subscription] 应用配置失败: {}", e);
+            let mut rollback_subs = existing.clone();
+            rollback_subs.retain(|item| item.id != sub.id);
+            let _ = save_subscriptions(&rollback_subs);
+            let _ = fs::remove_file(get_raw_subscription_path(&sub.id));
+            return Ok(ApiResponse::err(e, 500));
+        }
+    } else {
+        log::info!(
+            "[subscription] 新订阅未加入聚合（备用态），config.json 保持现状；当前有其他活跃订阅: {}",
+            has_other_active
+        );
+    }
 
-    // 持久化最终订阅列表（更新聚合后的 node_count）
-    let mut all_subs = load_subscriptions();
+    // 持久化最终订阅列表（node_count = 本订阅自身节点数，非聚合总数）。
+    // 必须基于 existing 快照追加：预写已把新订阅落盘，若此处再
+    // load_subscriptions() 会拿到含新订阅的列表、重复 push 出同一 id 的
+    // 两条记录（前端 v-for 键重复、卡片显示两份）。
+    let mut all_subs = existing;
     let mut final_sub = sub;
-    final_sub.node_count = Some(node_count);
+    final_sub.node_count = Some(outbounds.len() as u32);
     all_subs.push(final_sub.clone());
     if let Err(e) = save_subscriptions(&all_subs) {
         log::error!("[subscription] 持久化订阅列表失败: {}", e);

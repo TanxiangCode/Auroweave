@@ -74,6 +74,9 @@ fn default_udp_nat_max() -> u64 {
 fn default_unlock_test_concurrency() -> u32 {
     8
 }
+fn default_import_auto_aggregate() -> bool {
+    false
+}
 
 fn apply_settings_migrations(settings: &mut AppSettings) {
     let legacy_primary = "https://speed.cloudflare.com/__down?bytes=25000000";
@@ -130,6 +133,13 @@ pub struct AppSettings {
     pub command_palette_hotkey: String,
     pub speed_test_urls: Vec<String>,
     pub auto_group_on_import: bool,
+    /// 导入新订阅时是否自动加入节点聚合
+    ///
+    /// false（默认）= 导入后为「备用」状态，不参与节点聚合，需在订阅中心
+    /// 手动点「加入聚合」（或「仅用这个」）才会生效——单订阅用户的默认姿势；
+    /// true = 维持旧行为，导入即加入聚合。
+    #[serde(default = "default_import_auto_aggregate")]
+    pub import_auto_aggregate: bool,
 
     // 网络代理端口与测速超时可配置项
     pub mixed_port: u16,
@@ -280,6 +290,8 @@ impl Default for AppSettings {
                 "https://speed.cloudflare.com/__down?bytes=25000000".to_string(),
             ],
             auto_group_on_import: true,
+            // 默认不聚合：新导入订阅为备用态，手动「加入聚合」后生效
+            import_auto_aggregate: false,
 
             // 默认端口与超时设定
             mixed_port: 8890,

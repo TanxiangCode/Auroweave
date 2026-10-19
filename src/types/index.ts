@@ -163,6 +163,11 @@ export interface Subscription {
   is_active?: boolean;
   user_info?: SubscriptionUserInfo;
   filter_rule?: SubscriptionFilterRule;
+  /**
+   * 本订阅是否参与「自动整理地区分组」。
+   * 导入时取弹窗勾选；配置订阅属性可改；重建取活跃订阅并集。
+   */
+  auto_group?: boolean;
   traffic?: {
     upload: number;
     download: number;
@@ -197,7 +202,7 @@ export interface SubscriptionInspectData {
 // 节点排序与自定义分组
 // ============================================================
 
-export type NodeSortKey = "default" | "name" | "latency" | "protocol" | "unlock";
+export type NodeSortKey = "default" | "name" | "latency" | "speed" | "protocol" | "unlock";
 export type SortOrder = "asc" | "desc";
 
 export interface NodeSortConfig {
@@ -304,7 +309,25 @@ export interface AppSettings {
   performance_mode: boolean;
   command_palette_hotkey: string;
   speed_test_urls: string[];
+  /**
+   * 导入弹窗「自动按地区分类」勾选的默认值。
+   * 仅作为导入时的默认选项：后端不读此字段重建配置，改它不会影响
+   * 既有 config.json 的分组结构（2026-10-17 从全局开关降级）。
+   */
   auto_group_on_import: boolean;
+  /** 被手动删除的地区分组 tag 列表（如 ["US-auto"]），重建时跳过生成 */
+  region_group_exclusions: string[];
+  /** 「节点聚合」（balance）负载均衡开关：开启后应用侧定时轮换选中出口 */
+  load_balance_enabled: boolean;
+  /** 负载均衡轮换间隔（秒，10–600） */
+  load_balance_interval_secs: number;
+  /**
+   * 导入新订阅时是否自动加入节点聚合。
+   * false（默认）= 导入后为「备用」状态，需在订阅中心手动「加入聚合」
+   * 或「仅用这个」才会生效——单订阅用户的默认姿势；
+   * true = 维持旧行为，导入即加入聚合。
+   */
+  import_auto_aggregate: boolean;
 
   // 网络代理端口与测速超时可配置项
   mixed_port: number;

@@ -68,13 +68,19 @@ export async function deleteAllSubscriptions(): Promise<ApiResponse<void>> {
   return invokeWithTimeout<ApiResponse<void>>("subscription_delete_all", {});
 }
 
-/** 切换/激活订阅（切换当前使用的订阅配置） */
+/** 切换/激活订阅（切换当前使用的订阅配置）
+ *
+ * @param exclusive 排他切换（订阅中心「仅用这个」）：目标订阅置活、
+ * 其余订阅全部移出聚合，节点池只含目标订阅；false = 普通 toggle
+ * （加入聚合 / 移出聚合）
+ */
 export async function activateSubscription(
-  id: string
+  id: string,
+  exclusive: boolean = false
 ): Promise<ApiResponse<Subscription>> {
   return invokeWithTimeout<ApiResponse<Subscription>>(
     "subscription_activate",
-    { id },
+    { id, exclusive },
     subscriptionFetchTimeoutMs()
   );
 }

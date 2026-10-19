@@ -11,6 +11,7 @@
 import { ref, watch } from "vue";
 import BaseIcon from "@/components/common/BaseIcon.vue";
 import { useSubscriptionStore } from "@/stores/subscription.store";
+import { useSettingsStore } from "@/stores/settings.store";
 import { useToast } from "@/composables/useToast";
 
 const props = defineProps<{
@@ -23,6 +24,7 @@ const emit = defineEmits<{
 }>();
 
 const subStore = useSubscriptionStore();
+const settingsStore = useSettingsStore();
 const toast = useToast();
 
 type ImportMode = "url" | "clipboard" | "file";
@@ -33,6 +35,8 @@ const subUrl = ref("");
 const clipboardText = ref("");
 const localFileName = ref("");
 const localFileContent = ref("");
+/** 自动按地区分类并生成地区优选组——仅当次导入生效；打开弹窗时取设置页
+ *  的默认值（auto_group_on_import），不回写设置、不影响既有分组结构 */
 const autoGroup = ref(true);
 const isSubmitting = ref(false);
 
@@ -46,6 +50,8 @@ watch(
       localFileName.value = "";
       localFileContent.value = "";
       activeMode.value = "url";
+      // 打开时取设置页的默认值（auto_group_on_import 仅是导入默认项）
+      autoGroup.value = settingsStore.settings.auto_group_on_import ?? true;
     }
   }
 );
@@ -89,6 +95,16 @@ function handleFileChange(event: Event) {
   reader.readAsText(file);
 }
 
+/** 导入成功提示：备用态（未加入聚合）时附加入口指引 */
+function toastImportSuccess(title: string, sub?: { node_count?: number; is_active?: boolean }) {
+  const count = sub?.node_count || 0;
+  if (sub?.is_active) {
+    toast.success(title, `载入 ${count} 个节点`);
+  } else {
+    toast.success(title, `载入 ${count} 个节点（备用状态，在订阅中心点「加入聚合」或「仅用这个」后生效）`);
+  }
+}
+
 /** 提交导入 */
 async function handleSubmit() {
   isSubmitting.value = true;
@@ -102,7 +118,7 @@ async function handleSubmit() {
       const name = subName.value.trim() || `订阅_${subStore.subscriptions.length + 1}`;
       const res = await subStore.importSub(name, subUrl.value.trim(), autoGroup.value);
       if (res.success) {
-        toast.success("远程订阅导入成功", `载入 ${res.data?.node_count || 0} 个节点`);
+        toastImportSuccess("远程订阅导入成功", res.data);
         emit("update:visible", false);
         emit("success");
       } else {
@@ -123,7 +139,7 @@ async function handleSubmit() {
         autoGroup.value
       );
       if (res.success) {
-        toast.success("剪贴板节点导入成功", `载入 ${res.data?.node_count || 0} 个节点`);
+        toastImportSuccess("剪贴板节点导入成功", res.data);
         emit("update:visible", false);
         emit("success");
       } else {
@@ -144,7 +160,7 @@ async function handleSubmit() {
         autoGroup.value
       );
       if (res.success) {
-        toast.success("本地文件导入成功", `载入 ${res.data?.node_count || 0} 个节点`);
+        toastImportSuccess("本地文件导入成功", res.data);
         emit("update:visible", false);
         emit("success");
       } else {
@@ -220,7 +236,7 @@ async function handleSubmit() {
               <input
                 v-model="subUrl"
                 type="text"
-                placeholder="https://airport.com/api/v1/client/subscribe?token=..."
+                placeholder="https://airport.com/api/v1/client/subscribe（完整链接含令牌参数）"
                 class="form-input"
                 @keydown.enter="handleSubmit"
               />

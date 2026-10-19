@@ -28,7 +28,15 @@ const DEFAULT_SETTINGS: AppSettings = {
   performance_mode: false,
   command_palette_hotkey: "CommandOrControl+Space",
   speed_test_urls: DEFAULT_SPEED_TEST_URLS,
+  // 仅作导入弹窗勾选的默认值：后端不读它重建配置，不影响既有分组结构
   auto_group_on_import: true,
+  // 被手动删除的地区分组 tag 列表（侧栏删除 / 区域管理恢复）
+  region_group_exclusions: [],
+  // balance 负载均衡：默认关闭，开启后每 interval 在健康成员间轮换出口
+  load_balance_enabled: false,
+  load_balance_interval_secs: 30,
+  // 与后端 default_import_auto_aggregate 一致：默认不聚合（导入后备用）
+  import_auto_aggregate: false,
   enable_app_traffic_tracking: true,
 
 

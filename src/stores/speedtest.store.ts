@@ -29,6 +29,28 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
   // 吞吐量测速结果映射 nodeTag -> ThroughputResult
   const throughputMap = ref<Record<string, ThroughputResult>>({});
 
+  /** 切换订阅后清空测速缓存：节点池已换，旧订阅的延迟/吞吐对新池无意义
+   *  （组 tag 如 auto/proxy 跨订阅同名，残留会显示成「上个订阅的速度」） */
+  function clearResults() {
+    latencyMap.value = {};
+    throughputMap.value = {};
+  }
+
+  /** 精准淘汰已失效节点的测速缓存（订阅刷新/节点变动后调用） */
+  function pruneResults(validTags: Set<string>) {
+    const nextLatency: Record<string, number> = {};
+    for (const [tag, val] of Object.entries(latencyMap.value)) {
+      if (validTags.has(tag)) nextLatency[tag] = val;
+    }
+    latencyMap.value = nextLatency;
+
+    const nextThroughput: Record<string, ThroughputResult> = {};
+    for (const [tag, val] of Object.entries(throughputMap.value)) {
+      if (validTags.has(tag)) nextThroughput[tag] = val;
+    }
+    throughputMap.value = nextThroughput;
+  }
+
   // 正在独立测速的节点 Tag
   const testingNodes = ref<Set<string>>(new Set());
   // 正在独立测试延迟的节点 Tag
@@ -328,6 +350,8 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
   return {
     latencyMap,
     throughputMap,
+    clearResults,
+    pruneResults,
     testingNodes,
     testingLatencyNodes,
     isTestingLatency,

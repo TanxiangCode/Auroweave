@@ -17,6 +17,7 @@ import {
 } from "@/api/ipc/subscription";
 import { useToast } from "@/composables/useToast";
 import { useProxyStore } from "@/stores/proxy.store";
+import { useSpeedtestStore } from "@/stores/speedtest.store";
 
 export const useSubscriptionStore = defineStore("subscription", () => {
   const toast = useToast();
@@ -97,6 +98,7 @@ export const useSubscriptionStore = defineStore("subscription", () => {
       userAgent?: string;
       autoUpdateIntervalHours?: number;
       filterRule?: import("@/types").SubscriptionFilterRule;
+      autoGroup?: boolean;
     }
   ) {
     const res = await updateSubscriptionMeta(id, meta);
@@ -137,21 +139,27 @@ export const useSubscriptionStore = defineStore("subscription", () => {
     return res;
   }
 
-  async function activateSub(id: string) {
-    // 先记住切换前的状态：后端是多选 toggle（只翻转目标订阅），
+  async function activateSub(id: string, exclusive = false) {
+    // 先记住切换前的状态：后端默认是多选 toggle（只翻转目标订阅），
     // 若按"单选"语义回写会把其他仍在聚合中的订阅全部置为 false，
     // 导致界面状态与后端不一致（表现为其他卡片都变回"加入聚合"）。
+    // exclusive=true（仅用这个）时后端按排他语义置位，本地同步回写。
     const wasActive = subscriptions.value.find((s) => s.id === id)?.is_active ?? false;
 
-    const res = await activateSubscription(id);
+    const res = await activateSubscription(id, exclusive);
     if (res.success && res.data) {
-      // 以后端返回的该订阅为准做本地翻转，其余订阅状态原样保留
+      // 以后端返回的该订阅为准做本地翻转；排他模式下其余订阅一律置为
+      // 未激活（后端已将它们移出聚合），普通 toggle 下其余订阅原样保留
       const nextActive = res.data.is_active ?? !wasActive;
-      subscriptions.value = subscriptions.value.map((s) =>
-        s.id === id ? { ...s, is_active: nextActive } : s
-      );
+      subscriptions.value = subscriptions.value.map((s) => {
+        if (s.id === id) return { ...s, is_active: nextActive };
+        return exclusive ? { ...s, is_active: false } : s;
+      });
       // 聚合节点池已变：清空节点缓存防虚拟分组陈旧（同 refreshSub）
       await clearAndRefetchProxyCache();
+      // 测速缓存同清：组 tag（auto/proxy/balance）跨订阅同名，
+      // 不清会把上个订阅的吞吐/延迟显示到新池的同名卡片上
+      useSpeedtestStore().clearResults();
     }
     return res;
   }
@@ -173,6 +181,16 @@ export const useSubscriptionStore = defineStore("subscription", () => {
     // custom:* 虚拟组不发内核请求（本地匹配），其数据源是 "proxy" 主组池，
     // 该键已在 cachedTags 中（若此前拉取过）
     await Promise.allSettled(cachedTags.map((tag) => proxyStore.fetchGroupNodes(tag)));
+
+    // 同步 Diff 清理测速缓存：淘汰刷新后已下线的节点数据，保留存活节点测速记忆
+    const validTags = new Set<string>();
+    for (const group of proxyStore.groups) {
+      validTags.add(group.tag);
+      for (const node of group.proxies || []) {
+        validTags.add(node);
+      }
+    }
+    useSpeedtestStore().pruneResults(validTags);
   }
 
   return {

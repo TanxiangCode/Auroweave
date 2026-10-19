@@ -118,21 +118,30 @@ function getSourceBadge(sub: Subscription) {
   return { label: (sub.format || "URL").toUpperCase(), icon: "Globe" };
 }
 
-/** 切换订阅聚合开关（多订阅语义：已激活→移出聚合，未激活→加入聚合） */
-async function handleActivate(id: string) {
+/** 切换订阅聚合开关（多订阅语义：已激活→移出聚合，未激活→加入聚合）
+ *
+ * @param exclusive 排他切换（「仅用这个」）：目标置活、其余全部移出，
+ * 节点池只含目标订阅——单订阅用户的"切换到某个订阅"一键操作
+ */
+async function handleActivate(id: string, exclusive = false) {
   const target = subscriptions.value.find((s) => s.id === id);
   const wasActive = target?.is_active ?? false;
   markOperating(id);
   try {
-    const res = await subStore.activateSub(id);
+    const res = await subStore.activateSub(id, exclusive);
     if (res.success) {
-      if (wasActive) {
+      if (exclusive) {
+        toast.success("已切换为仅用此订阅", `${target?.name ?? ""} 的节点已单独生效，其他订阅已移出聚合`);
+      } else if (wasActive) {
         toast.success("已移出聚合", "节点列表已重建，其他活跃订阅不受影响");
       } else {
         toast.success("已加入聚合", `当前共 ${activeCount.value} 个订阅参与节点聚合`);
       }
     } else {
-      toast.error(wasActive ? "移出失败" : "加入失败", res.error || "配置应用异常");
+      toast.error(
+        exclusive ? "切换失败" : wasActive ? "移出失败" : "加入失败",
+        res.error || "配置应用异常"
+      );
     }
   } finally {
     unmarkOperating(id);
@@ -378,6 +387,16 @@ async function handleDelete(sub: Subscription) {
                 <BaseIcon name="Check" :size="13" />
                 <span>加入聚合</span>
               </button>
+              <!-- 排他切换：仅用这个订阅（其余全部移出聚合） -->
+              <button
+                v-if="!sub.is_active"
+                class="btn-card-action only-this"
+                :disabled="operatingIds.has(sub.id)"
+                @click="handleActivate(sub.id, true)"
+                title="仅用这个订阅：其他订阅将全部移出聚合，节点池只含本订阅"
+              >
+                <BaseIcon name="Crosshair" :size="13" />
+              </button>
               <button
                 v-else
                 class="btn-card-action deactivate"
@@ -595,11 +614,12 @@ async function handleDelete(sub: Subscription) {
 }
 
 /* hover 必须写在 .active 之后（或用同等特异度），
-   否则 .active 会因源码顺序靠后而覆盖掉 hover 反馈，激活卡悬浮时毫无反应 */
+   否则 .active 会因源码顺序靠后而覆盖掉 hover 反馈，激活卡悬浮时毫无反应。
+   注意：不做 translateY 位移——卡片处于 overflow-y:auto 滚动容器内，
+   上移会把首行卡片的上边框裁出可视区（问题：鼠标悬浮时上边框被遮挡）。 */
 .subscription-card:hover {
   background: var(--surface-hover);
   border-color: var(--border-strong);
-  transform: translateY(-2px);
 }
 
 .subscription-card.active {
@@ -608,10 +628,9 @@ async function handleDelete(sub: Subscription) {
   box-shadow: 0 6px 20px color-mix(in srgb, var(--accent-cyan-vivid) 8%, transparent);
 }
 
-/* 激活卡的悬浮态：保留青色语义色，只加深描边并抬升 */
+/* 激活卡的悬浮态：保留青色语义色，只加深描边 */
 .subscription-card.active:hover {
   border-color: var(--accent-cyan-vivid);
-  transform: translateY(-2px);
 }
 
 .card-header {
@@ -796,6 +815,10 @@ async function handleDelete(sub: Subscription) {
   display: flex;
   align-items: center;
   gap: 6px;
+  /* 窄卡片（或 URL 提示较长）时按钮换行而非溢出裁切 */
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  row-gap: 6px;
 }
 
 .btn-card-action {
@@ -833,6 +856,18 @@ async function handleDelete(sub: Subscription) {
   background: var(--surface-raised);
   border-color: var(--border-strong);
   color: var(--text-secondary);
+}
+
+/* 仅用这个（排他切换）：紫色强调，区别于加入聚合（青）与删除（红） */
+.btn-card-action.only-this {
+  background: color-mix(in srgb, var(--accent-purple) 10%, transparent);
+  border-color: color-mix(in srgb, var(--accent-purple) 30%, transparent);
+  color: var(--accent-purple);
+}
+
+.btn-card-action.only-this:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent-purple) 20%, transparent);
+  color: var(--text-primary);
 }
 
 .btn-card-action.deactivate:hover:not(:disabled) {

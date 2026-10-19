@@ -27,11 +27,25 @@
         <div class="setting-item">
           <div class="item-label">
             <span>自动整理地区分组</span>
-            <span class="sub-label">导入订阅时自动识别 HK/JP/US 等地区并生成对应的自动优选组</span>
+            <span class="sub-label">
+              仅作导入弹窗「自动按地区分类」勾选的默认值：勾选后导入订阅时自动识别
+              HK/JP/US 等地区并生成对应的自动优选组。改动只影响之后导入弹窗的默认
+              勾选状态，不会改动现有配置的分组结构；每次导入时都可在弹窗中临时更改。
+            </span>
           </div>
           <input type="checkbox" v-model="settingsStore.settings.auto_group_on_import" class="switch" @change="save" />
         </div>
 
+        <div class="setting-item">
+          <div class="item-label">
+            <span>导入时自动加入聚合</span>
+            <span class="sub-label">
+              关闭（默认）时，新导入的订阅为「备用」状态，不参与节点聚合；在订阅中心点「加入聚合」
+              或「仅用这个」后生效。适合只使用某一个订阅的场景；开启则维持旧行为（导入即聚合）。
+            </span>
+          </div>
+          <input type="checkbox" v-model="settingsStore.settings.import_auto_aggregate" class="switch" @change="save" />
+        </div>
         <div class="setting-item">
           <div class="item-label">
             <span>订阅网络请求超时 (秒)</span>
@@ -143,6 +157,7 @@ onMounted(() => {
 async function save() {
   await settingsStore.updateSettings({
     auto_group_on_import: settingsStore.settings.auto_group_on_import,
+    import_auto_aggregate: settingsStore.settings.import_auto_aggregate,
     connection_timeout_secs: settingsStore.settings.connection_timeout_secs,
   });
   toast.success("订阅设置已保存");
