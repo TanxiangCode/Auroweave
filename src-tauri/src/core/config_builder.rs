@@ -135,6 +135,16 @@ pub struct ConfigBuilder {
     dns_smart_routing_v2: bool,
     /// DNS 解析模式："fakeip"（默认）或 "realip"
     dns_mode: String,
+    /// 是否自动生成地区优选组（{region}-auto）
+    ///
+    /// true（默认）= 按节点 tag 识别地区并生成 HK/JP/US 等地区组；
+    /// false = 不生成，proxy/balance 成员也不含地区组——导入时勾选
+    /// 「自动按地区分类」的用户可随时在设置里取消（旧实现该勾选无任何
+    /// 后端消费，勾了就无法退回来）。
+    auto_group: bool,
+    /// 被手动删除的地区分组 tag 列表（如 "US-auto"）：生成时跳过，
+    /// proxy/balance 成员同步不含（settings.region_group_exclusions）
+    region_exclusions: Vec<String>,
 }
 
 impl ConfigBuilder {
@@ -148,6 +158,7 @@ impl ConfigBuilder {
             geosite_cn_path: None,
             geoip_cn_path: None,
             custom_group_rules: Vec::new(),
+            region_exclusions: Vec::new(),
             unlock_state: std::collections::HashMap::new(),
             dns_remote_doh: String::new(),
             dns_bootstrap_doh: String::new(),
@@ -156,6 +167,7 @@ impl ConfigBuilder {
             dns_optimistic_cache: true,
             dns_smart_routing_v2: false,
             dns_mode: "fakeip".to_string(),
+            auto_group: true,
         }
     }
 
@@ -198,6 +210,19 @@ impl ConfigBuilder {
     /// 设置 bootstrap 备用直连 DoH（空串回退默认 1.12.12.12）
     pub fn with_bootstrap_backup_doh(mut self, addr: String) -> Self {
         self.dns_bootstrap_backup_doh = addr;
+        self
+    }
+
+    /// 设置被手动删除的地区分组 tag 列表，生成时跳过
+    pub fn with_region_exclusions(mut self, tags: Vec<String>) -> Self {
+        self.region_exclusions = tags;
+        self
+    }
+
+    /// 是否自动生成地区优选组（{region}-auto）——由调用方逐次传入：
+    /// 导入路径用导入弹窗勾选；刷新/切换聚合等非导入路径按现有配置保留
+    pub fn with_auto_group(mut self, auto_group: bool) -> Self {
+        self.auto_group = auto_group;
         self
     }
 
@@ -336,13 +361,32 @@ impl ConfigBuilder {
         final_outbounds.push(json!({ "type": "direct", "tag": "direct", "domain_resolver": "local" }));
         final_outbounds.push(json!({ "type": "block", "tag": "block" }));
 
+/// 构造地区分组的标准出站 tag（如 "HK-auto"）
+pub fn make_region_group_tag(region: &str) -> String {
+    format!("{}-auto", region.trim())
+}
+
         // 2b. Selector "proxy" 主出站
         // region_map 迭代前按 region 名排序，保证生成配置的确定性（HashMap 迭代顺序不稳定）
-        let mut sorted_regions: Vec<String> = region_map.keys().cloned().collect();
+        // 被手动删除的地区组（settings.region_group_exclusions）在此一次性剔除（大小写不敏感匹配）：
+        // proxy 成员、balance 成员、地区组生成本体三处共用过滤后的列表
+        let exclusions_set: std::collections::HashSet<String> = self
+            .region_exclusions
+            .iter()
+            .map(|s| s.trim().to_uppercase())
+            .collect();
+        let mut sorted_regions: Vec<String> = region_map
+            .keys()
+            .cloned()
+            .filter(|r| !exclusions_set.contains(&make_region_group_tag(r).to_uppercase()))
+            .collect();
         sorted_regions.sort();
         let mut proxy_group_list = vec!["auto".to_string(), "balance".to_string()];
-        for region in &sorted_regions {
-            proxy_group_list.push(format!("{}-auto", region));
+        // 地区组仅在开启自动分组时生成（关闭时 proxy 成员只剩 auto/balance/节点）
+        if self.auto_group {
+            for region in &sorted_regions {
+                proxy_group_list.push(make_region_group_tag(region));
+            }
         }
         // 先放入有效真实节点，再追加其它节点（HashSet O(1) 查询）
         proxy_group_list.extend(pool_tags.clone());
@@ -407,7 +451,9 @@ impl ConfigBuilder {
         // 前端 GroupSidebar 对 tag=="balance" 的图标/文案分支不受类型影响。
         let balance_members: Vec<String> = {
             let mut members: Vec<String> = vec!["auto".to_string()];
-            members.extend(sorted_regions.iter().map(|r| format!("{}-auto", r)));
+            if self.auto_group {
+                members.extend(sorted_regions.iter().map(|r| make_region_group_tag(r)));
+            }
             members.extend(pool_tags);
             members
         };
@@ -426,19 +472,24 @@ impl ConfigBuilder {
         // 295 次几乎等于全量）。降级后所有组都只读节点表，探测总量与组数解耦。
         // 选点仍由 AutoSelector 驱动（tag 形如 `US-auto`），语义对用户不变：
         // 「锁定某地区，自动选该地区最快的」。
-        for region in &sorted_regions {
-            let region_tag = format!("{}-auto", region);
-            let members = region_map[region].clone();
-            if members.is_empty() {
-                continue;
+        //
+        // auto_group=false（用户在设置里取消「自动按地区分类」）时整段跳过：
+        // 不生成地区组，proxy/balance 也不引用它们。
+        if self.auto_group {
+            for region in &sorted_regions {
+                let region_tag = make_region_group_tag(region);
+                let members = region_map[region].clone();
+                if members.is_empty() {
+                    continue;
+                }
+                final_outbounds.push(json!({
+                    "type": "selector",
+                    "tag": region_tag,
+                    "outbounds": members.clone(),
+                    "default": members[0],
+                    "interrupt_exist_connections": false
+                }));
             }
-            final_outbounds.push(json!({
-                "type": "selector",
-                "tag": region_tag,
-                "outbounds": members.clone(),
-                "default": members[0],
-                "interrupt_exist_connections": false
-            }));
         }
 
         // 2d-2. 自定义分组（settings.custom_group_rules，前端「自定义区域管理」维护）：
@@ -1993,6 +2044,80 @@ mod tests {
         );
         // 真实节点保留
         assert!(outbound_tags.contains(&"🇭🇰 香港-真实-001"));
+    }
+
+    #[test]
+    fn test_auto_group_disabled_skips_region_groups() {
+        // 关闭自动分组：不生成 {region}-auto 组，proxy/balance 成员也不含它们
+        let outbounds = vec![
+            make_node("🇭🇰 香港-001"),
+            make_node("🇯🇵 日本-001"),
+            make_node("🇺🇸 美国-001"),
+        ];
+        let config = ConfigBuilder::new(outbounds)
+            .with_auto_group(false)
+            .build()
+            .expect("build config 应该成功");
+
+        let outbounds_arr = config["outbounds"].as_array().unwrap();
+        let tags: Vec<&str> = outbounds_arr
+            .iter()
+            .filter_map(|o| o.get("tag").and_then(|t| t.as_str()))
+            .collect();
+        // 没有任何地区组出站
+        assert!(
+            !tags.iter().any(|t| t.ends_with("-auto") && *t != "auto"),
+            "关闭自动分组后不应存在地区组: {:?}",
+            tags
+        );
+        // proxy / balance 成员不含地区组
+        for group_tag in ["proxy", "balance"] {
+            let group = outbounds_arr
+                .iter()
+                .find(|o| o.get("tag").and_then(|t| t.as_str()) == Some(group_tag))
+                .expect("组应存在");
+            let members: Vec<&str> = group["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect();
+            assert!(
+                !members.iter().any(|m| m.ends_with("-auto") && *m != "auto"),
+                "{} 成员不应含地区组: {:?}",
+                group_tag,
+                members
+            );
+        }
+        // 真实节点仍全部在 auto 里
+        let auto = outbounds_arr
+            .iter()
+            .find(|o| o.get("tag").and_then(|t| t.as_str()) == Some("auto"))
+            .expect("auto 组应存在");
+        let auto_members: Vec<&str> = auto["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(auto_members.len(), 3, "auto 应仍含全部节点");
+    }
+
+    #[test]
+    fn test_auto_group_enabled_by_default_generates_region_groups() {
+        // 默认（开启）行为不变：地区组照常生成
+        let outbounds = vec![make_node("🇭🇰 香港-001"), make_node("🇯🇵 日本-001")];
+        let config = ConfigBuilder::new(outbounds)
+            .build()
+            .expect("build config 应该成功");
+        let tags: Vec<&str> = config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o.get("tag").and_then(|t| t.as_str()))
+            .collect();
+        assert!(tags.contains(&"HK-auto"), "默认应生成 HK-auto");
+        assert!(tags.contains(&"JP-auto"), "默认应生成 JP-auto");
     }
 
     #[test]

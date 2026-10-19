@@ -4,21 +4,27 @@ import BaseIcon from "@/components/common/BaseIcon.vue";
  * 自定义区域管理弹窗
  * 作者: TanXiang
  *
- * 包含：规则列表、规则编辑/新增表单、内置区域快捷填充
+ * 包含：规则列表、规则编辑/新增表单、内置区域快捷填充、已删除地区分组恢复
  */
 import { useProxyStore } from "@/stores/proxy.store";
 import { useRegionRules } from "../hooks/useRegionRules";
 import { builtinRegionGroups } from "../utils/builtin-regions";
 import { ref, computed } from "vue";
 import SvgIcon from "@/components/common/SvgIcon.vue";
+import { groupDisplayName } from "@/utils/region";
 
-defineProps<{
+const props = defineProps<{
   visible: boolean;
+  /** 被手动删除的地区分组 tag 列表（可恢复） */
+  excludedGroups?: string[];
 }>();
 
 const emit = defineEmits<{
   close: [];
+  'restore-region': [groupTag: string];
 }>();
+
+const excluded = computed(() => props.excludedGroups ?? []);
 
 /** 匹配方式徽章中文标签 */
 function matchTypeLabel(t: string): string {
@@ -169,7 +175,7 @@ const {
         </div>
 
         <!-- 规则列表 -->
-        <div v-else>
+        <div v-else class="modal-body-area">
           <div v-if="proxyStore.customGroupRules.length === 0" class="empty-rules">
             暂无自定义区域规则，点击下方按钮添加
           </div>
@@ -192,6 +198,20 @@ const {
               </div>
             </div>
           </div>
+
+          <!-- 已删除的地区分组（侧栏删除的，可一键恢复） -->
+          <div v-if="excluded.length > 0" class="excluded-section">
+            <div class="excluded-title">已删除的地区分组（{{ excluded.length }}）</div>
+            <div class="excluded-list">
+              <div v-for="tag in excluded" :key="tag" class="excluded-item">
+                <span class="excluded-name" :title="tag">{{ groupDisplayName(tag) }}</span>
+                <button class="btn-restore" @click="emit('restore-region', tag)" title="恢复生成该地区分组">
+                  恢复
+                </button>
+              </div>
+            </div>
+          </div>
+
           <div class="modal-actions">
             <button class="btn text" @click="emit('close')">关闭</button>
             <button class="btn primary" @click="addNewRule">
@@ -207,14 +227,25 @@ const {
 
 <style scoped>
 .region-modal {
-  width: 460px;
+  width: 480px;
   max-height: 80vh;
-  overflow-y: auto;
+  /* 弹窗整体不滚：标题/底栏固定，仅内容区滚动（旧实现整弹窗滚动，
+     底部按钮与规则卡片挤在一起，2026-10-17 用户反馈） */
+  overflow: hidden;
 }
 
 h3 {
   font-size: var(--text-md);
   font-weight: var(--weight-bold);
+  flex-shrink: 0;
+}
+
+/* 内容区（规则列表 / 编辑表单）：占据剩余空间并独立滚动 */
+.rule-edit-form,
+.modal-body-area {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .empty-rules {
@@ -228,16 +259,14 @@ h3 {
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
-  /* 规则多时限高滚动，防撑高弹窗 */
-  max-height: 45vh;
-  overflow-y: auto;
+  /* 滚动交给 .modal-body-area，这里不再限高（旧 45vh 与底栏叠加导致拥挤） */
 }
 
 .rule-item {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: var(--space-3);
+  padding: 10px var(--space-4);
   background: var(--layer-2);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
@@ -246,7 +275,7 @@ h3 {
 .rule-info {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-3);
   flex: 1;
   min-width: 0;
 }
@@ -277,15 +306,15 @@ h3 {
 
 .rule-actions {
   display: flex;
-  gap: var(--space-1);
+  gap: var(--space-2);
 }
 
 .btn-icon {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   background: transparent;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-xs);
@@ -340,6 +369,74 @@ h3 {
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+/* 底栏按钮行：固定在弹窗底部，与内容区以分隔线隔开 */
+.modal-actions {
+  flex-shrink: 0;
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 10px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+  margin-top: var(--space-2);
+}
+
+/* ==================== 已删除的地区分组（恢复区） ==================== */
+.excluded-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px dashed var(--border-subtle);
+}
+
+.excluded-title {
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+  color: var(--text-tertiary);
+}
+
+.excluded-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.excluded-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px var(--space-3);
+  background: var(--layer-2);
+  border: 1px dashed var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.excluded-name {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.btn-restore {
+  flex-shrink: 0;
+  padding: 3px 10px;
+  font-size: var(--text-xs);
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-normal);
+  background: var(--surface-raised);
+  color: var(--accent-blue);
+  cursor: pointer;
+  transition: all var(--duration-fast) var(--ease-out);
+}
+
+.btn-restore:hover {
+  border-color: var(--accent-blue);
+  background: var(--accent-blue-glow);
 }
 
 .rule-edit-form .form-row {

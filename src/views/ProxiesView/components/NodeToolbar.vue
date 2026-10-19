@@ -10,6 +10,7 @@ import BaseIcon from "@/components/common/BaseIcon.vue";
 import { ref } from "vue";
 import SvgIcon from "@/components/common/SvgIcon.vue";
 import type { NodeSortConfig } from "@/types";
+import { groupDisplayName } from "@/utils/region";
 
 withDefaults(
   defineProps<{
@@ -87,7 +88,7 @@ function closeFilterMenu() {
   <div class="toolbar-row-primary">
     <div class="toolbar-left">
       <div class="group-title-row">
-        <h2 class="group-title">{{ groupTag }}</h2>
+        <h2 class="group-title" :title="groupTag">{{ groupDisplayName(groupTag) }}</h2>
         <span class="nodes-count-pill">
           {{ filteredCount }}
           <span v-if="isFiltering" class="filter-total">/ {{ nodeCount }}</span>

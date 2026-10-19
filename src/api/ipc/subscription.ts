@@ -24,18 +24,29 @@ function subscriptionFetchTimeoutMs(): number {
 /**
  * 导入订阅（URL 方式）- 传入较长的拉取超时时间
  *
- * 注意：Rust 端 `subscription_import` 的 `_auto_group` 参数当前仅保留占位、未实现，
- * 传入值不会影响导入行为（节点自动分组由后端默认策略处理）。前端调用保持参数透传。
+ * autoGroup 为导入弹窗勾选（仅本次导入生效）：后端据此决定当次生成的
+ * config.json 是否带 {region}-auto 地区优选组；设置页同名开关只是这里的
+ * 默认值，不参与后端的其他重建路径。
  */
 export async function importSubscription(
   name: string,
   url: string,
-  /** 后端当前忽略此参数（Rust 侧 `_auto_group` 未实现） */
   autoGroup: boolean = true
 ): Promise<ApiResponse<Subscription>> {
   return invokeWithTimeout<ApiResponse<Subscription>>(
     "subscription_import",
     { name, url, autoGroup },
+    subscriptionFetchTimeoutMs()
+  );
+}
+
+/** 应用「已删除的地区分组」列表：落盘 + 从节点池重建（侧栏删除/区域管理恢复用） */
+export async function applyRegionExclusions(
+  exclusions: string[]
+): Promise<ApiResponse<void>> {
+  return invokeWithTimeout<ApiResponse<void>>(
+    "region_exclusions_apply",
+    { exclusions },
     subscriptionFetchTimeoutMs()
   );
 }
@@ -91,7 +102,7 @@ export async function importContentSubscription(
   content: string,
   sourceType: string,
   filePath?: string,
-  /** 后端当前忽略此参数（Rust 侧 `_auto_group` 未实现） */
+  /** 导入弹窗勾选，仅本次导入生效（同 importSubscription.autoGroup） */
   autoGroup: boolean = true
 ): Promise<ApiResponse<Subscription>> {
   return invokeWithTimeout<ApiResponse<Subscription>>(
@@ -116,6 +127,8 @@ export async function updateSubscriptionMeta(
     userAgent?: string;
     autoUpdateIntervalHours?: number;
     filterRule?: import("@/types").SubscriptionFilterRule;
+    /** 「自动整理地区分组」开关；变更后后端自动从节点池重建 */
+    autoGroup?: boolean;
   }
 ): Promise<ApiResponse<Subscription>> {
   return invokeWithTimeout<ApiResponse<Subscription>>(
@@ -127,6 +140,7 @@ export async function updateSubscriptionMeta(
       userAgent: meta.userAgent,
       autoUpdateIntervalHours: meta.autoUpdateIntervalHours,
       filterRule: meta.filterRule,
+      autoGroup: meta.autoGroup,
     }
   );
 }

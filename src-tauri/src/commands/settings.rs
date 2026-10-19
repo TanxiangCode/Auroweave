@@ -79,6 +79,25 @@ fn default_import_auto_aggregate() -> bool {
 }
 
 fn apply_settings_migrations(settings: &mut AppSettings) {
+    if !settings.migrated_auto_group_v1 {
+        if !settings.auto_group_on_import {
+            // 用户此前显式关闭过「自动整理地区分组」，将存量订阅全部迁移为 auto_group: false
+            let mut subs = crate::commands::subscription::load_subscriptions();
+            let mut changed = false;
+            for sub in &mut subs {
+                if sub.auto_group {
+                    sub.auto_group = false;
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = crate::commands::subscription::save_subscriptions(&subs);
+                log::info!("[settings] 已根据历史 auto_group_on_import=false 迁移存量订阅 auto_group 属性");
+            }
+        }
+        settings.migrated_auto_group_v1 = true;
+    }
+
     let legacy_primary = "https://speed.cloudflare.com/__down?bytes=25000000";
     let legacy_fallback = "https://fast.com";
     if settings.speed_test_url == legacy_primary
@@ -132,6 +151,12 @@ pub struct AppSettings {
     pub performance_mode: bool,
     pub command_palette_hotkey: String,
     pub speed_test_urls: Vec<String>,
+    /// 导入弹窗「自动按地区分类」勾选的默认值（HK/JP/US 等地区优选组）
+    ///
+    /// 仅作为前端导入弹窗的默认勾选，随导入命令逐次传入后端——后端不读
+    /// 此字段重建配置，改动它不会影响既有 config.json 的分组结构
+    /// （2026-10-17：从「全局开关 + 变更即全量重建」降级为纯导入默认项）。
+    #[serde(default = "default_true")]
     pub auto_group_on_import: bool,
     /// 导入新订阅时是否自动加入节点聚合
     ///
@@ -178,6 +203,16 @@ pub struct AppSettings {
     /// ConfigBuilder 生成内核真实策略组（tag = custom-{name}）
     #[serde(default)]
     pub custom_group_rules: Vec<serde_json::Value>,
+
+    /// 被手动删除的地区分组 tag 列表（如 ["US-auto", "JP-auto"]）：
+    /// ConfigBuilder 生成地区组时跳过，重启/刷新后仍生效；
+    /// 自定义区域管理弹窗可恢复
+    #[serde(default)]
+    pub region_group_exclusions: Vec<String>,
+
+    /// 存量订阅地区分组偏好迁移标记
+    #[serde(default = "default_false")]
+    pub migrated_auto_group_v1: bool,
 
     // TUN 进阶选项（sing-box 1.14.0：dns_mode 显式化 + UDP NAT 上限）
     #[serde(default = "default_tun_dns_mode")]
@@ -310,6 +345,8 @@ impl Default for AppSettings {
             dns_smart_routing_v2: false,
             dns_mode: default_dns_mode(),
             custom_group_rules: Vec::new(),
+            region_group_exclusions: Vec::new(),
+            migrated_auto_group_v1: true,
             tun_dns_mode: default_tun_dns_mode(),
             udp_nat_max: default_udp_nat_max(),
 
@@ -1035,7 +1072,29 @@ pub fn update_settings_internal(
         crate::core::clash_api::set_clash_api_port(new_settings.clash_api_port);
     }
 
-    rebuild_config_from_settings(app_handle).map_err(|e| format!("重建内核配置失败: {}", e))?;
+    // 门控判断：若 patch 仅包含系统代理运行时标记、导入默认值、地区排除等独立维护字段，跳过重建内核配置
+    // 根除每 30 秒 proxy_guard 清理引发的无谓磁盘 IO 与全量 config.json 重建循环
+    let needs_core_rebuild = patch.as_object().map_or(true, |obj| {
+        obj.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "sysproxy_applied"
+                    | "sysproxy_backup"
+                    | "auto_group_on_import"
+                    | "region_group_exclusions"
+                    | "load_balance_enabled"
+                    | "load_balance_interval_secs"
+            )
+        })
+    });
+
+    if needs_core_rebuild {
+        rebuild_config_from_settings(app_handle).map_err(|e| format!("重建内核配置失败: {}", e))?;
+    }
+
+    // 注：「自动整理地区分组」(auto_group_on_import) 已降级为导入弹窗的
+    // 默认勾选值，不再在此触发从节点池全量重建——设置页改它只影响之后
+    // 导入弹窗的默认状态，不会改动既有 config.json 的分组结构。
     Ok(())
 }
 

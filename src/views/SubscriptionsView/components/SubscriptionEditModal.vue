@@ -47,6 +47,8 @@ const editName = ref("");
 const editUrl = ref("");
 const editUa = ref("");
 const autoUpdateHours = ref<number>(12);
+// 「自动整理地区分组」：本订阅是否参与地区组生成（重建取活跃订阅并集）
+const editAutoGroup = ref(true);
 
 // 过滤规则
 const excludePattern = ref("");
@@ -78,6 +80,7 @@ watch(
       includePattern.value = sub.filter_rule?.include_pattern || "";
       renamePattern.value = sub.filter_rule?.rename_pattern || "";
       renameReplace.value = sub.filter_rule?.rename_replace || "";
+      editAutoGroup.value = sub.auto_group ?? true;
       activeTab.value = "general";
     }
   },
@@ -117,6 +120,7 @@ async function handleSave() {
       filterRule: (filterRule.exclude_pattern || filterRule.include_pattern || filterRule.rename_pattern)
         ? filterRule
         : undefined,
+      autoGroup: editAutoGroup.value,
     });
 
     if (res.success) {
@@ -250,6 +254,21 @@ async function handleSave() {
                   >
                     每 24 小时
                   </button>
+                </div>
+              </div>
+
+              <!-- 自动整理地区分组 -->
+              <div class="form-group">
+                <div class="label-with-hint">
+                  <label>自动整理地区分组</label>
+                  <span class="sub-hint">与导入弹窗同名勾选同义</span>
+                </div>
+                <div class="auto-group-row">
+                  <input type="checkbox" v-model="editAutoGroup" class="switch" />
+                  <span class="field-hint">
+                    本订阅参与时，导入订阅时自动识别 HK/JP/US 等地区并生成对应的自动优选组；
+                    多个活跃订阅任一开启即生成。保存后立即重建配置。
+                  </span>
                 </div>
               </div>
             </template>
@@ -550,6 +569,21 @@ async function handleSave() {
   border-color: color-mix(in srgb, var(--accent-cyan-vivid) 30%, transparent);
   color: var(--accent-cyan-vivid);
   font-weight: 600;
+}
+
+.auto-group-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.auto-group-row .switch {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.auto-group-row .field-hint {
+  line-height: 1.5;
 }
 
 .modal-footer {

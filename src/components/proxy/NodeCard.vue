@@ -15,7 +15,7 @@
     <div class="node-main-info">
       <div class="node-badge-title">
         <span class="protocol-badge" :title="nodeType">{{ getProtocolBadge(nodeType) }}</span>
-        <span class="node-title" :title="nodeTag">{{ nodeTag }}</span>
+        <span class="node-title" :title="nodeTag">{{ displayTag }}</span>
       </div>
 
       <!-- 选择指示器 -->
@@ -129,6 +129,8 @@ import BaseIcon from "@/components/common/BaseIcon.vue";
 import SvgIcon from "@/components/common/SvgIcon.vue";
 // 测速结果为字节/秒（字段名 download_bps 为历史误称），按 1024 进制 KB/s 展示
 import { formatThroughputCompact } from "@/utils/format";
+// 地区组/系统组 tag → 中文友好名（"US-auto" → "美国 · 自动优选"；普通节点原样）
+import { groupDisplayName } from "@/utils/region";
 
 const props = withDefaults(
   defineProps<{
@@ -157,6 +159,9 @@ const emit = defineEmits<{
   (e: "toggle-pin", tag: string): void;
   (e: "check-unlock", tag: string): void;
 }>();
+
+/** 展示名：地区组显示中文，普通节点/自定义组原样返回 */
+const displayTag = computed(() => groupDisplayName(props.nodeTag));
 
 function onCardClick() {
   if (props.isSelectable) {

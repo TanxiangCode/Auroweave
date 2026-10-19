@@ -498,7 +498,24 @@ pub async fn ruleset_get_status() -> ApiResponse<RuleSetStatus> {
     })
 }
 
+/// 地区分组生成开关：所有**活跃**订阅 `auto_group` 的并集（任一开启即生成）
+///
+/// 单一真相源——导入/属性修改/刷新/切换聚合后的重建全部用它，避免
+/// 「设置全局开关」与「读既有配置」两套语义打架。无活跃订阅时返回 true
+/// （空池本就不会触发构建，仅作防御性兑底）。
+fn effective_auto_group() -> bool {
+    load_subscriptions()
+        .iter()
+        .filter(|s| s.is_active)
+        .any(|s| s.auto_group)
+}
+
 /// 内部核心函数：根据 outbounds 生成 config.json 并热重载/拉起 sing-box
+///
+/// `auto_group`：本次生成是否带 {region}-auto 地区优选组。由调用方决定——
+/// 导入路径传导入弹窗的勾选（设置仅是其默认值）；刷新/切换聚合/自定义组
+/// 等非导入路径传 [`current_config_has_region_groups`]（保留现有结构，
+/// 不读设置——否则 auto_group_on_import 又变回全局开关）。
 async fn build_and_apply_config(
     app_handle: &AppHandle,
     outbounds: Vec<crate::core::parser::ParsedOutbound>,
@@ -552,6 +569,8 @@ async fn build_and_apply_config(
         .with_local_rule_sets(geosite_cn_path, geoip_cn_path)
         .with_custom_groups(settings.custom_group_rules.clone())
         .with_unlock_state(unlock_state)
+        .with_auto_group(effective_auto_group())
+        .with_region_exclusions(settings.region_group_exclusions.clone())
         .with_dns(
             settings.dns_remote_doh.clone(),
             settings.dns_timeout_secs,
@@ -812,6 +831,55 @@ pub async fn subscription_import(
     }
 
     Ok(ApiResponse::ok(final_sub))
+}
+
+/// 从当前聚合节点池全量重建 config.json（供订阅属性变更等触发结构重生用）
+///
+/// 与 `rebuild_config_from_settings` 的区别：后者只把设置覆写到**既有**
+/// config.json（端口/DNS/TUN），不重建分组结构；auto_group 并集等影响
+/// ConfigBuilder **生成结构**的字段变更必须走本函数从订阅池重新生成。
+/// 无聚合节点时静默跳过（不视为错误）。
+pub(crate) async fn rebuild_pool_config(app_handle: &AppHandle) -> Result<(), AppError> {
+    let aggregated = match collect_active_outbounds() {
+        Ok(nodes) => nodes,
+        Err(e) => {
+            log::info!("[subscription] 无聚合节点可用，跳过结构重建: {}", e);
+            return Ok(());
+        }
+    };
+    if aggregated.is_empty() {
+        log::info!("[subscription] 无聚合节点可用，跳过结构重建");
+        return Ok(());
+    }
+    let sm = app_handle
+        .state::<Arc<SidecarManager>>()
+        .inner()
+        .clone();
+    build_and_apply_config(app_handle, aggregated, &sm).await?;
+    Ok(())
+}
+
+/// 应用「已删除的地区分组」列表：落盘 settings + 从节点池重建配置
+///
+/// 前端侧栏删除地区组 / 自定义区域管理恢复时调用。单一命令保证
+/// 「写入排除列表」与「结构重建」原子（旧模式前端异步写 settings 与
+/// 重建存在竞态，组不出现）。
+#[tauri::command]
+pub async fn region_exclusions_apply(
+    app_handle: AppHandle,
+    exclusions: Vec<String>,
+) -> ApiResponse<()> {
+    if let Err(e) = crate::commands::settings::update_settings_internal(
+        &app_handle,
+        serde_json::json!({ "region_group_exclusions": exclusions }),
+    ) {
+        return ApiResponse::err(format!("保存地区分组排除列表失败: {}", e), 500);
+    }
+    log::info!("[subscription] 地区分组排除列表已更新（{} 项），从节点池重建", exclusions.len());
+    if let Err(e) = rebuild_pool_config(&app_handle).await {
+        return ApiResponse::err(format!("重建配置失败: {}", e), 500);
+    }
+    ApiResponse::ok(())
 }
 
 /// 获取所有已保存订阅（从 subscriptions.json 读取）
@@ -1478,18 +1546,22 @@ pub async fn subscription_inspect(
 /// 修改订阅基础属性（别名、URL、自定义 UA、自动更新周期）
 #[tauri::command]
 pub async fn subscription_update_meta(
+    app_handle: AppHandle,
     id: String,
     name: Option<String>,
     url: Option<String>,
     user_agent: Option<String>,
     auto_update_interval_hours: Option<u32>,
     filter_rule: Option<SubscriptionFilterRule>,
+    // 「自动整理地区分组」开关：None = 未携带不改；变更后触发节点池重建
+    auto_group: Option<bool>,
 ) -> ApiResponse<Subscription> {
     if let Err(e) = validate_subscription_id(&id) {
         return ApiResponse::err(e, 400);
     }
     let mut all_subs = load_subscriptions();
     let mut updated_sub = None;
+    let mut auto_group_changed = false;
 
     if let Some(s) = all_subs.iter_mut().find(|s| s.id == id) {
         if let Some(n) = name {
@@ -1508,12 +1580,33 @@ pub async fn subscription_update_meta(
         if filter_rule.is_some() {
             s.filter_rule = filter_rule;
         }
+        if let Some(ag) = auto_group {
+            if s.auto_group != ag {
+                s.auto_group = ag;
+                auto_group_changed = true;
+            }
+        }
         updated_sub = Some(s.clone());
     }
 
     if let Some(sub) = updated_sub {
         if let Err(e) = save_subscriptions(&all_subs) {
             return ApiResponse::err(format!("保存订阅属性失败: {}", e), 500);
+        }
+        // 地区分组开关变化 → 从节点池后台异步重建（并集语义，见 effective_auto_group）。
+        // 避免阻塞保存弹窗与前端交互（耗时 2~4s）。
+        if auto_group_changed {
+            log::info!(
+                "[subscription] 订阅 {} 自动整理地区分组变更为 {}，从节点池异步重建",
+                sub.name,
+                sub.auto_group
+            );
+            let handle = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = rebuild_pool_config(&handle).await {
+                    log::warn!("[subscription] 属性变更后异步重建配置失败: {}", e);
+                }
+            });
         }
         ApiResponse::ok(sub)
     } else {

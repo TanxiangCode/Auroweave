@@ -10,7 +10,10 @@ import { onMounted, onActivated, onDeactivated, ref, computed } from "vue";
 import { useProxyStore } from "@/stores/proxy.store";
 import { useSpeedtestStore } from "@/stores/speedtest.store";
 import { useUnlockStore } from "@/stores/unlock.store";
+import { useSettingsStore } from "@/stores/settings.store";
 import { useToast } from "@/composables/useToast";
+import { applyRegionExclusions } from "@/api/ipc/subscription";
+import ConfirmDialog from "@/components/common/ConfirmDialog.vue";
 import SvgIcon from "@/components/common/SvgIcon.vue";
 import BatchTaskDock from "@/components/speedtest/BatchTaskDock.vue";
 
@@ -29,11 +32,13 @@ import { useNodeFilter } from "./hooks/useNodeFilter";
 import { useSpeedtestActions } from "./hooks/useSpeedtestActions";
 import { useUnlockActions } from "./hooks/useUnlockActions";
 import { useRegionRules } from "./hooks/useRegionRules";
+import { groupDisplayName } from "@/utils/region";
 
 // Store 实例（用于模板直接读取批量测速进度等全局状态）
 const proxyStore = useProxyStore();
 const speedtestStore = useSpeedtestStore();
 const unlockStore = useUnlockStore();
+const settingsStore = useSettingsStore();
 const toast = useToast();
 
 // ==================== Hook 初始化 ====================
@@ -76,6 +81,50 @@ const {
   closeRegionModal,
   editRuleByTag,
 } = useRegionRules();
+
+// ==================== 地区分组手动删除 ====================
+/** 待删除的地区组 tag（确认弹窗用）；确认后写入排除列表并触发重建 */
+const pendingRegionDelete = ref<string>("");
+
+function requestRegionDelete(tag: string) {
+  pendingRegionDelete.value = tag;
+}
+
+async function confirmRegionDelete() {
+  const tag = pendingRegionDelete.value;
+  pendingRegionDelete.value = "";
+  if (!tag) return;
+  const cur = settingsStore.settings.region_group_exclusions ?? [];
+  if (cur.includes(tag)) return;
+  const res = await applyRegionExclusions([...cur, tag]);
+  if (res.success) {
+    settingsStore.settings.region_group_exclusions = [...cur, tag];
+    toast.success("地区分组已删除", "配置已重建，可在自定义区域管理中恢复");
+    if (selectedGroupTag.value === tag) {
+      selectedGroupTag.value = "proxy";
+    }
+    await proxyStore.fetchGroups();
+    if (selectedGroupTag.value === "proxy") {
+      await proxyStore.fetchGroupNodes("proxy");
+    }
+  } else {
+    toast.error("删除失败", res.error || "未知异常");
+  }
+}
+
+/** 恢复被删除的地区分组（自定义区域管理弹窗内触发） */
+async function restoreRegionGroup(tag: string) {
+  const cur = settingsStore.settings.region_group_exclusions ?? [];
+  const next = cur.filter((t) => t !== tag);
+  const res = await applyRegionExclusions(next);
+  if (res.success) {
+    settingsStore.settings.region_group_exclusions = next;
+    toast.success("地区分组已恢复", "配置已重建");
+    await proxyStore.fetchGroups();
+  } else {
+    toast.error("恢复失败", res.error || "未知异常");
+  }
+}
 
 /** 含 unlock 匹配的规则名集合（GroupSidebar 时效提示用） */
 const unlockRuleNames = computed(() =>
@@ -252,6 +301,7 @@ onDeactivated(() => {
         @edit-group="openGroupEdit"
         @manage-regions="openRegionModal"
         @edit-rule="editRuleByTag"
+        @delete-region="requestRegionDelete"
       />
 
       <!-- 右栏：节点内容区 -->
@@ -351,7 +401,20 @@ onDeactivated(() => {
 
     <RegionManageModal
       :visible="showRegionModal"
+      :excluded-groups="settingsStore.settings.region_group_exclusions ?? []"
       @close="closeRegionModal"
+      @restore-region="restoreRegionGroup"
+    />
+
+    <!-- 删除地区分组确认 -->
+    <ConfirmDialog
+      :visible="!!pendingRegionDelete"
+      title="删除地区分组"
+      :message="`确定删除地区分组「${groupDisplayName(pendingRegionDelete)}」吗？重建后该组不再生成，可在自定义区域管理中恢复。`"
+      confirm-text="删除"
+      level="danger"
+      @confirm="confirmRegionDelete"
+      @cancel="pendingRegionDelete = ''"
     />
   </div>
 </template>

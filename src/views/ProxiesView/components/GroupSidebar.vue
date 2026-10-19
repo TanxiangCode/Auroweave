@@ -10,6 +10,8 @@ import { ref, computed } from "vue";
 import SvgIcon from "@/components/common/SvgIcon.vue";
 import type { ProxyGroup } from "@/types";
 import { useProxyStore } from "@/stores/proxy.store";
+import { useSettingsStore } from "@/stores/settings.store";
+import { regionName as regionDisplayName, groupDisplayName } from "@/utils/region";
 
 const props = defineProps<{
   /** 系统分组列表 */
@@ -35,11 +37,13 @@ const emit = defineEmits<{
   'edit-group': [groupTag: string];
   'manage-regions': [];
   'edit-rule': [groupTag: string];
+  'delete-region': [groupTag: string];
 }>();;
 
 const groupSearch = ref("");
 
 const proxyStore = useProxyStore();
+const settingsStore = useSettingsStore();
 const pipelineStatus = computed(() => proxyStore.pipelineStatus);
 
 /** 自动优选诊断徽标文案（候选池规模 + 守卫观测） */
@@ -152,6 +156,10 @@ function getGroupTypeLabel(tag: string, type: string): string {
   if (type === "urltest") return "URLTest";
   return type.toUpperCase();
 }
+/** 地区组代码 → 中文名（"AE-auto" 显示为"阿联酋"而非裸 tag，见 utils/region） */
+function regionName(code: string): string {
+  return regionDisplayName(code);
+}
 </script>
 
 <template>
@@ -215,7 +223,7 @@ function getGroupTypeLabel(tag: string, type: string): string {
             <div class="group-header-info">
               <div class="group-name-wrapper">
                 <BaseIcon :name="getGroupIcon(group.tag, group.type)" :size="15" class="group-type-icon" />
-                <span class="group-name" :title="group.tag">{{ group.tag }}</span>
+                <span class="group-name" :title="group.tag">{{ groupDisplayName(group.tag) }}</span>
                 <span v-if="routingGroupTags.has(group.tag)" class="route-pulse-dot" title="当前活跃出口链路成员"></span>
               </div>
               <span class="group-type-badge" :class="group.tag">{{ getGroupTypeLabel(group.tag, group.type) }}</span>
@@ -266,8 +274,9 @@ function getGroupTypeLabel(tag: string, type: string): string {
       </div>
     </div>
 
-    <!-- 地区与自定义分组 -->
-    <div class="group-section">
+    <!-- 地区与自定义分组（auto_group 关闭/无地区组时整段隐藏，
+         管理入口由「自定义分组」右上 + 提供） -->
+    <div v-if="filteredRegionGroups.length > 0" class="group-section">
       <div class="section-title-row">
         <span class="section-title">
           <SvgIcon name="globe" :size="11" class="icon-gap" />
@@ -298,7 +307,7 @@ function getGroupTypeLabel(tag: string, type: string): string {
             <div class="group-header-info">
               <div class="group-name-wrapper">
                 <span class="region-code-badge" :style="{ background: badge.bg, color: badge.color }">{{ badge.code }}</span>
-                <span class="group-name" :title="group.tag">{{ group.tag }}</span>
+                <span class="group-name" :title="group.tag">{{ regionName(badge.code) }}</span>
                 <span v-if="routingGroupTags.has(group.tag)" class="route-pulse-dot" title="当前活跃出口链路成员"></span>
               </div>
               <span class="group-type-badge region">AUTO</span>
@@ -324,6 +333,14 @@ function getGroupTypeLabel(tag: string, type: string): string {
             title="配置测速参数"
           >
             <SvgIcon name="edit" :size="11" />
+          </button>
+
+          <button
+            class="btn-group-delete"
+            @click.stop="emit('delete-region', group.tag)"
+            title="删除该地区分组（重建后不再生成，可在自定义区域管理中恢复）"
+          >
+            <SvgIcon name="trash" :size="11" />
           </button>
         </div>
       </div>
@@ -591,6 +608,8 @@ function getGroupTypeLabel(tag: string, type: string): string {
   color: var(--text-secondary);
   cursor: pointer;
   text-align: left;
+  position: relative;
+  overflow: hidden;
   transition: all var(--duration-fast) cubic-bezier(0.16, 1, 0.3, 1);
 }
 
@@ -607,8 +626,17 @@ function getGroupTypeLabel(tag: string, type: string): string {
   box-shadow: 0 0 10px rgba(79, 140, 255, 0.15);
 }
 
-.group-card-item.in-route {
-  border-color: color-mix(in srgb, var(--accent-green) 40%, transparent);
+.group-card-item.in-route::before {
+  /* 活跃链路左侧边缘垂直指示条：以 Accent Rail 表达 Active 状态，与整卡边框选中态正交，杜绝多选混淆 */
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 3px;
+  border-radius: 0 2px 2px 0;
+  background: var(--accent-green);
+  box-shadow: 0 0 6px var(--accent-green);
 }
 
 .group-card-item.in-route.active {
@@ -779,6 +807,36 @@ function getGroupTypeLabel(tag: string, type: string): string {
 
 .group-item-wrapper:hover .btn-group-config {
   opacity: 1;
+}
+
+/* 地区分组删除按钮：与配置按钮并排，悬停显红提示破坏性 */
+.btn-group-delete {
+  position: absolute;
+  right: 30px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 20px;
+  height: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--layer-3);
+  border: 1px solid var(--border-normal);
+  border-radius: var(--radius-xs);
+  color: var(--text-tertiary);
+  cursor: pointer;
+  opacity: 0;
+  transition: all var(--duration-fast);
+}
+
+.group-item-wrapper:hover .btn-group-delete {
+  opacity: 1;
+}
+
+.btn-group-delete:hover {
+  color: var(--accent-red, #ff453a);
+  border-color: var(--accent-red, #ff453a);
+  background: var(--accent-red-glow, rgba(255, 69, 58, 0.1));
 }
 
 .btn-group-config:hover {

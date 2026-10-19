@@ -138,6 +138,7 @@ pub fn run() {
             commands::subscription::subscription_import,
             commands::subscription::subscription_import_content,
             commands::subscription::subscription_update_meta,
+            commands::subscription::region_exclusions_apply,
             commands::subscription::subscription_get_all,
 
             commands::subscription::subscription_delete,
