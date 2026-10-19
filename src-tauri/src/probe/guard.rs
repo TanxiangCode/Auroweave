@@ -252,6 +252,8 @@ pub struct ActiveHealthGuard {
     /// 「无健康候选」告警去重：全池皆坏时每秒一条 error 日志纯属刷屏，
     /// 只在状态变化（进入/离开该状态）时记录
     no_candidate_logged: AtomicBool,
+    /// 故障转移切换监听器（供负载均衡等组件协同感知）
+    switch_listener: std::sync::RwLock<Option<Arc<dyn Fn(&str, &str) + Send + Sync>>>,
 }
 
 impl ActiveHealthGuard {
@@ -274,7 +276,17 @@ impl ActiveHealthGuard {
             last_path: RwLock::new(None),
             stopped: AtomicBool::new(false),
             no_candidate_logged: AtomicBool::new(false),
+            switch_listener: std::sync::RwLock::new(None),
         }
+    }
+
+    /// 注册故障转移切换监听器（如与负载均衡管理器协同感知）
+    pub fn set_switch_listener<F>(&self, listener: F)
+    where
+        F: Fn(&str, &str) + Send + Sync + 'static,
+    {
+        let mut l = self.switch_listener.write().unwrap_or_else(|e| e.into_inner());
+        *l = Some(Arc::new(listener));
     }
 
     /// 自适应超时推导器（供测试与调参查看）
@@ -354,9 +366,19 @@ impl ActiveHealthGuard {
             .adaptive
             .timeout_ms_for_with(node_snapshot.as_ref(), samples.as_deref());
         let now = now_ms();
+        // 墙钟余量：分级自适应偏置
+        // 稳态（fails == 0）：给足建连与握手余量 (timeout/2).clamp(500, 1500)，避免晚高峰抖动误杀
+        // 疑似失效（fails >= 1）：进入二次确认，切线收紧至 timeout.saturating_add(500).min(3000)，加速黑洞超时快速裁决（总确认耗时压缩到 7~8s 内）
+        let consecutive = self.fails.load(Ordering::Relaxed);
+        let kernel_cut = if consecutive == 0 {
+            let margin = (timeout / 2).clamp(500, 1500);
+            timeout.saturating_add(margin)
+        } else {
+            timeout.saturating_add(500).min(3000)
+        };
         match self
             .client
-            .get_node_delay_typed(&current, &self.cfg.url, timeout)
+            .get_node_delay_typed(&current, &self.cfg.url, kernel_cut)
             .await
         {
             Ok(rtt) => {
@@ -478,24 +500,35 @@ impl ActiveHealthGuard {
             };
         }
 
-        // 4b. 宿主组是地区组：优先组内健康成员（尊重用户的地区选择）
-        if let Some(members) = self.client.get_group_members(&host).await {
-            let best = {
-                let t = self.table.read().await;
-                t.best_of(&members, now_ms(), fresh_ms)
-            };
-            if let Some((to, _)) = best {
-                if to != from {
-                    match self.client.select_node(&host, &to).await {
-                        Ok(()) => {
-                            log::warn!(
-                                "[guard] 故障转移（地区组 {}）: {} -> {}（{}）",
-                                host, from, to, reason
-                            );
-                            return GuardOutcome::Failover { from, to };
-                        }
-                        Err(e) => {
-                            log::warn!("[guard] 地区组 {} 切换到 {} 失败: {}", host, to, e);
+        // 4b. 宿主组是地区组/子组（非顶层根组）：优先组内健康成员（尊重用户的地区选择）
+        if host != self.cfg.root_group {
+            if let Some(members) = self.client.get_group_members(&host).await {
+                let best = {
+                    let t = self.table.read().await;
+                    // 无新鲜健康成员时紧急回退：当前叶子已确认失效，困守=断网，
+                    // 不如试陈旧成功/未探测成员（见 table::emergency_candidate）
+                    t.best_of(&members, now_ms(), fresh_ms).or_else(|| {
+                        t.emergency_candidate(&members, now_ms(), fresh_ms * 10)
+                            .map(|tag| (tag, 0))
+                    })
+                };
+                if let Some((to, _)) = best {
+                    if to != from {
+                        match self.client.select_node(&host, &to).await {
+                            Ok(()) => {
+                                log::warn!(
+                                    "[guard] 故障转移（子组 {}）: {} -> {}（{}）",
+                                    host, from, to, reason
+                                );
+                                // 协同通知：向负载均衡等监听器广播组内切换事件
+                                if let Some(ref cb) = *self.switch_listener.read().unwrap_or_else(|e| e.into_inner()) {
+                                    cb(&host, &to);
+                                }
+                                return GuardOutcome::Failover { from, to };
+                            }
+                            Err(e) => {
+                                log::warn!("[guard] 子组 {} 切换到 {} 失败: {}", host, to, e);
+                            }
                         }
                     }
                 }
@@ -687,14 +720,19 @@ mod tests {
 
     #[tokio::test]
     async fn run_once_without_kernel_is_skipped() {
-        // 内核不可达时必须跳过而非 panic/误切换
+        // 内核不可达时必须跳过而非 panic/误切换。
+        // 必须注入指向封闭端口的客户端：默认客户端连 127.0.0.1:9090，
+        // 开发机上跑着真实应用实例时会探到真节点（测试环境污染）。
         let table = Arc::new(RwLock::new(ProbeTable::new()));
         let sel = Arc::new(AutoSelector::new(
             super::super::selector::SelectorConfig::default(),
             table.clone(),
         ));
-        let g = ActiveHealthGuard::new(HealthGuardConfig::default(), table, sel);
-        // 未 refresh 的表 + 指向默认端口的内核 → 取不到选择 → Skipped
+        let g = ActiveHealthGuard::new(HealthGuardConfig::default(), table, sel)
+            .with_client(Arc::new(ClashApiClient::new(Some(
+                "http://127.0.0.1:1".to_string(),
+            ))));
+        // 未 refresh 的表 + 封闭端口 → 取不到选择 → Skipped
         let out = g.run_once().await;
         assert!(
             matches!(out, GuardOutcome::Skipped | GuardOutcome::Suspect { .. }),

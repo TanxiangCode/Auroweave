@@ -810,6 +810,73 @@ impl ProbeTable {
         (healthy, self.nodes.len())
     }
 
+    /// 新鲜成功成员列表（保持传入顺序，负载均衡轮换用）
+    ///
+    /// 判据与 [`NodeProbe::effective_rtt_stable`] 一致（窗口内有成功记录），
+    /// 另排除「最近一次探测失败」的成员——它们已知死亡，轮换过去只是再死一次
+    /// （与 emergency_candidate 的排除语义对齐）。
+    pub fn fresh_success_members(&self, members: &[String], now: i64, max_age_ms: i64) -> Vec<String> {
+        members
+            .iter()
+            .filter(|tag| {
+                self.nodes
+                    .get(*tag)
+                    .map(|n| n.effective_rtt_stable(now, max_age_ms).is_some() && !n.last_probe_failed())
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// 紧急候选：当前节点已确认失效、且没有任何新鲜健康节点时的退路
+    ///
+    /// 语义：**困守一个已确认死亡的节点 = 100% 断网；尝试一个陈旧/未知节点
+    /// 至少有概率恢复**。因此这里故意放宽「新鲜」要求，分两级：
+    /// 1. **陈旧成功**：`stale_ms` 窗口内成功过、且最近一次探测未失败的成员
+    ///    中取最快（曾可用，最可能恢复）；
+    /// 2. **从未探测**：表中没有任何探测记录的成员（未知好过已知死亡）。
+    ///
+    /// 最近一次探测失败（已知死亡）的节点两级都不返回——切过去只是再死一次。
+    /// 调用方（守卫/选点器）仅在 `current_failed` 时使用；应急切换不受驻留期
+    /// 与增益阈值约束（见 `selector::decide` 的 emergency 分支）。
+    ///
+    /// `stale_ms` 建议取 `fresh_ms * 10`（与 `restore_from` 的历史宽限同量级）。
+    pub fn emergency_candidate(
+        &self,
+        members: &[String],
+        now: i64,
+        stale_ms: i64,
+    ) -> Option<String> {
+        // 第一级：陈旧成功（快者优先；同速按 tag 字典序保证可复现）
+        let stale_best = members
+            .iter()
+            .filter_map(|tag| {
+                let n = self.nodes.get(tag)?;
+                if n.last_probe_failed() {
+                    return None;
+                }
+                let ok_at = n.last_ok_at?;
+                if now - ok_at > stale_ms {
+                    return None;
+                }
+                n.rtt_ms.map(|rtt| (tag.clone(), rtt))
+            })
+            .min_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+            .map(|(tag, _)| tag);
+        if stale_best.is_some() {
+            return stale_best;
+        }
+        // 第二级：从未探测过的成员（按成员顺序取第一个，稳定可复现）
+        members.iter().find(|tag| {
+            self.nodes
+                .get(tag.as_str())
+                .map(|n| {
+                    n.rtt_ms.is_none() && n.last_ok_at.is_none() && !n.last_probe_failed()
+                })
+                .unwrap_or(false)
+        }).cloned()
+    }
+
     /// 从持久化记录回填历史（启动时调用）
     ///
     /// 与 `reset_to` 的分工：先 `reset_to` 建立当前节点集，再 `restore_from`
@@ -866,6 +933,75 @@ mod tests {
 
     fn tags(n: usize) -> Vec<String> {
         (0..n).map(|i| format!("node-{i:03}")).collect()
+    }
+
+    // ---- 紧急候选（2026-10-16：困守死节点 = 100% 断网）----
+
+    #[test]
+    fn emergency_candidate_prefers_stale_success_over_unprobed() {
+        // 陈旧成功（宽限窗口内）优先于从未探测——曾可用的最可能恢复
+        let mut t = ProbeTable::new();
+        let members = vec!["A".to_string(), "B".to_string(), "C".to_string()];
+        t.reset_to(&members, NOW);
+        // A：10 分钟前成功（stale_ms=20min 宽限内）
+        t.get_mut("A").unwrap().record_success(800, NOW - 600_000);
+        // C：从未探测
+        let stale_ms = 1_200_000;
+        assert_eq!(
+            t.emergency_candidate(&members, NOW, stale_ms).as_deref(),
+            Some("A")
+        );
+    }
+
+    #[test]
+    fn emergency_candidate_excludes_known_dead_nodes() {
+        // 最近一次探测失败的节点两级都不得返回——切过去只是再死一次
+        let mut t = ProbeTable::new();
+        let members = vec!["A".to_string(), "B".to_string()];
+        t.reset_to(&members, NOW);
+        t.get_mut("A").unwrap().record_success(100, NOW - 600_000);
+        t.get_mut("A").unwrap().record_failure(FailureClass::Timeout, NOW - 60_000);
+        // B：从未探测 → 唯一可试的候选
+        assert_eq!(
+            t.emergency_candidate(&members, NOW, 1_200_000).as_deref(),
+            Some("B")
+        );
+    }
+
+    #[test]
+    fn emergency_candidate_falls_back_to_first_unprobed() {
+        // 陈旧成功全部失败后 → 按成员顺序取第一个从未探测的（稳定可复现）
+        let mut t = ProbeTable::new();
+        let members = vec!["A".to_string(), "B".to_string(), "C".to_string()];
+        t.reset_to(&members, NOW);
+        t.get_mut("A").unwrap().record_success(500, NOW - 600_000);
+        t.get_mut("A").unwrap().record_failure(FailureClass::Timeout, NOW);
+        assert_eq!(
+            t.emergency_candidate(&members, NOW, 1_200_000).as_deref(),
+            Some("B"),
+            "A 已死，应退到从未探测的 B"
+        );
+    }
+
+    #[test]
+    fn emergency_candidate_none_when_all_dead() {
+        // 全池皆死：无候选可试，返回 None（调用方保持当前并告警）
+        let mut t = ProbeTable::new();
+        let members = vec!["A".to_string(), "B".to_string()];
+        t.reset_to(&members, NOW);
+        t.get_mut("A").unwrap().record_failure(FailureClass::Timeout, NOW);
+        t.get_mut("B").unwrap().record_failure(FailureClass::Unreachable, NOW);
+        assert!(t.emergency_candidate(&members, NOW, 1_200_000).is_none());
+    }
+
+    #[test]
+    fn emergency_candidate_ignores_stale_beyond_window() {
+        // 超出宽限窗口的陈旧成功视为无效（数据太旧，节点可能已更换）
+        let mut t = ProbeTable::new();
+        let members = vec!["A".to_string()];
+        t.reset_to(&members, NOW);
+        t.get_mut("A").unwrap().record_success(500, NOW - 3_600_000); // 1 小时前
+        assert!(t.emergency_candidate(&members, NOW, 1_200_000).is_none());
     }
 
     #[test]

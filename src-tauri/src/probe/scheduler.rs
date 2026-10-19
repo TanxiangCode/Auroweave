@@ -53,13 +53,20 @@ pub struct ProbeConfig {
 impl Default for ProbeConfig {
     fn default() -> Self {
         Self {
-            timeout_ms: 5000,
+            // 8000ms：实测 SKYLUMO 订阅首包 0.6~6s（2026-10-16），5000ms
+            // 会把大量慢但可用的节点判死 → 退避拉长 → 候选池持续饥饿
+            // （表现为"候选 10/57"常年不动、故障转移"无健康候选"）。
+            timeout_ms: 8000,
             concurrency: 64,
             max_per_round: 64,
             tick_ms: 1000,
             url: "http://www.gstatic.com/generate_204".to_string(),
             fresh_ms: 120_000,
-            standby_interval_ms: 300_000,
+            // 120s：与 fresh_ms 对齐——探测间隔 > 新鲜度窗口时，任何时刻
+            // 只有约 40% 的健康节点有新鲜数据，候选池慢性饥饿。120s 下
+            // 每个成功探测过的节点始终新鲜，池子规模反映真实健康度。
+            // 370 节点 = 3.1 次/秒，对独立探测面仍属细流。
+            standby_interval_ms: 120_000,
         }
     }
 }
@@ -93,6 +100,8 @@ pub struct ProbeScheduler {
     core: Arc<TestCoreManager>,
     /// tag → 专属端口（与 test-core 配置生成顺序一致）
     port_of: Arc<RwLock<HashMap<String, u16>>>,
+    /// 最近一次 refresh 的节点集（自愈重启时重建常驻内核用）
+    last_nodes: Arc<RwLock<Option<Vec<ParsedOutbound>>>>,
     /// 选点器：`auto` 改 selector 后的决策方（可为空——内核不可用时跳过）
     selector: Arc<tokio::sync::Mutex<Option<Arc<super::selector::AutoSelector>>>>,
     /// 上一次 pin 的内核当前选择：仅当选择**变化**时才 pin_active（立即探测），
@@ -111,6 +120,7 @@ impl ProbeScheduler {
             table: Arc::new(RwLock::new(ProbeTable::new())),
             core: Arc::new(TestCoreManager::new()),
             port_of: Arc::new(RwLock::new(HashMap::new())),
+            last_nodes: Arc::new(RwLock::new(None)),
             selector: Arc::new(tokio::sync::Mutex::new(None)),
             prev_pinned: tokio::sync::Mutex::new(None),
             loop_started: Arc::new(AtomicBool::new(false)),
@@ -228,11 +238,14 @@ impl ProbeScheduler {
 
         let tags: Vec<String> = nodes.iter().map(|n| n.tag.clone()).collect();
 
-        // 常驻内核（未变化则复用，零重启）。失败时表/端口映射保持原状，
-        // 下次 refresh 重试即可，不会污染既有探测状态。
+        // 常驻内核（未变化则复用，零重启）。必须先拉起成功再更新 last_nodes 和表状态，
+        // 避免拉起失败导致 last_nodes 与底层端口映射不一致产生分裂状态 (Split-brain)
         self.core
             .ensure_running(&nodes, PROBE_PLANE_PORT_BASE)
             .await?;
+
+        // 成功就绪后再持久化节点快照
+        *self.last_nodes.write().await = Some(nodes.clone());
 
         {
             let mut t = self.table.write().await;
@@ -278,6 +291,19 @@ impl ProbeScheduler {
         Ok(())
     }
 
+    /// 活跃节点为空或关闭探测时清空调度状态并停止常驻内核（防止下线订阅回魂）
+    pub async fn clear(&self) {
+        *self.last_nodes.write().await = None;
+        *self.port_of.write().await = HashMap::new();
+        *self.prev_pinned.lock().await = None;
+        self.table.write().await.reset_to(&[], now_ms());
+        if let Some(sel) = self.selector.lock().await.clone() {
+            sel.set_members(Vec::new()).await;
+        }
+        self.core.stop().await;
+        info!("[probe] 调度器状态已清空，常驻内核已停止");
+    }
+
     /// 把指定节点提为 Active（当前选中 / pinned）
     ///
     /// Active 层间隔 60s（Standby 300s）。**不参与退避**——见
@@ -307,6 +333,18 @@ impl ProbeScheduler {
     /// 返回本轮实际探测数量。`max_per_round` 保证单轮突发受控。
     pub async fn run_once(&self) -> usize {
         let now = now_ms();
+
+        // 自愈：常驻内核可能被外部清理/崩溃（status 记录仍在但进程已死）。
+        // 每轮先做一次存活校验，死掉即按原节点集重启——否则探测面对死端口
+        // 全部失败、健康度归零、守卫“无健康候选”，直至下次订阅变更才恢复
+        //（2026-10-17 实录：测速批次的游离清理误伤后，错误持续约 25 分钟）。
+        // 指纹命中且进程存活时零开销（一次锁 + try_wait）。
+        if let Some(nodes) = self.last_nodes.read().await.clone() {
+            if let Err(e) = self.core.ensure_running(&nodes, PROBE_PLANE_PORT_BASE).await {
+                log::warn!("[probe] 常驻内核自愈重启失败（本轮探测照旧，下轮重试）: {}", e);
+            }
+        }
+
         let due: Vec<String> = {
             let mut t = self.table.write().await;
             t.take_due(now, self.config.read().await.max_per_round)
@@ -392,7 +430,13 @@ impl ProbeScheduler {
             while !self.stopped.load(Ordering::Relaxed) {
                 let n = self.run_once().await;
                 if n > 0 {
-                    log::debug!("[probe] 本轮探测 {} 个节点", n);
+                    // 健康度快照：20 分钟窗口（与紧急回退窗口同量级），用于诊断
+                    // 「探测在跑但候选池空」类问题（2026-10-17 实录）
+                    let (healthy, total) = {
+                        let t = self.table.read().await;
+                        t.health_summary(now_ms(), 1_200_000)
+                    };
+                    log::debug!("[probe] 本轮探测 {} 个节点（健康 {}/{}，20min 窗口）", n, healthy, total);
                     // 有新数据才值得选点；空轮不重复问内核（省一次 /proxies 全量拉取）
                     self.run_selection().await;
                 }

@@ -28,6 +28,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::RwLock;
 
+/// 紧急回退的陈旧数据宽限倍数：当前节点确认失效且无新鲜候选时，允许使用
+/// `fresh_ms × 该倍数` 窗口内成功过的节点作为候选（与 `table::restore_from`
+/// 的历史宽限同量级）。困守已确认死亡的节点 = 100% 断网，不如试陈旧节点。
+const EMERGENCY_STALE_FACTOR: i64 = 10;
+
 /// 选点参数
 #[derive(Debug, Clone)]
 pub struct SelectorConfig {
@@ -190,6 +195,8 @@ pub struct AutoSelector {
     /// 守卫恒 Skipped——否则自动优选会把正在测的节点切走（结果张冠李戴），
     /// 守卫还会对临时切换的坏节点触发伪故障转移。
     suspended: AtomicBool,
+    /// 「无候选」状态告警去重：全池皆坏时避免每秒一条 debug 日志刷屏
+    no_candidate_logged: AtomicBool,
 }
 
 impl AutoSelector {
@@ -204,6 +211,7 @@ impl AutoSelector {
             user_pin: RwLock::new(None),
             switch_lock: tokio::sync::Mutex::new(()),
             suspended: AtomicBool::new(false),
+            no_candidate_logged: AtomicBool::new(false),
         }
     }
 
@@ -232,15 +240,27 @@ impl AutoSelector {
         self.cfg.read().await.clone()
     }
 
-    /// 读内核当前选择
-    pub async fn current_selection(&self) -> Option<String> {
+    /// 读内核当前选择 + 被控组的真实成员列表（同一次 GET /proxies）
+    ///
+    /// 成员列表是**内核真相**：探测面的 members 来自订阅聚合解析结果，可能
+    /// 包含被 ConfigBuilder 排除出 auto 组的 tag（公告/伪节点、保留名冲突），
+    /// 对它们发 PUT 会被内核 400 拒绝——2026-10-16 实录：SKYLUMO.CC
+    /// （.cc 结尾被判伪节点）反复触发「切换失败 → 无健康候选」。
+    pub async fn current_group_state(&self) -> Option<(String, Vec<String>)> {
         let group_tag = self.cfg.read().await.group_tag.clone();
         let json = self.client.get_proxies().await.ok()?;
-        json.get("proxies")?
-            .get(&group_tag)?
-            .get("now")?
-            .as_str()
-            .map(|s| s.to_string())
+        let group = json.get("proxies")?.get(&group_tag)?;
+        let now = group.get("now")?.as_str()?.to_string();
+        let members = group
+            .get("all")
+            .and_then(|a| a.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some((now, members))
     }
 
     /// 记录一次用户手选（proxy_select_node 成功后调用）
@@ -285,15 +305,42 @@ impl AutoSelector {
         let cfg = self.cfg_snapshot().await;
         let members = self.members.read().await.clone();
         if members.is_empty() {
+            log::debug!("[selector] Hold：探测面成员为空");
             return Decision::Hold;
         }
 
         // 当前选择以内核为准（用户可能手动切过）；内核不可用则本轮不动
-        let current = match self.current_selection().await {
-            Some(c) if !c.is_empty() => c,
-            _ => return Decision::Hold,
+        let (current, group_members) = match self.current_group_state().await {
+            Some(state) => state,
+            None => {
+                log::debug!("[selector] Hold：内核 auto 组状态不可用");
+                return Decision::Hold;
+            }
         };
         *self.last_current.write().await = Some(current.clone());
+
+        // 可选集 = 探测面成员 ∩ 内核真实组成员。
+        // 探测面 members 来自聚合解析结果，可能包含被 ConfigBuilder 排除出
+        // auto 组的 tag（公告/伪节点如 SKYLUMO.CC、保留名冲突）——对它们发
+        // PUT 会被内核 400 拒绝，紧急回退选中时表现为"切换失败→无候选"。
+        // 内核未披露成员列表（异常）时退回全量，保持旧行为。
+        let selectable: Vec<String> = if group_members.is_empty() {
+            members.clone()
+        } else {
+            members
+                .iter()
+                .filter(|m| group_members.contains(m))
+                .cloned()
+                .collect()
+        };
+        if selectable.is_empty() {
+            log::debug!(
+                "[selector] Hold：可选集为空（探测成员 {} 与内核组成员 {} 无交集）",
+                members.len(),
+                group_members.len()
+            );
+            return Decision::Hold;
+        }
 
         // 当前节点的新鲜稳定延迟 + 是否已被探测确认失效
         let (current_rtt, current_failed, best) = {
@@ -303,10 +350,32 @@ impl AutoSelector {
             // 「最近一次探测失败」才是失效判据（last_probe_failed）。
             // 不能用 rtt.is_none()：从未探测过的新节点同样为 None。
             let failed = node.map(|n| n.last_probe_failed()).unwrap_or(false);
-            let b = t.best_of(&members, now, cfg.fresh_ms);
+            let mut b = t.best_of(&selectable, now, cfg.fresh_ms);
+            // 紧急回退：当前节点已确认失效、且没有新鲜健康候选时，不能困守
+            // 死节点（旧行为直接 Hold → 守卫报「已失效但无健康候选，保持当前」，
+            // 用户在整个候选池枯竭期 100% 断网）。退而求其次：陈旧成功 >
+            // 从未探测（见 table::emergency_candidate）；应急切换不受迟滞
+            // 与增益阈值约束（decide 的 current_failed 分支）。
+            // rtt 以 0 占位（未探测节点无历史延迟），仅用于日志展示。
+            if b.is_none() && failed {
+                b = t
+                    .emergency_candidate(&selectable, now, cfg.fresh_ms * EMERGENCY_STALE_FACTOR)
+                    .map(|tag| (tag, 0));
+            }
             (cur, failed, b)
         };
         let best_ref = best.as_ref().map(|(tag, rtt)| (tag.as_str(), *rtt));
+        if best.is_none() {
+            if !self.no_candidate_logged.swap(true, Ordering::Relaxed) {
+                log::debug!(
+                    "[selector] 无候选：current_failed={}，可选 {}，当前节点探测失败判据亦无陈旧成功/未探测成员（紧急回退为空，后续重复抑制）",
+                    current_failed,
+                    selectable.len()
+                );
+            }
+        } else {
+            self.no_candidate_logged.store(false, Ordering::Relaxed);
+        }
 
         // 用户手选 pin：驻留窗口内且当前节点就是手选节点时生效
         let user_pinned = {
@@ -332,13 +401,22 @@ impl AutoSelector {
                     // 切换成功即作废手选 pin（内核选择已变，pin 失去对象）
                     *self.user_pin.write().await = None;
                     if *emergency {
-                        log::warn!(
-                            "[selector] 故障转移：{} 已失效，{} -> {}（{}ms）",
-                            cfg.group_tag,
-                            current,
-                            to,
-                            rtt_ms
-                        );
+                        if *rtt_ms == 0 {
+                            log::warn!(
+                                "[selector] 紧急回退：{} 已失效且无新鲜健康候选，{} -> {}（陈旧/未探测节点，试通）",
+                                cfg.group_tag,
+                                current,
+                                to
+                            );
+                        } else {
+                            log::warn!(
+                                "[selector] 故障转移：{} 已失效，{} -> {}（{}ms）",
+                                cfg.group_tag,
+                                current,
+                                to,
+                                rtt_ms
+                            );
+                        }
                     } else if *fast {
                         log::info!(
                             "[selector] {} 立即切换（先保可用）: {} -> {}（{}ms）",

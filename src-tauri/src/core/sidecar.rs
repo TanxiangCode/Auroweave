@@ -61,6 +61,111 @@ async fn is_clash_api_ready(port: u16) -> bool {
     }
 }
 
+/// 等待端口不再被监听（孤儿内核清理后确认端口真正释放再拉起新内核）
+async fn wait_port_released(port: u16, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if !is_clash_api_ready(port).await {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// 清理命令行包含指定匹配串的游离 sing-box 进程（应用被强杀/重装后的孤儿）
+///
+/// # 背景（2026-10-16 实录）
+///
+/// 安装脚本用 `pkill -f`（SIGTERM）关闭旧应用——Tauri 不为此运行退出清理，
+/// 已拉起的 sing-box 内核被孤儿化（PPID=1），继续占用 cache.db 文件锁与
+/// ClashAPI/mixed 端口。新应用实例的 SidecarManager 没有它的句柄：
+/// - `stop()` 对空槽位是空操作，孤儿无人可杀；
+/// - `start()` 拉起的新内核因 cache.db 锁冲突 FATAL（sing-box 日志
+///   `initialize cache-file: timeout`）；
+/// - 而 `start()` 的「ClashAPI 就绪探测」连上的是**孤儿进程**的端口 →
+///   误判启动成功 → 整个会话与一个不受控的陈旧内核对话：订阅切换"成功"
+///   但不生效、守卫拿着陈旧节点反复故障转移、退出时又清不掉它。
+///
+/// # 判据
+///
+/// 按**命令行匹配串**匹配：主内核传自己的 config.json 全路径（精确），
+/// 测试内核传 `<配置目录>/config_test_` 前缀（覆盖各端口段）。不按进程名
+/// 滥杀——用户自行运行的其他 sing-box 实例不受影响。
+/// 仅 Unix：Windows 服务模式的内核由 AuroDaemon 管理，本地模式 TUN 另有
+/// 计划任务清理路径，均不走本函数的槽位模型。
+#[cfg(unix)]
+pub(crate) async fn reap_foreign_cores(cmd_match: &str, keep_pid: Option<u32>) -> usize {
+    let out = match tokio::process::Command::new("pgrep")
+        .args(["-f", "sing-box"])
+        .output()
+        .await
+    {
+        Ok(o) => o,
+        Err(_) => return 0,
+    };
+    let self_pid = std::process::id();
+    let mut reaped = 0usize;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Ok(pid) = line.trim().parse::<u32>() else {
+            continue;
+        };
+        if pid == self_pid || Some(pid) == keep_pid {
+            continue;
+        }
+        // 本进程其他管理器的存活测试内核不是孤儿（探测面/吞吐测速互不误杀，
+        // 2026-10-17 实录：测速 spawn 时把探测面常驻内核当孤儿清掉）
+        if crate::core::test_core::is_live_managed_pid(pid) {
+            continue;
+        }
+        // pgrep -f 只给 PID，用 ps 拿完整命令行确认匹配
+        let cmd = match tokio::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "command="])
+            .output()
+            .await
+        {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
+            Err(_) => continue,
+        };
+        if !cmd.contains(cmd_match) {
+            continue;
+        }
+        warn!(
+            "[sidecar] 发现引用同一配置的游离 sing-box 进程，执行清理: pid={} cmd={}",
+            pid,
+            cmd.trim()
+        );
+        // 先礼后兵：SIGTERM → 至多等 2s → SIGKILL
+        let _ = tokio::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .output()
+            .await;
+        let mut exited = false;
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let alive = tokio::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .output()
+                .await
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if !alive {
+                exited = true;
+                break;
+            }
+        }
+        if !exited {
+            let _ = tokio::process::Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .output()
+                .await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        reaped += 1;
+    }
+    reaped
+}
+
 /// 内核日志文件持久化（logs/singbox.log 追加写，超限轮转为 .old）
 ///
 /// 简单轮转策略：写入前检查大小，超过 2MB 时把当前文件 rename 为 .old
@@ -502,6 +607,20 @@ impl SidecarManager {
             let _ = std::fs::remove_file(&pid_file);
         }
 
+        // 兜底清理游离内核：本实例可能从未持有过句柄（例如前一个实例被强杀，
+        // 内核孤儿化后由本实例重启——此时 stop 的空操作杀不掉它），退出时
+        // 按上次使用的配置路径补刀，避免把孤儿留给下一个实例/用户。
+        #[cfg(unix)]
+        {
+            let cfg_path = self.last_config_path.lock().await.clone();
+            if let Some(cfg_path) = cfg_path {
+                let reaped = reap_foreign_cores(&cfg_path, None).await;
+                if reaped > 0 {
+                    info!("[sidecar] 停机时额外清理了 {} 个游离 sing-box 进程", reaped);
+                }
+            }
+        }
+
         self.set_status(SidecarStatus::Stopped).await;
         Ok(())
     }
@@ -561,6 +680,30 @@ impl SidecarManager {
         // ---- 阶段2: 定位 sing-box 可执行文件 ----
         let binary_path = Self::resolve_binary_path()?;
         info!("找到 sing-box 执行文件: {:?}", binary_path);
+
+        // ---- 阶段2a: 清理引用同一配置的游离内核（孤儿） ----
+        // 应用被强杀（安装脚本 pkill / 系统杀进程）后，旧内核孤儿化并继续
+        // 占用 cache.db 锁与 ClashAPI 端口。不清理则新内核必然 FATAL，且
+        // 下方「就绪探测」会命中孤儿的端口误判启动成功——整个会话与一个
+        // 不受控的陈旧内核对话（订阅切换不生效、守卫反复故障转移）。
+        #[cfg(unix)]
+        {
+            let keep_pid = {
+                let guard = self.process.lock().await;
+                guard.as_ref().and_then(|c| c.id())
+            };
+            let reaped = reap_foreign_cores(config_path, keep_pid).await;
+            if reaped > 0 {
+                info!(
+                    "[sidecar] 已清理 {} 个游离 sing-box 进程，等待端口释放",
+                    reaped
+                );
+                let clash_port = crate::core::clash_api::get_clash_api_port();
+                if !wait_port_released(clash_port, std::time::Duration::from_millis(2000)).await {
+                    warn!("[sidecar] 端口 {} 在孤儿清理后仍被占用，仍尝试拉起", clash_port);
+                }
+            }
+        }
 
         // ---- 阶段2b: macOS TUN 模式 SUID 特权保障 ----
         // 二进制若位于 TCC 受保护目录（开发环境仓库在 ~/Documents 下、或用户

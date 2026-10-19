@@ -160,10 +160,21 @@ pub async fn apply_core_mode_with_fallback(
     // 代价：确有残留时会多付一次探测（with_backup 内部会重算归属），
     // 但那本就是异常路径，换来常见路径完全零开销——值得。
     {
+        // 目标态将继续持有系统代理（非直连/TUN）时，端点指向我们的代理状态
+        // （无论开关态还是字段态判据）不是崩溃残留，而是我们自己的活的代理
+        // ——关掉再重开纯属 churn：每次订阅切换/内核重启都白付 2-4s
+        // networksetup 往返，还平添一个断网窗口（2026-10-16 实录：切换聚合
+        // 6s 里 4s 耗在系统代理反复开关）。收尾的 set_system_proxy 会把
+        // 正确配置（含端口变更）重写一遍，正确性不受影响。
+        // 端口变更场景下 is_own_proxy_endpoint（按当前 mixed_port 判定）
+        // 为 false，仍走清理路径。
+        let will_hold_proxy = settings.proxy_mode != "direct" || settings.tun_enabled;
         let residual_switch =
             crate::system::sysproxy::is_own_proxy_endpoint(app_handle, settings.mixed_port);
         let residual_field = crate::system::sysproxy::is_proxy_field_polluted(app_handle);
-        if residual_switch || residual_field {
+        let own_live_proxy = residual_switch && will_hold_proxy;
+        let need_cleanup = !own_live_proxy && (residual_switch || residual_field);
+        if need_cleanup {
             info!(
                 "[app] 启动前检测到上次残留（开关态: {}，字段态: {}），执行静默清理",
                 residual_switch, residual_field

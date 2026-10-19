@@ -99,7 +99,10 @@ pub async fn ensure_pipeline(
 ) -> Result<(), crate::error::AppError> {
     let nodes = crate::commands::subscription::collect_active_outbounds()?;
     if nodes.is_empty() {
-        log::info!("[probe] 暂无节点，跳过探测管线");
+        log::info!("[probe] 活跃节点为空，重置探测管线状态与停止常驻内核");
+        if let Some(probe) = app.try_state::<std::sync::Arc<ProbeScheduler>>() {
+            probe.inner().clear().await;
+        }
         return Ok(());
     }
     let _entry = pipeline_lock().lock().await;
@@ -125,6 +128,20 @@ pub async fn ensure_pipeline(
         // 即「网络先可用，优选后收敛」。
         let new_sel = std::sync::Arc::new(AutoSelector::new(sel_cfg, probe.table()));
         probe.attach_selector(new_sel.clone()).await;
+        // 首建补成员：refresh 内的 set_members 在选点器尚不存在时被跳过，
+        // 若不在此处从节点表回填，新选择器的成员列表永远为空 → run_once
+        // 恒 Hold → 守卫“已失效但无健康候选”（2026-10-17 实录：用户卡在
+        // 坏节点上无法自动切换，健康度明明有 24/27）。订阅刷新路径的后续
+        // refresh 会用新成员覆盖，此处只需保证首建即有成员。
+        let initial_members: Vec<String> = probe
+            .table()
+            .read()
+            .await
+            .snapshot()
+            .into_iter()
+            .map(|r| r.node_tag)
+            .collect();
+        new_sel.set_members(initial_members).await;
         Some(new_sel)
     };
     probe.ensure_loop();

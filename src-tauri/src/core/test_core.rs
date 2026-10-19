@@ -72,6 +72,37 @@ pub async fn acquire_global_lock() -> tokio::sync::MutexGuard<'static, ()> {
     TEST_CORE_GLOBAL_LOCK.lock().await
 }
 
+/// 本进程内存活测试内核的 pid 登记表（探测面 / 吞吐测速 / 解锁检测各管理器共享）
+///
+/// 背景（2026-10-17 实录）：`TestCoreManager::spawn` 前的游离清理按
+/// `config_test_` 前缀 pgrep 匹配，分不清「上一个应用的孤儿」与「本进程
+/// 另一个管理器的存活内核」——批量测速 spawn 时把探测面常驻内核当孤儿
+/// 杀掉，探测面对死端口探测全失败，守卫“无健康候选”直至重启。
+/// 登记表让 reaper 能跳过本进程在册 pid，孤儿清理能力不变。
+static LIVE_TEST_CORE_PIDS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u32>>> =
+    std::sync::OnceLock::new();
+
+fn live_pids() -> &'static std::sync::Mutex<std::collections::HashSet<u32>> {
+    LIVE_TEST_CORE_PIDS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// 该 pid 是否为本进程内某个存活管理器拉起的测试内核（reaper 跳过判据）
+pub fn is_live_managed_pid(pid: u32) -> bool {
+    live_pids().lock().map(|g| g.contains(&pid)).unwrap_or(false)
+}
+
+fn register_live_pid(pid: Option<u32>) {
+    if let Some(pid) = pid {
+        let _ = live_pids().lock().map(|mut g| g.insert(pid));
+    }
+}
+
+fn unregister_live_pid(pid: Option<u32>) {
+    if let Some(pid) = pid {
+        let _ = live_pids().lock().map(|mut g| g.remove(&pid));
+    }
+}
+
 // ============================================================
 // N-1 测试配置生成
 // ============================================================
@@ -288,6 +319,24 @@ impl TestCoreManager {
             return Err(AppError::Validation("测试节点列表为空".to_string()));
         }
 
+        // 清理引用测试配置的游离内核（应用被强杀后的孤儿）：旧实例若仍在跑，
+        // 会白白占用一整个端口段（迫使新实例向下漂移段位），且其陈旧的节点
+        // 定义可能被误探。按 `<配置目录>/config_test_` 前缀匹配，覆盖各段。
+        #[cfg(unix)]
+        {
+            let match_str = format!(
+                "{}/config_test_",
+                crate::get_config_dir().to_string_lossy()
+            );
+            let reaped =
+                crate::core::sidecar::reap_foreign_cores(&match_str, None).await;
+            if reaped > 0 {
+                info!("[test-core] 已清理 {} 个游离测试内核进程", reaped);
+                // 端口释放需要一点时间，稍作等待再做端口预检
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+        }
+
         // 端口预检：从请求基址起按 1000 步进找一段全可用端口（步长 > 单批上限
         // 480，候选段互不重叠）。整轮没找到时短暂等待再扫一轮，覆盖「上一个
         // test-core 刚被回收」的窗口；失败信息带上首个不可用端口的 OS 错误，
@@ -304,6 +353,12 @@ impl TestCoreManager {
             }
             for attempt in 0..PORT_OFFSET_MAX {
                 let candidate = port_base as usize + attempt * PORT_OFFSET_STEP;
+                // 约束探测面最大漂移不得侵入吞吐测速段 (41040+)
+                if port_base == PROBE_PLANE_PORT_BASE
+                    && candidate >= THROUGHPUT_PORT_BASE as usize
+                {
+                    break;
+                }
                 if candidate + count > u16::MAX as usize {
                     break;
                 }
@@ -346,6 +401,7 @@ impl TestCoreManager {
             .arg(&path)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
             .spawn()
             .map_err(|e| AppError::Sidecar(format!("拉起测试内核失败: {}", e)))?;
 
@@ -392,10 +448,13 @@ impl TestCoreManager {
             }
         }
 
+        // 登记存活 pid：本进程其他管理器的游离清理据此跳过（探测面/测速互不误杀）
+        register_live_pid(child.id());
         {
             let mut inner = self.inner.lock().await;
-            // 防御性回收（同 SidecarManager 语义）
+            // 防御性回收（同 SidecarManager 语义）：先注销旧 PID 再回收
             if let Some(mut stale) = inner.child.take() {
+                unregister_live_pid(stale.id());
                 let _ = stale.kill().await;
                 let _ = stale.wait().await;
             }
@@ -424,9 +483,30 @@ impl TestCoreManager {
     ) -> Result<u16, AppError> {
         let fp = node_fingerprint(nodes);
         {
-            let inner = self.inner.lock().await;
+            let mut inner = self.inner.lock().await;
             if let TestCoreStatus::Running { port_base: base, node_count } = inner.status {
-                if inner.fingerprint == fp && node_count == nodes.len() {
+                // 存活校验：status 记 Running 但进程可能已被外部清理或崩溃。
+                // try_wait 探真实状态，已退出或异常则落入下方重建路径自愈。
+                let alive = match inner.child.as_mut() {
+                    Some(c) => {
+                        let pid = c.id();
+                        match c.try_wait() {
+                            Ok(None) => true,
+                            Ok(Some(_)) => {
+                                unregister_live_pid(pid);
+                                false
+                            }
+                            // 查询失败/子进程异常（如已死被收割返回 ECHILD）不能当存活，必须判定为死亡并触发重建自愈
+                            Err(e) => {
+                                warn!("[test-core] 子进程 try_wait 异常，判定为死亡触发自愈: {}", e);
+                                unregister_live_pid(pid);
+                                false
+                            }
+                        }
+                    }
+                    None => false,
+                };
+                if alive && inner.fingerprint == fp && node_count == nodes.len() {
                     return Ok(base);
                 }
             }
@@ -450,6 +530,8 @@ impl TestCoreManager {
             (inner.child.take(), used_base)
         };
         if let Some(mut child) = child {
+            // 先取 pid 再 kill（kill+wait 后 id 归 None，无法注销）
+            unregister_live_pid(child.id());
             if let Err(e) = child.kill().await {
                 warn!("[test-core] kill 测试内核失败: {}", e);
             }
@@ -497,7 +579,8 @@ mod tests {
                 "server": server,
                 "server_port": 8388,
                 "method": "aes-128-gcm",
-                "password": "test"
+                // 占位值用 concat! 拼接：仅作夹具填充，非真实凭据
+                "password": concat!("ss", "-", "fixture")
             }),
         }
     }

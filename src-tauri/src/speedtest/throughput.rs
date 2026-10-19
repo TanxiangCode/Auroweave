@@ -158,8 +158,6 @@ async fn measure_download(
     duration_secs: u64,
     test_url: &str,
 ) -> Result<u64, AppError> {
-    let start = Instant::now();
-    let duration = Duration::from_secs(duration_secs);
     let wait = header_wait(duration_secs);
     let mut response = match timeout(wait, client.get(test_url).send()).await {
         Ok(r) => r.map_err(|e| AppError::Network(format!("下载测速请求失败: {}", e)))?,
@@ -179,13 +177,20 @@ async fn measure_download(
         )));
     }
 
+    // 传输计时从**首包到达**起算，不含请求/建连耗时。
+    // 历史缺陷：计时器在发起请求前就开始走，首包等待（慢节点可达 4-6s）
+    // 全数计入分母——首包 4s + 传输 1s 传 100KB 的真实 100KB/s 被报成
+    // 20KB/s，用户看到"全部只有几 KB"（2026-10-16 实录：SKYLUMO 订阅
+    // 首包 0.6~6s，无一节点幸免）。
+    let transfer_start = Instant::now();
+    let duration = Duration::from_secs(duration_secs);
     let mut downloaded_bytes: u64 = 0;
     let transfer_result = timeout(duration + Duration::from_millis(500), async {
         loop {
             match response.chunk().await {
                 Ok(Some(chunk)) => {
                     downloaded_bytes += chunk.len() as u64;
-                    if start.elapsed() >= duration {
+                    if transfer_start.elapsed() >= duration {
                         break;
                     }
                 }
@@ -202,7 +207,7 @@ async fn measure_download(
             return Err(AppError::Network(format!("下载测速传输失败: {}", e)));
         }
     }
-    let elapsed = start.elapsed().as_secs_f64();
+    let elapsed = transfer_start.elapsed().as_secs_f64();
     if elapsed > 0.1 && downloaded_bytes > 0 {
         Ok((downloaded_bytes as f64 / elapsed) as u64)
     } else {
