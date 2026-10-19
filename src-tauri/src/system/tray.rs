@@ -363,10 +363,8 @@ pub fn tray_update_traffic(app_handle: AppHandle, up: u64, down: u64, active: Op
 /// 实时网速后台长连接轮询器（独立于前端视窗的双重保障）
 fn start_tray_traffic_ticker(app_handle: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(3600))
-            .build()
-            .unwrap_or_default();
+        let client =
+            crate::core::clash_api::build_loopback_client(std::time::Duration::from_secs(3600));
 
         loop {
             // 端口读取走 TTL 缓存，避免长连接重试循环反复读盘

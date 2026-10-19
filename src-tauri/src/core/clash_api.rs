@@ -145,9 +145,24 @@ pub fn resolve_path_from_snapshot(
     Some(EffectivePath { groups, leaf: current })
 }
 
+/// 构造直连本地 Clash API 的 HTTP Client（统一配置 .no_proxy() 与 Bearer 鉴权，避免代理截获）
+pub fn build_loopback_client(timeout: Duration) -> Client {
+    let mut headers = HeaderMap::new();
+    let secret = get_clash_api_secret().to_string();
+    if let Ok(v) = HeaderValue::from_str(&format!("Bearer {}", secret)) {
+        headers.insert(AUTHORIZATION, v);
+    }
+    Client::builder()
+        .no_proxy()
+        .default_headers(headers)
+        .timeout(timeout)
+        .build()
+        .unwrap_or_default()
+}
+
 impl ClashApiClient {
     pub fn new(base_url: Option<String>) -> Self {
-        // 所有请求默认携带 Authorization: Bearer <secret>
+        // 所有请求默认携带 Authorization: Bearer <secret> 并直连本地
         let mut headers = HeaderMap::new();
         let secret = get_clash_api_secret().to_string();
         if let Ok(v) = HeaderValue::from_str(&format!("Bearer {}", secret)) {
