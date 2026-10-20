@@ -229,11 +229,30 @@ async fn fetch_and_parse(
         .build()
         .map_err(|e| AppError::Network(format!("创建网络客户端失败: {}", e)))?;
 
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| AppError::Network(format!("拉取订阅失败: {}", e)))?;
+    // 2026-10-20 实录：抓取默认走应用自身 mixed 端口（127.0.0.1:8890）。
+    // 当节点全拨不通（机场域名解析分裂/域名轮换后死亡）时，抓取必败——
+    // 「节点全死 → 抓不了新订阅 → 永远全死」的死循环。订阅站点域名
+    // 直连通常可达（HTTPS 有证书校验，无中间人注入风险），失败即回退
+    // 直连重试一次。
+    let resp = match client.get(url).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            log::warn!(
+                "[subscription] 经代理抓取失败（{}），回退直连重试: {}",
+                e,
+                sanitize_subscription_url(url)
+            );
+            let direct = reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .user_agent(ua)
+                .no_proxy()
+                .build()
+                .map_err(|e2| AppError::Network(format!("创建网络客户端失败: {}", e2)))?;
+            direct.get(url).send().await.map_err(|e2| {
+                AppError::Network(format!("拉取订阅失败: {}（直连亦失败: {}）", e, e2))
+            })?
+        }
+    };
 
     let user_info = resp
         .headers()

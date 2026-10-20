@@ -214,6 +214,38 @@
   build:install 不拷贝」）。现按构建起始时间甄别产物新旧，只要本次构建已
   产出可安装产物即告警继续；仅有上次残留时照旧报错
 
+## [0.9.4] — 2026-10-20
+
+> **修复节点域名解析分裂导致的全局断网**：机场节点域名只被运营商递归收录、
+> 两个直连 DoH 全天 NXDOMAIN 时，主内核节点全拨不通并陷入守卫故障转移
+> 风暴（66 秒 30 次切换）。DNS 解析链补 local 回退，订阅抓取补直连回退。
+
+### Fixed
+
+- **节点服务器域名解析链补 local 回退，修复 DoH 未收录机场域名时的全局断网**
+  （`core/config_builder.rs`）
+  - 根因链（2026-10-20 实录）：SKYLUMO 订阅 266 个节点的服务器域名是
+    `*.zf-all.9999231.xyz` 高频轮换域名，只存在于运营商递归——探测面
+    （local）全程 235/262 健康，而 223.5.5.5/1.12.12.12 两个直连 DoH 从
+    10-19 10:15 起对全部域名返回 NXDOMAIN（内核日志全天 3964 条
+    `lookup <域名>: exchange4: NXDOMAIN`）。主内核 DNS 链只有 DoH 没有
+    local 逃生门，一个节点都拨不通；优选/守卫拿着「表上健康」的候选不停
+    emergency 切换，66 秒内 30 次故障转移，用户流量全程死在 DNS
+  - 修复：节点域名链与主根域通配链（`9999231.xyz` 等，覆盖轮换出的新子域）
+    在双 DoH 负答（NXDOMAIN/SERVFAIL）后增加 `route → local`（系统/运营商
+    递归），链尾再 respond；通配链同步 evaluate 化让 match_response 链能
+    检查 DoH 应答。local 答案被污染时表现为拨号失败，与现状等同，无回归
+  - 根因报告：`docs/rootcause-dns-split-failover-storm-2026-10-20.md`
+
+- **订阅抓取补直连回退，打破「节点全死 → 抓不了新订阅」死循环**
+  （`commands/subscription.rs`）
+  - 抓取默认走应用自身 mixed 端口；节点全拨不通时抓取必败——
+    10-20 12:01:32 自动更新重试即因此失败，raw 缓存停留在 10-19 09:25
+    的旧内容（机场彼时已轮换域名）。而订阅站点直连可达（skylumo.com
+    实测 HTTP 200）
+  - 修复：抓取失败时以 `no_proxy()` 客户端直连重试一次，HTTPS 证书校验
+    保证无注入风险
+
 ## [0.9.3] — 2026-10-20
 
 > **手选节点不再被静默切回 auto**：修复 PROXY 组/地区组内手动选择节点后，
@@ -894,7 +926,8 @@
 
 ---
 
-[Unreleased]: https://github.com/TanxiangCode/Auroweave/compare/v0.9.3...HEAD
+[Unreleased]: https://github.com/TanxiangCode/Auroweave/compare/v0.9.4...HEAD
+[0.9.4]: https://github.com/TanxiangCode/Auroweave/compare/v0.9.3...v0.9.4
 [0.9.3]: https://github.com/TanxiangCode/Auroweave/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/TanxiangCode/Auroweave/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/TanxiangCode/Auroweave/compare/v0.9.0...v0.9.1

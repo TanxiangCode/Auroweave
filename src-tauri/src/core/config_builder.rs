@@ -1084,6 +1084,10 @@ pub fn canonical_remote_doh_server_value(addr: &str, detour_tag: Option<&str>) -
 ///      独立缓存：机场子域轮换的删除窗口会被单一递归器按 SOA 负缓存放大成
 ///      约 10 分钟死区——2026-09-18 TUN 全瘫事故根因——备用递归器大概率
 ///      未踩中该窗口，一次查询内立即愈合）
+///    - 双 DoH 仍负答 → route 到 local（系统/运营商递归）：机场域名常有
+///      「只有运营商递归收录」的分裂解析（2026-10-20 实录：两个直连 DoH
+///      全天 NXDOMAIN、local 全绿，主内核节点全拨不通 → 守卫故障转移风暴），
+///      local 是最后一条能解析节点服务器域名的路径
 ///    - 其余响应 → respond 直接采用主解析器答案（正常路径零额外查询）
 ///    - 兜底 route → bootstrap：evaluate 无响应（网络抖动）时查询不落空到
 ///      final=remote 造成回环
@@ -1115,17 +1119,30 @@ pub fn build_dns_rules(
         // 节点域名主备对冲链（带 disable_cache: true 防本地固化负缓存死区）：
         // 1. evaluate 先查主直连 DoH (bootstrap，默认 223.5.5.5)；
         // 2. 响应为 NXDOMAIN/SERVFAIL 时切备用直连 DoH (bootstrap-backup，默认 1.12.12.12)；
-        // 3. respond 采纳答案；
-        // 4. 兜底 route -> bootstrap，保证链内必定闭合，绝不泄漏至 proxy 回环！
+        // 3. 双 DoH 仍负答 → 回退 local（系统/运营商递归）；
+        // 4. respond 采纳答案；
+        // 5. 兜底 route -> bootstrap，保证链内必定闭合，绝不泄漏至 proxy 回环！
+        //
+        // 2026-10-20 实录（修复 3 的由来）：机场节点域名 *.zf-all.9999231.xyz
+        // 只存在于运营商递归——探测面（local）全程 235/262 健康，而两个直连
+        // DoH 全天 NXDOMAIN。主内核拨不通任何节点，守卫 66 秒内连切 30 个
+        // 节点（故障转移风暴），用户全程无法上网。原链只有 DoH 没有 local
+        // 逃生门，DoH 未收录机场域名即全盘皆输。local 答案被污染时表现为
+        // 拨号失败，与现状等同，无回归风险。
         rules.push(json!({ "domain": server_domains, "action": "evaluate", "server": "bootstrap", "disable_cache": true }));
         rules.push(json!({ "domain": server_domains, "match_response": true, "response_rcode": "NXDOMAIN", "action": "route", "server": "bootstrap-backup", "disable_cache": true }));
         rules.push(json!({ "domain": server_domains, "match_response": true, "response_rcode": "SERVFAIL", "action": "route", "server": "bootstrap-backup", "disable_cache": true }));
+        rules.push(json!({ "domain": server_domains, "match_response": true, "response_rcode": "NXDOMAIN", "action": "route", "server": "local", "disable_cache": true }));
+        rules.push(json!({ "domain": server_domains, "match_response": true, "response_rcode": "SERVFAIL", "action": "route", "server": "local", "disable_cache": true }));
         rules
             .push(json!({ "domain": server_domains, "match_response": true, "action": "respond" }));
         rules.push(json!({ "domain": server_domains, "action": "route", "server": "bootstrap", "disable_cache": true }));
 
         // 提取公共主根域（如 9999231.xyz）通配直连兜底：
-        // 防止机场后端高频动态轮换出的新子域尚未进入订阅快照时，因未匹配而漏入 proxy 造成死锁回环
+        // 防止机场后端高频动态轮换出的新子域尚未进入订阅快照时，因未匹配而漏入 proxy 造成死锁回环。
+        // 同样补 local 回退：轮换出的新子域若两个 DoH 都没收录，local 是最后
+        // 一条能解析它的路径（与上方 server_domains 链同构，evaluate 化让
+        // match_response 链能检查 DoH 应答）。
         let mut parent_suffixes: Vec<String> = Vec::new();
         for d in server_domains {
             let parts: Vec<&str> = d.split('.').collect();
@@ -1137,12 +1154,13 @@ pub fn build_dns_rules(
             }
         }
         if !parent_suffixes.is_empty() {
-            rules.push(json!({
-                "domain_suffix": parent_suffixes,
-                "action": "route",
-                "server": "bootstrap",
-                "disable_cache": true
-            }));
+            rules.push(json!({ "domain_suffix": parent_suffixes, "action": "evaluate", "server": "bootstrap", "disable_cache": true }));
+            rules.push(json!({ "domain_suffix": parent_suffixes, "match_response": true, "response_rcode": "NXDOMAIN", "action": "route", "server": "bootstrap-backup", "disable_cache": true }));
+            rules.push(json!({ "domain_suffix": parent_suffixes, "match_response": true, "response_rcode": "SERVFAIL", "action": "route", "server": "bootstrap-backup", "disable_cache": true }));
+            rules.push(json!({ "domain_suffix": parent_suffixes, "match_response": true, "response_rcode": "NXDOMAIN", "action": "route", "server": "local", "disable_cache": true }));
+            rules.push(json!({ "domain_suffix": parent_suffixes, "match_response": true, "response_rcode": "SERVFAIL", "action": "route", "server": "local", "disable_cache": true }));
+            rules.push(json!({ "domain_suffix": parent_suffixes, "match_response": true, "action": "respond" }));
+            rules.push(json!({ "domain_suffix": parent_suffixes, "action": "route", "server": "bootstrap", "disable_cache": true }));
         }
     }
 
@@ -1327,7 +1345,7 @@ mod tests {
             json!({ "clash_mode": "Direct", "action": "route", "server": "local" }),
             "Direct 前置必须保持首条"
         );
-        // 节点域名对冲链：evaluate bootstrap → NXDOMAIN/SERVFAIL 切 backup → respond → 兜底 route
+        // 节点域名对冲链：evaluate bootstrap → 双 DoH 负答切 backup → 仍负答回退 local → respond → 兜底 route
         assert_eq!(
             rules[1],
             json!({ "domain": ["node.example.com"], "action": "evaluate", "server": "bootstrap", "disable_cache": true })
@@ -1342,29 +1360,73 @@ mod tests {
         );
         assert_eq!(
             rules[4],
-            json!({ "domain": ["node.example.com"], "match_response": true, "action": "respond" })
+            json!({ "domain": ["node.example.com"], "match_response": true, "response_rcode": "NXDOMAIN", "action": "route", "server": "local", "disable_cache": true }),
+            "双 DoH NXDOMAIN 后回退 local（2026-10-20 实录：机场域名只在运营商递归有记录）"
         );
         assert_eq!(
             rules[5],
-            json!({ "domain": ["node.example.com"], "action": "route", "server": "bootstrap", "disable_cache": true })
+            json!({ "domain": ["node.example.com"], "match_response": true, "response_rcode": "SERVFAIL", "action": "route", "server": "local", "disable_cache": true })
         );
-        // 通配根域直连兜底
         assert_eq!(
             rules[6],
-            json!({ "domain_suffix": ["example.com"], "action": "route", "server": "bootstrap", "disable_cache": true })
+            json!({ "domain": ["node.example.com"], "match_response": true, "action": "respond" })
         );
-        // v2 智能分流
         assert_eq!(
             rules[7],
+            json!({ "domain": ["node.example.com"], "action": "route", "server": "bootstrap", "disable_cache": true })
+        );
+        // 通配根域兜底链（同样带 local 回退：evaluate → 双 DoH 负答 → backup → 仍负答 → local → respond → route）
+        assert_eq!(
+            rules[8],
+            json!({ "domain_suffix": ["example.com"], "action": "evaluate", "server": "bootstrap", "disable_cache": true })
+        );
+        assert_eq!(
+            rules[9],
+            json!({ "domain_suffix": ["example.com"], "match_response": true, "response_rcode": "NXDOMAIN", "action": "route", "server": "bootstrap-backup", "disable_cache": true })
+        );
+        assert_eq!(
+            rules[10],
+            json!({ "domain_suffix": ["example.com"], "match_response": true, "response_rcode": "SERVFAIL", "action": "route", "server": "bootstrap-backup", "disable_cache": true })
+        );
+        assert_eq!(
+            rules[11],
+            json!({ "domain_suffix": ["example.com"], "match_response": true, "response_rcode": "NXDOMAIN", "action": "route", "server": "local", "disable_cache": true })
+        );
+        assert_eq!(
+            rules[12],
+            json!({ "domain_suffix": ["example.com"], "match_response": true, "response_rcode": "SERVFAIL", "action": "route", "server": "local", "disable_cache": true })
+        );
+        assert_eq!(
+            rules[13],
+            json!({ "domain_suffix": ["example.com"], "match_response": true, "action": "respond" })
+        );
+        assert_eq!(
+            rules[14],
+            json!({ "domain_suffix": ["example.com"], "action": "route", "server": "bootstrap", "disable_cache": true })
+        );
+        // v2 智能分流（动态定位：节点域链/通配链规则数变化不该拖垮下游断言）
+        let v2_eval = rules
+            .iter()
+            .position(|r| {
+                r.get("action").and_then(|a| a.as_str()) == Some("evaluate")
+                    && r.get("server").and_then(|s| s.as_str()) == Some("local")
+                    && r.get("domain").is_none()
+                    && r.get("domain_suffix").is_none()
+            })
+            .expect("v2 evaluate→local 应存在");
+        assert_eq!(
+            rules[v2_eval],
             json!({ "action": "evaluate", "server": "local" }),
             "evaluate 必须先于 respond"
         );
         assert_eq!(
-            rules[8],
+            rules[v2_eval + 1],
             json!({ "match_response": true, "rule_set": ["geoip-cn"], "action": "respond" })
         );
-        assert_eq!(rules[9], json!({ "action": "route", "server": "remote" }));
-        assert_eq!(rules.len(), 10);
+        assert_eq!(
+            rules[v2_eval + 2],
+            json!({ "action": "route", "server": "remote" })
+        );
     }
 
     #[test]
@@ -1750,12 +1812,13 @@ mod tests {
             Some("local")
         );
 
-        // 节点服务器域名规则：主备对冲链（evaluate→bootstrap / NXDOMAIN 切 backup / respond / 兜底）
+        // 节点服务器域名规则：主备对冲链 + local 回退
+        // （evaluate→bootstrap / 双 DoH 负答→backup / 仍负答→local / respond / 兜底）
         let domain_rules: Vec<&Value> = dns_rules
             .iter()
             .filter(|r| r.get("domain").is_some())
             .collect();
-        assert_eq!(domain_rules.len(), 5, "节点域名应生成 5 条对冲链规则");
+        assert_eq!(domain_rules.len(), 7, "节点域名应生成 7 条对冲链规则（含 local 回退）");
         assert_eq!(
             domain_rules[0].get("action").and_then(|a| a.as_str()),
             Some("evaluate")
@@ -1775,15 +1838,58 @@ mod tests {
             domain_rules[1].get("server").and_then(|s| s.as_str()),
             Some("bootstrap-backup")
         );
+        // 2026-10-20 实录回归：双 DoH 全部负答时必须回退 local（运营商递归）。
+        // 机场节点域名（*.zf-all.9999231.xyz）只存在于运营商递归——DoH 全天
+        // NXDOMAIN 而 local 全绿，无此回退时主内核节点全拨不通、守卫陷入
+        // 故障转移风暴（66 秒 30 次切换）。
         assert_eq!(
-            domain_rules[3].get("action").and_then(|a| a.as_str()),
+            domain_rules[3].get("server").and_then(|s| s.as_str()),
+            Some("local"),
+            "双 DoH NXDOMAIN 后必须回退 local"
+        );
+        assert_eq!(
+            domain_rules[3]
+                .get("response_rcode")
+                .and_then(|s| s.as_str()),
+            Some("NXDOMAIN")
+        );
+        assert_eq!(
+            domain_rules[4].get("server").and_then(|s| s.as_str()),
+            Some("local"),
+            "双 DoH SERVFAIL 后必须回退 local"
+        );
+        assert_eq!(
+            domain_rules[4]
+                .get("response_rcode")
+                .and_then(|s| s.as_str()),
+            Some("SERVFAIL")
+        );
+        assert_eq!(
+            domain_rules[5].get("action").and_then(|a| a.as_str()),
             Some("respond"),
             "正常响应由 respond 采用主解析器答案"
         );
         assert_eq!(
-            domain_rules[4].get("server").and_then(|s| s.as_str()),
+            domain_rules[6].get("server").and_then(|s| s.as_str()),
             Some("bootstrap"),
             "兜底 route 必须在链尾防穿透"
+        );
+
+        // 主根域通配链（9999231.xyz）同样必须带 local 回退（轮换出的新子域
+        // 未必在订阅快照里，DoH 未收录时 local 是唯一解析路径）
+        let suffix_rules: Vec<&Value> = dns_rules
+            .iter()
+            .filter(|r| r.get("domain_suffix").is_some())
+            .collect();
+        assert!(!suffix_rules.is_empty(), "应生成主根域通配规则");
+        let suffix_local: Vec<&&Value> = suffix_rules
+            .iter()
+            .filter(|r| r.get("server").and_then(|s| s.as_str()) == Some("local"))
+            .collect();
+        assert_eq!(
+            suffix_local.len(),
+            2,
+            "主根域通配链必须包含 NXDOMAIN/SERVFAIL 两条 local 回退"
         );
 
         // 验证 auto urltest 策略组中过滤了公告伪节点
