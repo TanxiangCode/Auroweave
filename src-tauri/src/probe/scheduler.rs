@@ -143,12 +143,24 @@ impl ProbeScheduler {
         self.selector.lock().await.clone()
     }
 
-    /// 用户手选保护：仅当手选组是被控组（auto）时记录 pin
+    /// 用户手选保护：按组分记录 pin（**任意 selector 组**）。
+    ///
+    /// 2026-10-19 修复：旧实现只在 `group_tag == 被控组(auto)` 时记录，
+    /// 用户在 PROXY 组/地区组内手选的节点没有任何 pin——守卫探测失败即
+    /// 把顶层 proxy 切回 auto，手选被静默覆盖（今日日志 8 连发实录）。
+    /// pin 现由 selector 按 group_tag 统一保管，守卫 failover 直接查询。
     pub async fn notify_user_selection(&self, group_tag: &str, node_tag: &str) {
         if let Some(sel) = self.selector.lock().await.clone() {
-            if sel.config().await.group_tag == group_tag {
-                sel.notify_user_selection(node_tag).await;
-            }
+            sel.notify_user_selection(group_tag, node_tag).await;
+        }
+    }
+
+    /// 某组当前选择是否为驻留窗口内的用户手选（守卫 failover 查询）
+    pub async fn is_user_pinned(&self, group_tag: &str, node_tag: &str, now: i64) -> bool {
+        if let Some(sel) = self.selector.lock().await.clone() {
+            sel.is_pinned(group_tag, node_tag, now).await
+        } else {
+            false
         }
     }
 
@@ -230,19 +242,24 @@ impl ProbeScheduler {
             )));
         }
 
-        // tag → 端口（与 build_test_config 的枚举顺序严格一致）
-        let mut ports = HashMap::with_capacity(nodes.len());
-        for (i, n) in nodes.iter().enumerate() {
-            ports.insert(n.tag.clone(), PROBE_PLANE_PORT_BASE + i as u16);
-        }
-
         let tags: Vec<String> = nodes.iter().map(|n| n.tag.clone()).collect();
 
         // 常驻内核（未变化则复用，零重启）。必须先拉起成功再更新 last_nodes 和表状态，
         // 避免拉起失败导致 last_nodes 与底层端口映射不一致产生分裂状态 (Split-brain)
-        self.core
+        //
+        // 端口段可能因冲突漂移（test_core::spawn 的候选段扫描）——返回的
+        // effective_base 才是真相。旧实现硬编码 PROBE_PLANE_PORT_BASE 建端口
+        // 映射，漂移后全部探测打到死端口（端口缺失 → 手动失败 → 候选池枯竭）。
+        let base = self
+            .core
             .ensure_running(&nodes, PROBE_PLANE_PORT_BASE)
             .await?;
+
+        // tag → 端口（与 build_test_config 的枚举顺序严格一致；基址以实际生效段为准）
+        let mut ports = HashMap::with_capacity(nodes.len());
+        for (i, n) in nodes.iter().enumerate() {
+            ports.insert(n.tag.clone(), base + i as u16);
+        }
 
         // 成功就绪后再持久化节点快照
         *self.last_nodes.write().await = Some(nodes.clone());
@@ -339,9 +356,37 @@ impl ProbeScheduler {
         // 全部失败、健康度归零、守卫“无健康候选”，直至下次订阅变更才恢复
         //（2026-10-17 实录：测速批次的游离清理误伤后，错误持续约 25 分钟）。
         // 指纹命中且进程存活时零开销（一次锁 + try_wait）。
+        //
+        // 重启可能发生端口段漂移（候选段扫描）：返回的 effective_base 与
+        // PROBE_PLANE_PORT_BASE 不同时必须按同序重建 port_of，否则探测
+        // 打到漂移前的死端口（端口缺失 → 手动失败 → 候选池枯竭）。
         if let Some(nodes) = self.last_nodes.read().await.clone() {
-            if let Err(e) = self.core.ensure_running(&nodes, PROBE_PLANE_PORT_BASE).await {
-                log::warn!("[probe] 常驻内核自愈重启失败（本轮探测照旧，下轮重试）: {}", e);
+            match self.core.ensure_running(&nodes, PROBE_PLANE_PORT_BASE).await {
+                Ok(base) => {
+                    // 首节点端口与实际基址不符（漂移或映射缺失）→ 按同序重建。
+                    // nodes 顺序即 build_test_config 的枚举顺序，i ↔ 端口严格一致。
+                    let needs_rebuild = match nodes.first() {
+                        Some(n) => {
+                            self.port_of.read().await.get(&n.tag).copied() != Some(base)
+                        }
+                        None => false,
+                    };
+                    if needs_rebuild {
+                        let mut ports = self.port_of.write().await;
+                        ports.clear();
+                        for (i, n) in nodes.iter().enumerate() {
+                            ports.insert(n.tag.clone(), base + i as u16);
+                        }
+                        log::warn!(
+                            "[probe] 常驻内核端口段基址 {}，已重建端口映射（{} 节点）",
+                            base,
+                            nodes.len()
+                        );
+                    }
+                }
+                Err(e) => {
+                    log::warn!("[probe] 常驻内核自愈重启失败（本轮探测照旧，下轮重试）: {}", e);
+                }
             }
         }
 

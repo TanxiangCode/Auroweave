@@ -24,6 +24,7 @@
 /// 2. **最小驻留时间**：切过之后 `hold_ms` 内不再动，给连接建立留出稳定窗口。
 use super::table::ProbeTable;
 use crate::core::clash_api::ClashApiClient;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::RwLock;
@@ -184,9 +185,13 @@ pub struct AutoSelector {
     last_switch_at: RwLock<Option<i64>>,
     /// 最近一轮 run_once 观测到的内核当前选择（免重复 GET /proxies）
     last_current: RwLock<Option<String>>,
-    /// 用户手选 pin：(节点 tag, 手选时刻)。驻留窗口（hold_ms）内常规优选
-    /// 不得覆盖手选节点；手选同时写入 last_switch_at，驻留语义统一。
-    user_pin: RwLock<Option<(String, i64)>>,
+    /// 用户手选 pin：group_tag → (节点 tag, 手选时刻)。
+    ///
+    /// 2026-10-19 实录修复：旧实现只记录被控组（auto）的手选，用户在 PROXY
+    /// 组/地区组内手选的节点没有任何保护——守卫探测两次失败就把顶层
+    /// proxy 切回 auto（日志 8 连发「顶层 proxy -> auto」），用户的手选
+    /// 被静默覆盖。pin 按组记录后，任何组的手选都在驻留窗口内受保护。
+    user_pins: RwLock<HashMap<String, (String, i64)>>,
     /// 切换互斥锁：run_once 的「读内核 → 读表 → 决策 → PUT → 写时间戳」
     /// 全程串行。probe 调度 tick 与健康守卫故障转移并发调用本方法时，
     /// 无锁会产生双重 PUT（last-write-wins 连切）并令驻留检查形同虚设。
@@ -208,7 +213,7 @@ impl AutoSelector {
             members: RwLock::new(Vec::new()),
             last_switch_at: RwLock::new(None),
             last_current: RwLock::new(None),
-            user_pin: RwLock::new(None),
+            user_pins: RwLock::new(HashMap::new()),
             switch_lock: tokio::sync::Mutex::new(()),
             suspended: AtomicBool::new(false),
             no_candidate_logged: AtomicBool::new(false),
@@ -263,19 +268,53 @@ impl AutoSelector {
         Some((now, members))
     }
 
-    /// 记录一次用户手选（proxy_select_node 成功后调用）
+    /// 记录一次用户手选（proxy_select_node 成功后调用，**任意组**）
     ///
     /// 手选 = 用户意图的显式表达，必须与本模块的常规优选协调：
     /// - 写入手选 pin：hold_ms 驻留窗口内常规优选不得覆盖（emergency 可越过）
-    /// - 同步 last_switch_at：与自动切换共用同一套驻留语义
-    pub async fn notify_user_selection(&self, node_tag: &str) {
+    /// - 同步 last_switch_at：与自动切换共用同一套驻留语义（仅被控组）
+    ///
+    /// pin 按 group_tag 记录：守卫的路径感知故障转移据此判断「用户是否
+    /// 显式选过顶层/宿主组当前的选择」——2026-10-19 修复前只有 auto 组
+    /// 的手选被记录，PROXY 组的手选会被守卫静默切回 auto。
+    pub async fn notify_user_selection(&self, group_tag: &str, node_tag: &str) {
         let now = now_ms();
         let hold_ms = self.cfg.read().await.hold_ms;
-        *self.user_pin.write().await = Some((node_tag.to_string(), now));
-        *self.last_switch_at.write().await = Some(now);
-        // 手选后立即记录为当前选择，省一次 GET /proxies（内核已应用该选择）
-        *self.last_current.write().await = Some(node_tag.to_string());
-        log::info!("[selector] 用户手选 {}，{}ms 内常规优选不覆盖", node_tag, hold_ms);
+        self.user_pins
+            .write()
+            .await
+            .insert(group_tag.to_string(), (node_tag.to_string(), now));
+        // last_switch_at / last_current 只对被控组（auto）的切换节律有意义：
+        // 其他组没有自动切换，写入会污染 auto 的驻留判定。
+        if group_tag == self.cfg.read().await.group_tag {
+            *self.last_switch_at.write().await = Some(now);
+            // 手选后立即记录为当前选择，省一次 GET /proxies（内核已应用该选择）
+            *self.last_current.write().await = Some(node_tag.to_string());
+        }
+        log::info!(
+            "[selector] 用户手选 {}@{}，{}ms 内常规优选不覆盖",
+            node_tag,
+            group_tag,
+            hold_ms
+        );
+    }
+
+    /// 某组当前选择是否为驻留窗口内的用户手选（守卫 failover 判据）
+    pub async fn is_pinned(&self, group_tag: &str, node_tag: &str, now: i64) -> bool {
+        let hold_ms = self.cfg.read().await.hold_ms;
+        let pins = self.user_pins.read().await;
+        matches!(
+            pins.get(group_tag),
+            Some((tag, at)) if tag == node_tag && now - at < hold_ms
+        )
+    }
+
+    /// 作废某组的手选 pin（该组选择已被非手选路径改变时调用）
+    ///
+    /// 守卫 4b/4c 故障转移成功后调用：pin 记录的选择已不再是当前选择，
+    /// 留着会在下次匹配时误导「用户仍守着旧节点」的判断。
+    pub async fn clear_pin(&self, group_tag: &str) {
+        self.user_pins.write().await.remove(group_tag);
     }
 
     /// 挂起/恢复自动切换与守卫（批量测速 selector 轮换期间使用）
@@ -377,10 +416,13 @@ impl AutoSelector {
             self.no_candidate_logged.store(false, Ordering::Relaxed);
         }
 
-        // 用户手选 pin：驻留窗口内且当前节点就是手选节点时生效
+        // 用户手选 pin：被控组当前节点是驻留窗口内的手选时生效
         let user_pinned = {
-            let pin = self.user_pin.read().await;
-            matches!(&*pin, Some((tag, at)) if tag == &current && now - at < cfg.hold_ms)
+            let pins = self.user_pins.read().await;
+            matches!(
+                pins.get(cfg.group_tag.as_str()),
+                Some((tag, at)) if tag == &current && now - at < cfg.hold_ms
+            )
         };
 
         let d = decide(
@@ -398,8 +440,8 @@ impl AutoSelector {
             match self.client.select_node(&cfg.group_tag, to).await {
                 Ok(()) => {
                     *self.last_switch_at.write().await = Some(now);
-                    // 切换成功即作废手选 pin（内核选择已变，pin 失去对象）
-                    *self.user_pin.write().await = None;
+                    // 切换成功即作废该组的手选 pin（内核选择已变，pin 失去对象）
+                    self.user_pins.write().await.remove(&cfg.group_tag);
                     if *emergency {
                         if *rtt_ms == 0 {
                             log::warn!(
@@ -729,6 +771,69 @@ mod tests {
         sel.set_members(members).await;
         let rec = sel.recommend().await;
         assert_eq!(rec.map(|(tag, _)| tag), Some("b".to_string()));
+    }
+
+    // ---- 按组手选 pin（2026-10-19 修复）----
+    //
+    // 背景：旧实现只记录 auto 组的手选。用户在 PROXY 组手选节点后，守卫
+    // 两次探测失败即把顶层 proxy 切回 auto——手选被静默覆盖（今日日志
+    // 09:21~09:30 八连发「顶层 proxy -> auto」实录）。pin 现按组记录。
+
+    #[tokio::test]
+    async fn pin_is_scoped_to_group_and_node() {
+        let table = Arc::new(RwLock::new(ProbeTable::new()));
+        let sel = AutoSelector::new(cfg(), table);
+        let now = now_ms();
+        // 用户在 PROXY 组手选 X（守卫 4c 的主要保护对象）
+        sel.notify_user_selection("proxy", "X").await;
+        assert!(sel.is_pinned("proxy", "X", now).await, "同组同节点必须 pin");
+        assert!(!sel.is_pinned("SG-auto", "X", now).await, "pin 不得跨组");
+        assert!(!sel.is_pinned("proxy", "Y", now).await, "pin 不得跨节点");
+        // 驻留窗口（默认 5min）后失效
+        assert!(!sel.is_pinned("proxy", "X", now + 300_001).await, "过期 pin 必须失效");
+    }
+
+    #[tokio::test]
+    async fn pin_on_region_group_recorded_independently() {
+        let table = Arc::new(RwLock::new(ProbeTable::new()));
+        let sel = AutoSelector::new(cfg(), table);
+        let now = now_ms();
+        // 用户在地区组内手选（守卫 4b 的保护对象）与在 auto 组手选互不干扰
+        sel.notify_user_selection("SG-auto", "S1").await;
+        sel.notify_user_selection("auto", "A1").await;
+        assert!(sel.is_pinned("SG-auto", "S1", now).await);
+        assert!(sel.is_pinned("auto", "A1", now).await);
+        assert!(!sel.is_pinned("SG-auto", "A1", now).await);
+        assert!(!sel.is_pinned("auto", "S1", now).await);
+    }
+
+    #[tokio::test]
+    async fn manual_selection_on_auto_still_arms_last_switch() {
+        // auto 组手选保留旧语义：写 last_switch_at（驻留计时统一）
+        let table = Arc::new(RwLock::new(ProbeTable::new()));
+        let sel = AutoSelector::new(cfg(), table);
+        sel.notify_user_selection("auto", "A1").await;
+        assert_eq!(sel.last_seen_current().await.as_deref(), Some("A1"));
+        // 非被控组手选不得污染 auto 的当前选择观测
+        let table2 = Arc::new(RwLock::new(ProbeTable::new()));
+        let sel2 = AutoSelector::new(cfg(), table2);
+        sel2.notify_user_selection("proxy", "X").await;
+        assert_eq!(sel2.last_seen_current().await, None);
+    }
+
+    #[tokio::test]
+    async fn clear_pin_invalidates_after_external_switch() {
+        // 守卫 4b/4c 切换成功后调 clear_pin：pin 记录的选择已不存在
+        let table = Arc::new(RwLock::new(ProbeTable::new()));
+        let sel = AutoSelector::new(cfg(), table);
+        let now = now_ms();
+        sel.notify_user_selection("SG-auto", "S1").await;
+        sel.notify_user_selection("proxy", "X").await;
+        assert!(sel.is_pinned("SG-auto", "S1", now).await);
+        sel.clear_pin("SG-auto").await;
+        assert!(!sel.is_pinned("SG-auto", "S1", now).await);
+        // 清一组不影响另一组
+        assert!(sel.is_pinned("proxy", "X", now).await);
     }
 
 }

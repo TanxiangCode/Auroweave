@@ -337,13 +337,27 @@ impl TestCoreManager {
             }
         }
 
-        // 端口预检：从请求基址起按 1000 步进找一段全可用端口（步长 > 单批上限
-        // 480，候选段互不重叠）。整轮没找到时短暂等待再扫一轮，覆盖「上一个
-        // test-core 刚被回收」的窗口；失败信息带上首个不可用端口的 OS 错误，
-        // 免得 EMFILE 这类问题被一概说成「端口被占用」。
+        // 端口预检：从请求基址起按步进找一段全可用端口（候选段互不重叠）。整轮
+        // 没找到时短暂等待再扫一轮，覆盖「上一个 test-core 刚被回收」的窗口；
+        // 失败信息带上首个不可用端口的 OS 错误，免得 EMFILE 这类问题被一概
+        // 说成「端口被占用」。
+        //
+        // 步长按段职责区分：
+        // - 探测面（40040）：步长 = max(单批上限 480, 本批 count)——按本批
+        //   宽度排布候选段，段间天然不重叠；且段尾不得越过吞吐测速段起点。
+        //   旧实现步长 1000 使探测面只有 40040 一个候选——2026-10-19 实录：
+        //   40040 段被残留监听者占用（40046/40063/40067 反复 bind 失败）时，
+        //   探测面无处可漂移，refresh 在 reset_to 前失败，节点表永久停滞在
+        //   旧节点集（67 vs 内核 260，零交集），优选与守卫双双失效。
+        // - 吞吐/单节点段：保持 1000 步长（旧节奏，候选段天然错开）。
         const PORT_OFFSET_STEP: usize = 1000;
         const PORT_OFFSET_MAX: usize = 12;
         let count = nodes.len();
+        let step = if port_base == PROBE_PLANE_PORT_BASE {
+            TEST_CORE_BATCH_SIZE.max(count).max(1)
+        } else {
+            PORT_OFFSET_STEP
+        };
         let mut effective_base = 0u16;
         let mut located = false;
         let mut last_conflict = String::from("无");
@@ -352,10 +366,10 @@ impl TestCoreManager {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
             for attempt in 0..PORT_OFFSET_MAX {
-                let candidate = port_base as usize + attempt * PORT_OFFSET_STEP;
+                let candidate = port_base as usize + attempt * step;
                 // 约束探测面最大漂移不得侵入吞吐测速段 (41040+)
                 if port_base == PROBE_PLANE_PORT_BASE
-                    && candidate >= THROUGHPUT_PORT_BASE as usize
+                    && candidate + count > THROUGHPUT_PORT_BASE as usize
                 {
                     break;
                 }

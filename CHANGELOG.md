@@ -214,6 +214,49 @@
   build:install 不拷贝」）。现按构建起始时间甄别产物新旧，只要本次构建已
   产出可安装产物即告警继续；仅有上次残留时照旧报错
 
+## [0.9.3] — 2026-10-20
+
+> **手选节点不再被静默切回 auto**：修复 PROXY 组/地区组内手动选择节点后，
+> 被健康守卫故障转移静默覆盖为 `auto` 的问题（当日日志八连发实录）；
+> 并修复探测面端口段冲突导致节点表陈旧化、优选整场静默失效的次级故障。
+
+### Fixed
+
+- **PROXY 组手选节点不再被守卫自动切回 auto**（`probe/selector.rs` `probe/scheduler.rs` `probe/guard.rs`）
+  - 根因链：守卫每 1s 实测生效链路叶子，连续 2 次失败即触发 `failover()`；其
+    4c 分支（「地区组全灭 / 裸节点直挂顶层」）直接 `PUT /proxies/proxy → auto`，
+    且**无任何手选保护**——`notify_user_selection` 旧实现只对被控组 `auto`
+    记录 pin，PROXY 组与地区组的手选不留痕迹。用户手选 X → 守卫探到 X 失败
+    → 顶层静默切回 auto，前端 15s 轮询同步显示「跳回 auto」
+  - 日志实证（2026-10-19 09:21~09:30 共 8 次）：
+    `[guard] proxy 无健康候选，顶层 proxy -> auto，交由优选接管（连续 2 次探测失败）`
+  - 修复：user_pin 泛化为按组记录（`HashMap<group_tag, (node, at)>`），
+    `proxy_select_node` 成功后任意组的手选都登记；守卫 failover 增加两层
+    手选门控——4c 顶层回退在驻留窗口（hold_ms，默认 5min）内**一律禁止**；
+    4b 地区组内切换仅「确认死亡」（连续失败判据）可越权，间歇性失败
+    （窗口失败率判据）不得覆盖手选。新增 `GuardOutcome::UserPinned` 与
+    `confirmed_dead` 判据传递，守卫切换成功后作废对应组的旧 pin
+  - 根因报告：`docs/rootcause-manual-node-revert-to-auto-2026-10-19.md`
+
+- **探测面端口段冲突后节点表不再永久陈旧**（`core/test_core.rs` `probe/scheduler.rs`）
+  - 根因链：09:25 订阅切换（SKYLUMO 激活）后探测面常驻内核因 40040 段被占
+    （`Address already in use`，冲突端口 40046→40063→40067 漂移，自愈重试
+    69 次均失败）刷新失败——`refresh()` 的 `ensure_running() → reset_to()`
+    顺序使整次刷新在建表前中止，节点表永久停留在旧订阅的 67 个节点，与内核
+    260 成员零交集：AutoSelector 全天 `Hold：可选集为空`，守卫 4b 也永远找不到
+    健康候选，只能反复落到 4c「切回 auto」
+  - 修复：探测面端口预检候选段步长由固定 1000 改为 `max(480, 本批 count)`
+    （按批宽排布、段间不重叠，262 节点时候选从 1 个扩到 4 个），并新增上界
+    `candidate + count <= 吞吐段起点`（同时消除旧实现允许探测面越过 41040
+    与吞吐段重叠的潜在缺陷）；`refresh()` 与自愈重启的端口映射改用
+    `ensure_running()` 返回的**实际基址**（旧实现硬编码 40040，一旦漂移全部
+    探测打到死端口），漂移时按同序重建 `port_of` 并 WARN 留痕
+
+### Changed
+
+- 守卫 4b/4c 故障转移切换成功后调用 `selector.clear_pin(group)`：被切换组的
+  手选 pin 记录的选择已不存在，保留会在后续匹配中误导判断
+
 ## [0.9.2] — 2026-10-10
 
 > **批量任务反馈与测速健壮性**：批量解锁/测速的进度改到逐节点，吸底进度区修掉
@@ -851,7 +894,10 @@
 
 ---
 
-[Unreleased]: https://github.com/TanxiangCode/Auroweave/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/TanxiangCode/Auroweave/compare/v0.9.3...HEAD
+[0.9.3]: https://github.com/TanxiangCode/Auroweave/compare/v0.9.2...v0.9.3
+[0.9.2]: https://github.com/TanxiangCode/Auroweave/compare/v0.9.1...v0.9.2
+[0.9.1]: https://github.com/TanxiangCode/Auroweave/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/TanxiangCode/Auroweave/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/TanxiangCode/Auroweave/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/TanxiangCode/Auroweave/compare/v0.6.0...v0.7.0

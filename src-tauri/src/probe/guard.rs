@@ -42,6 +42,16 @@
 /// 二者满足其一即判定失效并转移。`Transport` 类错误（内核不可达）不计入
 /// 任何判据——「内核不在」不是「节点死了」。
 ///
+/// # 用户手选优先于自动策略（2026-10-19 修复）
+///
+/// 手选 = 用户意图的显式表达。`proxy_select_node` 成功后按组记录 pin
+/// （selector 的 `user_pins`），驻留窗口（hold_ms，默认 5min）内：
+/// - 地区组内切换（4b）：仅间歇性失败不得覆盖手选；连续失败（确认死亡）
+///   放行，但切换不离开用户选择的组；
+/// - 顶层回退被控组（4c）：**一律禁止**——「用户显式选的路」优先于
+///   「守卫认为更好的路」。旧实现无此保护，用户手选节点两次探测失败即被
+///   切回 auto（今日 09:21~09:30 八连发实录）。
+///
 /// # 为什么不用 /logs 事件驱动（已评估并否决）
 ///
 /// 实测 `/logs` WebSocket 确实毫秒级推送 `{"type":"error","payload":...}`，
@@ -133,6 +143,12 @@ pub enum GuardOutcome {
     Failover { from: String, to: String },
     /// 已确认失效，但没有任何健康候选可切（应告警）
     NoCandidate { node: String },
+    /// 当前选择为用户手选且在驻留窗口内，按用户意图保持不动（不切换）
+    ///
+    /// 2026-10-19 实录：用户在 PROXY 组手选节点后，守卫两次探测失败即把
+    /// 顶层切回 auto（日志 8 连发），手选被静默覆盖。手选 = 显式意图，
+    /// 驻留窗口内任何常规/窗口判据的故障转移都不得覆盖它。
+    UserPinned { node: String },
 }
 
 /// 滑动窗口失败率追踪（纯逻辑，便于单测）
@@ -427,6 +443,10 @@ impl ActiveHealthGuard {
                         fails: n,
                     };
                 }
+                // 确认死亡 vs 间歇性坏死：连续失败判据 = 节点大概率真死
+                // （emergency 语义，可越手选 pin）；仅窗口失败率 = 节点还在
+                // 断续可用（不得覆盖用户手选，否则手选节点被抖动反复判死）。
+                let confirmed_dead = n >= self.cfg.fail_threshold.max(1);
                 // 3. 确认失效：标记后按生效链路做故障转移。
                 //    失败分类按 HTTP 状态映射（504=超时 / 503=不可达），
                 //    退避权重随之区分「慢」与「下线」
@@ -451,7 +471,7 @@ impl ActiveHealthGuard {
                 } else {
                     format!("连续 {} 次探测失败", n)
                 };
-                self.failover(&path, &reason).await
+                self.failover(&path, &reason, confirmed_dead).await
             }
         }
     }
@@ -461,7 +481,12 @@ impl ActiveHealthGuard {
     /// - 宿主组是被控组（auto）→ 交给 AutoSelector（emergency / 立即切换）
     /// - 宿主组是地区组 → 优先组内健康成员（保持用户的地区选择）
     /// - 地区组全灭 / 裸节点直挂顶层 → 顶层切回被控组，优选下一 tick 接管
-    async fn failover(&self, path: &EffectivePath, reason: &str) -> GuardOutcome {
+    ///
+    /// `confirmed_dead` 区分两种失效判据：连续失败判据（节点大概率真死，
+    /// emergency 语义）与仅窗口失败率（间歇性坏死）。**手选 pin 只被
+    /// emergency 越过**——2026-10-19 实录：用户手选节点两次探测失败就被
+    /// 顶层切回 auto，显式意图被静默覆盖。
+    async fn failover(&self, path: &EffectivePath, reason: &str, confirmed_dead: bool) -> GuardOutcome {
         let from = path.leaf.clone();
         let sel_cfg = self.selector.config().await;
         let selector_group = sel_cfg.group_tag.clone();
@@ -481,7 +506,8 @@ impl ActiveHealthGuard {
         self.no_candidate_logged.store(false, Ordering::Relaxed);
 
         // 4a. 宿主组就是被控组：走 AutoSelector 的既有决策
-        //     （current_failed → emergency；无基线 → 立即切换）
+        //     （current_failed → emergency；无基线 → 立即切换）。
+        //     auto 组的手选 pin 由 selector 内部按组查询，此处不重复判断。
         if host == selector_group {
             return match self.selector.run_once().await {
                 Decision::Switch { to, .. } => {
@@ -502,6 +528,17 @@ impl ActiveHealthGuard {
 
         // 4b. 宿主组是地区组/子组（非顶层根组）：优先组内健康成员（尊重用户的地区选择）
         if host != self.cfg.root_group {
+            // 手选保护：用户在当前组内显式选过该节点，且非确认死亡
+            // （间歇性失败不构成越权理由）→ 保持不动。确认死亡仍放行——
+            // 困守死节点 = 断网，且切换不离开用户选择的组。
+            let user_pinned = self.selector.is_pinned(&host, &from, now_ms()).await;
+            if switch_exempt_by_pin(user_pinned, confirmed_dead) {
+                log::info!(
+                    "[guard] 用户手选节点 {} 驻留保护期内，不因{}切换，保持当前",
+                    from, reason
+                );
+                return GuardOutcome::UserPinned { node: from };
+            }
             if let Some(members) = self.client.get_group_members(&host).await {
                 let best = {
                     let t = self.table.read().await;
@@ -516,6 +553,8 @@ impl ActiveHealthGuard {
                     if to != from {
                         match self.client.select_node(&host, &to).await {
                             Ok(()) => {
+                                // 组选择已变，旧手选 pin 失去对象
+                                self.selector.clear_pin(&host).await;
                                 log::warn!(
                                     "[guard] 故障转移（子组 {}）: {} -> {}（{}）",
                                     host, from, to, reason
@@ -536,13 +575,33 @@ impl ActiveHealthGuard {
         }
 
         // 4c. 地区组无健康成员 / 裸节点直挂顶层：把顶层切回被控组，
-        //     优选将在下一 tick 接管（其 emergency / 立即切换负责选点）
+        //     优选将在下一 tick 接管（其 emergency / 立即切换负责选点）。
+        //
+        //     手选保护：顶层当前选择是用户驻留窗口内的手选时，禁止静默
+        //     重指——「用户显式选的路」优先于「守卫认为更好的路」。
+        //     窗口过后（hold_ms，默认 5min）才允许回退，给用户留出反应时间。
+        let root_now = root_group_now(path);
+        if self
+            .selector
+            .is_pinned(&self.cfg.root_group, &root_now, now_ms())
+            .await
+        {
+            log::warn!(
+                "[guard] 顶层 {} 当前选择 {} 为用户手选（驻留期内），不回退 {}，保持当前（{}）",
+                self.cfg.root_group, root_now, selector_group, reason
+            );
+            return GuardOutcome::UserPinned {
+                node: root_now,
+            };
+        }
         match self
             .client
             .select_node(&self.cfg.root_group, &selector_group)
             .await
         {
             Ok(()) => {
+                // 顶层选择已变，旧手选 pin 失去对象
+                self.selector.clear_pin(&self.cfg.root_group).await;
                 log::warn!(
                     "[guard] {} 无健康候选，顶层 {} -> {}，交由优选接管（{}）",
                     host, self.cfg.root_group, selector_group, reason
@@ -593,6 +652,29 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// 顶层（root）组当前的选择 tag
+///
+/// 生效链路 `groups` 形如 `[proxy, SG-auto]`（proxy.now=SG-auto）或
+/// `[proxy]`（proxy.now=裸节点）。前者根组当前选择 = groups[1]，后者 = leaf。
+/// 守卫 4c 回退前据此查询用户是否手选过根组当前选择。
+fn root_group_now(path: &EffectivePath) -> String {
+    if path.groups.len() >= 2 {
+        path.groups[1].clone()
+    } else {
+        path.leaf.clone()
+    }
+}
+
+/// 4b 组内切换门控（纯函数）：用户手选的节点是否免于本次故障转移
+///
+/// 手选 = 显式意图；仅间歇性失败（窗口失败率判据，`confirmed_dead=false`）
+/// 不足以越权——否则用户手选的节点会被网络抖动反复判死、反复替换。
+/// 连续失败（`confirmed_dead=true`）= 节点大概率真死，emergency 语义放行：
+/// 困守死节点 = 100% 断网，且切换不离开用户选择的组。
+fn switch_exempt_by_pin(user_pinned: bool, confirmed_dead: bool) -> bool {
+    user_pinned && !confirmed_dead
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -603,6 +685,39 @@ mod tests {
         let mut c = FailureCounter::default();
         assert!(!c.on_failure(2), "第 1 次失败不该触发");
         assert!(c.on_failure(2), "连续 2 次才触发");
+    }
+
+    // ---- 手选 pin 门控（2026-10-19 修复）----
+
+    #[test]
+    fn root_group_now_prefers_second_group_in_chain() {
+        // proxy.now = SG-auto（用户把顶层切到了地区组）：顶层当前选择是地区组 tag
+        let p = EffectivePath {
+            groups: vec!["proxy".to_string(), "SG-auto".to_string()],
+            leaf: "S1".to_string(),
+        };
+        assert_eq!(root_group_now(&p), "SG-auto");
+    }
+
+    #[test]
+    fn root_group_now_is_leaf_for_bare_top_level_node() {
+        // 裸节点直挂顶层：proxy.now = 叶子本身
+        let p = EffectivePath {
+            groups: vec!["proxy".to_string()],
+            leaf: "X".to_string(),
+        };
+        assert_eq!(root_group_now(&p), "X");
+    }
+
+    #[test]
+    fn intermittent_failure_never_overrides_user_pin() {
+        // 仅窗口失败率（间歇性坏死）判据失效：手选节点不得被切换
+        assert!(switch_exempt_by_pin(true, false));
+        // 连续失败（确认死亡）：emergency 语义，可越 pin（困守死节点=断网）
+        assert!(!switch_exempt_by_pin(true, true));
+        // 非手选节点：正常走故障转移
+        assert!(!switch_exempt_by_pin(false, false));
+        assert!(!switch_exempt_by_pin(false, true));
     }
 
     #[test]
