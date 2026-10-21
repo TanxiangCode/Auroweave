@@ -54,14 +54,16 @@ pub fn run() {
     let sidecar_manager = Arc::new(SidecarManager::new());
     let speedtest_scheduler = Arc::new(SpeedTestScheduler::new());
     let unlock_scheduler = Arc::new(UnlockCheckScheduler::new());
-    // 探测调度器：常驻 test-core + 分层/抖动/退避的延迟测量（唯一真相源）。
-    // 与吞吐测速的短命 test-core 走不同端口段，二者可并存互不阻塞。
+    // 探测调度器（轻平面）：常驻 test-core + 分层/抖动/退避的延迟测量（唯一真相源）。
+    // 承载后台探测、手动延迟与解锁；与吞吐的重平面走不同端口段，二者可并存互不阻塞。
+    let probe_scheduler = Arc::new(ProbeScheduler::new(ProbeConfig::default()));
     // 重平面：吞吐测量的常驻（空闲回收）专属内核。批量与单点共用同一实例，
     // 串行由 plane.acquire() 的时隙锁保证（取代原 TEST_CORE_GLOBAL_LOCK）。
+    // 空闲巡检在 setup 里起——此处还没有 tauri 的 async 运行时上下文，
+    // 提前 tokio::spawn 会 panic。
     let throughput_plane = Arc::new(speedtest::plane::ThroughputPlane::new());
     let throughput_plane_for_exit = throughput_plane.clone();
-    throughput_plane.spawn_idle_reaper();
-    let probe_scheduler = Arc::new(ProbeScheduler::new(ProbeConfig::default()));
+    let throughput_plane_for_setup = throughput_plane.clone();
     let probe_scheduler_for_exit = probe_scheduler.clone();
     // test-core 管理器：Exit 钩子持有（退出清理短命测试内核）；
     // setup 与 run 两个 move 闭包各自捕获一个克隆
@@ -223,6 +225,10 @@ pub fn run() {
         .setup(move |app| {
             let main_window = app.get_webview_window("main")
                 .expect("找不到主窗口，请检查 tauri.conf.json 中的窗口配置");
+
+            // 重平面空闲巡检：一次点测速会装下全池入站，闲置 5 分钟后必须自己
+            // 释放端口段，不能等下一次测速才发现要重建
+            throughput_plane_for_setup.spawn_idle_reaper();
 
             // 初始化系统托盘与右键快捷菜单
             if let Err(e) = system::tray::setup_tray(app.handle()) {
