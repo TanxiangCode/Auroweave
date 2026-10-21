@@ -45,10 +45,6 @@ const DEFAULT_SETTINGS: AppSettings = {
   speed_test_url: DEFAULT_SPEED_TEST_URL,
   speed_test_timeout_secs: 5,
   connection_timeout_secs: 15,
-  latency_test_concurrency: 20,
-  latency_test_timeout_ms: 5000,
-  latency_test_url: "http://www.gstatic.com/generate_204",
-  latency_unified_delay: false,
   latency_persistent_reuse: true,
   pinned_nodes: [],
 

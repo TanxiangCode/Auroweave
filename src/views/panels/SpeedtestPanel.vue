@@ -126,66 +126,8 @@ async function save() {
       <div class="card-body">
         <div class="setting-item">
           <div class="item-label">
-            <span>延迟测试目标 URL</span>
-            <span class="sub-label">节点延迟连通性测试与探测面健康检测的探测端点 (返回 HTTP 204)</span>
-          </div>
-          <input
-            v-model="settingsStore.settings.latency_test_url"
-            type="text"
-            class="text-input"
-            placeholder="http://www.gstatic.com/generate_204"
-            @change="save"
-          />
-        </div>
-
-        <div class="setting-item">
-          <div class="item-label">
-            <span>延迟测试并发数 (Concurrency)</span>
-            <span class="sub-label">一键全量测速时允许的最大并发请求通道数 (推荐: 20~50)</span>
-          </div>
-          <input
-            v-model.number="settingsStore.settings.latency_test_concurrency"
-            type="number"
-            class="num-input"
-            min="1"
-            max="100"
-            @change="save"
-          />
-        </div>
-
-        <div class="setting-item">
-          <div class="item-label">
-            <span>延迟测试超时 (Timeout)</span>
-            <span class="sub-label">单节点完整连接与请求超时阈值 (默认: 5000 ms；高延迟订阅可适当增大)</span>
-          </div>
-          <input
-            v-model.number="settingsStore.settings.latency_test_timeout_ms"
-            type="number"
-            class="num-input"
-            step="500"
-            min="1000"
-            max="10000"
-            @change="save"
-          />
-        </div>
-
-        <div class="setting-item">
-          <div class="item-label">
-            <span>统一延迟统计</span>
-            <span class="sub-label">通过独立 test-core 预热持久连接，统计第二次请求 RTT；更接近 Mihomo unified-delay，结果会同时写回探测表供自动优选使用</span>
-          </div>
-          <input
-            v-model="settingsStore.settings.latency_unified_delay"
-            type="checkbox"
-            class="switch"
-            @change="save"
-          />
-        </div>
-
-        <div class="setting-item">
-          <div class="item-label">
-            <span>统一模式复用预热连接</span>
-            <span class="sub-label">默认开启；关闭后第二次探测使用冷连接，仅用于对照连接复用带来的差异</span>
+            <span>延迟测量复用预热连接</span>
+            <span class="sub-label">默认开启：预热后在同一条连接上测第二次 RTT（稳态延迟）。关闭则第二次走全新冷连接，仅用于对照诊断。此开关同时作用于后台探测与手动测延迟——两者必须同口径，否则结果不可比、也无法合并重复测量</span>
           </div>
           <input
             v-model="settingsStore.settings.latency_persistent_reuse"
@@ -193,6 +135,15 @@ async function save() {
             class="switch"
             @change="save"
           />
+        </div>
+
+        <div class="setting-item">
+          <div class="item-label">
+            <span>探测目标 URL / 超时 / 并发 <span class="readonly-tag">平面级</span></span>
+            <span class="sub-label">延迟测量已统一由常驻探测面承担，这三项不再是「手动测延迟」的独立参数：探测 URL 在分组测速设置里改；超时与并发由探测面按实测调优固定（8000 ms / 64），手动批与后台探测共用同一预算</span>
+          </div>
+          <input type="text" class="text-input readonly" readonly tabindex="-1"
+            value="URL: 分组测速设置 · 超时: 8000ms · 并发: 64" />
         </div>
 
         <div class="setting-item">

@@ -71,20 +71,6 @@ pub enum DelayTestError {
     NodeFailure { status: Option<u16>, message: String },
 }
 
-impl DelayTestError {
-    /// 兼容既有 AppError 消费方（is_transient_delay_error 等字符串判据）
-    pub fn to_app_error(&self) -> AppError {
-        match self {
-            DelayTestError::Transport(m) => AppError::Network(format!("延迟测试请求失败: {}", m)),
-            DelayTestError::NodeFailure { status, message } => AppError::Network(format!(
-                "延迟测试失败: HTTP {} {}",
-                status.map(|s| s.to_string()).unwrap_or_else(|| "?".into()),
-                message
-            )),
-        }
-    }
-}
-
 /// 生效出口链路：从顶层 selector 组递归解析到叶子出站
 ///
 /// `groups` 含顶层组，如 `proxy → SG-auto` 时为 `["proxy", "SG-auto"]`；
@@ -288,15 +274,6 @@ impl ClashApiClient {
                 message: "测速超时或节点不可达".to_string(),
             })
         }
-    }
-
-    /// 获取单节点延迟。
-    /// sing-box 失败路径：504 超时 / 503 不可达 / 404 tag 不存在（body 携带 message），
-    /// 先检查状态码再把服务端真实错误带回上层。
-    pub async fn get_node_delay(&self, node_tag: &str, test_url: &str, timeout_ms: u64) -> Result<u16, AppError> {
-        self.get_node_delay_typed(node_tag, test_url, timeout_ms)
-            .await
-            .map_err(|e| e.to_app_error())
     }
 
     /// 触发 URLTest 组的延迟测试。

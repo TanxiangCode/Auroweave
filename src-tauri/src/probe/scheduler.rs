@@ -13,10 +13,10 @@ use crate::core::test_core::{TestCoreManager, PROBE_PLANE_MAX_NODES, PROBE_PLANE
 use crate::core::parser::ParsedOutbound;
 use log::info;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::RwLock;
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, OnceCell, RwLock};
 
 /// 探测结果分类
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -48,6 +48,12 @@ pub struct ProbeConfig {
     pub fresh_ms: i64,
     /// Standby 层间隔（毫秒；用户可配）
     pub standby_interval_ms: i64,
+    /// 第二次 RTT 是否复用预热建立的连接
+    ///
+    /// **平面级参数，不是每次请求的参数**：后台探测与手动批必须用同一套测量
+    /// 参数，否则两者是不同口径的测量，既无法 in-flight 合流，也会让
+    /// ProbeTable 收到不可比的样本（UI 显示的排名与选点器用的排名分裂）。
+    pub persistent_reuse: bool,
 }
 
 impl Default for ProbeConfig {
@@ -67,6 +73,7 @@ impl Default for ProbeConfig {
             // 每个成功探测过的节点始终新鲜，池子规模反映真实健康度。
             // 370 节点 = 3.1 次/秒，对独立探测面仍属细流。
             standby_interval_ms: 120_000,
+            persistent_reuse: true,
         }
     }
 }
@@ -91,6 +98,217 @@ impl ProbeConfig {
     }
 }
 
+/// 轻平面的端口映射 + in-flight 合流
+///
+/// 单独成结构（而非散在 `ProbeScheduler` 字段里）是为了让 `run_once` 的
+/// `tokio::spawn` 任务能持有它：任务需要 owned 数据，而 `run_once` 只有 `&self`。
+#[derive(Clone)]
+pub struct ProbePlane {
+    /// tag → 专属端口（与 test-core 配置生成顺序严格一致）
+    port_of: Arc<RwLock<HashMap<String, u16>>>,
+    /// 平面世代：端口映射每次重建 +1
+    epoch: Arc<AtomicU64>,
+    /// 同节点的在飞测量：并发请求共享同一次真实测量
+    inflight: Arc<Mutex<HashMap<String, Arc<OnceCell<Option<ProbeOutcome>>>>>>,
+    /// 并发预算：**后台探测与手动批共用**
+    ///
+    /// 两者现在是同一种测量、写同一张表。各自持一个信号量会叠加到 2× 并发，
+    /// 在同一个 sing-box 进程里互相抬高分子——手动批跑一次就把后台样本污染一遍，
+    /// 而这些样本正是选点器的输入。许可在合流单元内部获取，N 个等待者只占 1 个。
+    semaphore: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for ProbePlane {
+    fn default() -> Self {
+        Self::with_concurrency(ProbeConfig::default().concurrency)
+    }
+}
+
+impl ProbePlane {
+    pub fn with_concurrency(concurrency: usize) -> Self {
+        Self {
+            port_of: Arc::new(RwLock::new(HashMap::new())),
+            epoch: Arc::new(AtomicU64::new(0)),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
+            semaphore: Arc::new(tokio::sync::Semaphore::new(concurrency.max(1))),
+        }
+    }
+
+    /// 重写端口映射并推进世代
+    ///
+    /// 世代推进让在飞测量能识别「手上的端口可能已失效」——端口段会因冲突漂移，
+    /// 光看端口号无法发现映射被重排过。
+    pub async fn set_ports(&self, ports: HashMap<String, u16>) {
+        *self.port_of.write().await = ports;
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub async fn ports_snapshot(&self) -> HashMap<String, u16> {
+        self.port_of.read().await.clone()
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    /// 解析节点 tag → (专属端口, 平面世代)
+    pub async fn resolve_port(&self, tag: &str) -> Option<(u16, u64)> {
+        let port = self.port_of.read().await.get(tag).copied()?;
+        Some((port, self.epoch()))
+    }
+
+    /// 测量一个节点的延迟，同节点的并发请求合流为一次真实测量
+    ///
+    /// 后台 `run_once` 与用户手动批共用这一个入口——这正是合流有意义的前提：
+    /// 两条链路必须用同一套测量参数，否则它们是两种口径的测量，合流无从谈起。
+    ///
+    /// 返回 `None` 表示节点不在端口映射里（订阅池外 / 平面未就绪），由调用方
+    /// 决定降级还是记失败。
+    ///
+    /// 合流窗口只覆盖测量期间：首个完成者摘除条目，后续请求重新测量。
+    /// 因此本方法**不是缓存**，不会让手动批拿到陈旧数字。
+    pub async fn measure_node(
+        &self,
+        tag: &str,
+        url: &str,
+        timeout: Duration,
+        persistent_reuse: bool,
+    ) -> Option<ProbeOutcome> {
+        let cell = {
+            let mut map = self.inflight.lock().await;
+            map.entry(tag.to_string())
+                .or_insert_with(|| Arc::new(OnceCell::new()))
+                .clone()
+        };
+        // 闭包只被首个调用者执行，其余调用者的闭包直接丢弃——这就是合流本身。
+        let outcome = cell
+            .get_or_init(|| self.measure_once(tag, url, timeout, persistent_reuse))
+            .await;
+        {
+            let mut map = self.inflight.lock().await;
+            if let Some(existing) = map.get(tag) {
+                if Arc::ptr_eq(existing, &cell) {
+                    map.remove(tag);
+                }
+            }
+        }
+        *outcome
+    }
+
+    /// 一次真实测量；失败且期间平面重建过则按新映射重试一次
+    async fn measure_once(
+        &self,
+        tag: &str,
+        url: &str,
+        timeout: Duration,
+        persistent_reuse: bool,
+    ) -> Option<ProbeOutcome> {
+        let (port, epoch) = self.resolve_port(tag).await?;
+        // 许可在合流单元内部获取：同节点的 N 个并发请求只占 1 个预算
+        let _permit = self.semaphore.acquire().await.ok()?;
+        let outcome = measure_latency(port, url, timeout, persistent_reuse).await;
+        // 平面在测量期间重建过（订阅刷新 / 自愈重启 / 端口段漂移）：这个失败
+        // 可能是打到了已关闭的旧端口，按新映射重试一次再定论。
+        if matches!(outcome, ProbeOutcome::Failure(_)) && self.epoch() != epoch {
+            let (port, _) = self.resolve_port(tag).await?;
+            return Some(measure_latency(port, url, timeout, persistent_reuse).await);
+        }
+        Some(outcome)
+    }
+}
+
+/// 只判「能否拿到响应」会把死节点记成健康：sing-box 的 mixed 入站在无法建立
+/// 出站会话时回 **502 Bad Gateway**，这一跳根本没通。实测（2026-10-21，16 节点
+/// 真实订阅）11 个节点稳定返回 502，旧判据给它们记 `record_success` 并报出
+/// 126~5413ms 的延迟，等于把死节点喂进选点器候选池。
+///
+/// 但也不能一律判状态码：不同节点对探测 URL 可能返回 204 也可能重定向，4xx
+/// 说明请求确实被送到了源站——判这些会把可用节点误杀（探测面既有结论）。
+/// 故判据是**只把 5xx 当失败**。
+fn classify_status(status: reqwest::StatusCode) -> Option<FailureClass> {
+    if status.is_server_error() {
+        // 节点这一跳失败（出站会话建不起来 / 上游网关错误），等同不可达：
+        // 快速退避、不值得立即重试
+        Some(FailureClass::Unreachable)
+    } else {
+        None
+    }
+}
+
+/// 轻平面延迟测量：预热一次，再测第二次 RTT
+///
+/// **后台分层探测与用户手动批共用这一个函数。** 此前两者各有一套实现
+/// （`probe_one` 单次冷连接 GET / `measure_unified_probe_delay` 预热 + 二次
+/// RTT），后果是 in-flight 合流永远命中不了（不同方法即不同测量），且
+/// ProbeTable 会收到两种不可比的样本——UI 显示的延迟排名与选点器使用的排名
+/// 永久分裂。
+///
+/// - `persistent_reuse = true`：复用预热建立的连接测第二次 RTT（稳态延迟）
+/// - `persistent_reuse = false`：丢弃预热客户端，以全新冷连接测第二次 RTT
+///
+/// 预热与被测请求都按 [`classify_status`] 判定：5xx 即失败，不做第二次测量。
+///
+/// 最坏耗时是两次请求各吃满 timeout，但只有「预热成功却测第二次失败」的慢
+/// 节点会走到——预热就失败的死节点只花一次 timeout，与合并前一致。
+async fn measure_latency(
+    port: u16,
+    url: &str,
+    timeout: Duration,
+    persistent_reuse: bool,
+) -> ProbeOutcome {
+    let Some(client) = build_probe_client(port, timeout) else {
+        return ProbeOutcome::Failure(FailureClass::Unknown);
+    };
+
+    // 预热：建立并暖起客户端/节点连接。必须完整消费响应才能可靠复用连接。
+    match client.get(url).send().await {
+        Ok(resp) => {
+            if let Some(c) = classify_status(resp.status()) {
+                return ProbeOutcome::Failure(c);
+            }
+            if let Err(e) = resp.bytes().await {
+                return ProbeOutcome::Failure(classify_error(&e));
+            }
+        }
+        Err(e) => return ProbeOutcome::Failure(classify_error(&e)),
+    }
+
+    let target = if persistent_reuse {
+        client
+    } else {
+        drop(client);
+        match build_probe_client(port, timeout) {
+            Some(c) => c,
+            None => return ProbeOutcome::Failure(FailureClass::Unknown),
+        }
+    };
+
+    let started = std::time::Instant::now();
+    match target.get(url).send().await {
+        Ok(resp) => {
+            if let Some(c) = classify_status(resp.status()) {
+                return ProbeOutcome::Failure(c);
+            }
+            // 读完 body：确认响应完整，同时让连接可复用
+            let _ = resp.bytes().await;
+            let ms = started.elapsed().as_millis().clamp(1, u16::MAX as u128) as u16;
+            ProbeOutcome::Success(ms)
+        }
+        Err(e) => ProbeOutcome::Failure(classify_error(&e)),
+    }
+}
+
+fn build_probe_client(port: u16, timeout: Duration) -> Option<reqwest::Client> {
+    let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).ok()?;
+    reqwest::Client::builder()
+        .proxy(proxy)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .build()
+        .ok()
+}
+
 /// 探测调度器
 pub struct ProbeScheduler {
     config: RwLock<ProbeConfig>,
@@ -98,8 +316,11 @@ pub struct ProbeScheduler {
     table: Arc<RwLock<ProbeTable>>,
     /// 常驻探测内核
     core: Arc<TestCoreManager>,
-    /// tag → 专属端口（与 test-core 配置生成顺序一致）
-    port_of: Arc<RwLock<HashMap<String, u16>>>,
+    /// 端口映射 + in-flight 合流（手动批与后台探测共用）
+    plane: ProbePlane,
+    /// 上次自愈重启失败时刻：冷却期内的重试直接返回，避免 N 个并发调用者
+    /// （调度 tick + 手动批）在 `lifecycle_lock` 上排队各等一次 3s 超时
+    last_heal_failure: Mutex<Option<Instant>>,
     /// 最近一次 refresh 的节点集（自愈重启时重建常驻内核用）
     last_nodes: Arc<RwLock<Option<Vec<ParsedOutbound>>>>,
     /// 选点器：`auto` 改 selector 后的决策方（可为空——内核不可用时跳过）
@@ -115,11 +336,13 @@ pub struct ProbeScheduler {
 
 impl ProbeScheduler {
     pub fn new(config: ProbeConfig) -> Self {
+        let concurrency = config.concurrency;
         Self {
             config: RwLock::new(config),
             table: Arc::new(RwLock::new(ProbeTable::new())),
             core: Arc::new(TestCoreManager::new()),
-            port_of: Arc::new(RwLock::new(HashMap::new())),
+            plane: ProbePlane::with_concurrency(concurrency),
+            last_heal_failure: Mutex::new(None),
             last_nodes: Arc::new(RwLock::new(None)),
             selector: Arc::new(tokio::sync::Mutex::new(None)),
             prev_pinned: tokio::sync::Mutex::new(None),
@@ -256,10 +479,7 @@ impl ProbeScheduler {
             .await?;
 
         // tag → 端口（与 build_test_config 的枚举顺序严格一致；基址以实际生效段为准）
-        let mut ports = HashMap::with_capacity(nodes.len());
-        for (i, n) in nodes.iter().enumerate() {
-            ports.insert(n.tag.clone(), base + i as u16);
-        }
+        let ports = ports_for(&nodes, base);
 
         // 成功就绪后再持久化节点快照
         *self.last_nodes.write().await = Some(nodes.clone());
@@ -284,7 +504,7 @@ impl ProbeScheduler {
                 }
             }
         }
-        *self.port_of.write().await = ports;
+        self.plane.set_ports(ports).await;
         // 节点集变化后旧 pin 记录失效（tag 可能已消失）
         *self.prev_pinned.lock().await = None;
 
@@ -311,7 +531,7 @@ impl ProbeScheduler {
     /// 活跃节点为空或关闭探测时清空调度状态并停止常驻内核（防止下线订阅回魂）
     pub async fn clear(&self) {
         *self.last_nodes.write().await = None;
-        *self.port_of.write().await = HashMap::new();
+        self.plane.set_ports(HashMap::new()).await;
         *self.prev_pinned.lock().await = None;
         self.table.write().await.reset_to(&[], now_ms());
         if let Some(sel) = self.selector.lock().await.clone() {
@@ -345,50 +565,92 @@ impl ProbeScheduler {
         self.table.write().await.pin_active(tag, now_ms());
     }
 
+    /// 确保常驻内核活着，并把端口映射同步到实际生效的基址
+    ///
+    /// 后台 `run_once` 与用户手动批共用这一个入口——手动批直接测量前必须先
+    /// 走这里，否则平面刚死时会整批拿到「端口缺失」。
+    ///
+    /// 常驻内核可能被外部清理/崩溃（status 记录仍在但进程已死）。不做存活校验
+    /// 的后果是探测面对死端口全部失败、健康度归零、守卫“无健康候选”，直至下次
+    /// 订阅变更才恢复（2026-10-17 实录：测速批次的游离清理误伤后，错误持续约
+    /// 25 分钟）。指纹命中且进程存活时零开销（一次锁 + try_wait）。
+    ///
+    /// 重启可能发生端口段漂移（候选段扫描）：返回的 effective_base 与
+    /// PROBE_PLANE_PORT_BASE 不同时必须按同序重建映射，否则测量打到漂移前的
+    /// 死端口（端口缺失 → 手动失败 → 候选池枯竭）。
+    ///
+    /// 失败冷却：`ensure_running` 失败路径最长 3s+，而调度 tick 与手动批会并发
+    /// 进来，全部堆在 `lifecycle_lock` 上各等一次超时。冷却期内的重试直接返回。
+    pub async fn ensure_plane(&self) -> Result<u16, crate::error::AppError> {
+        const HEAL_COOLDOWN: Duration = Duration::from_secs(1);
+        let Some(nodes) = self.last_nodes.read().await.clone() else {
+            return Err(crate::error::AppError::Validation(
+                "探测面尚未就绪（无订阅节点快照）".to_string(),
+            ));
+        };
+        if let Some(at) = *self.last_heal_failure.lock().await {
+            if at.elapsed() < HEAL_COOLDOWN {
+                return Err(crate::error::AppError::Sidecar(
+                    "探测面上次拉起失败，冷却中".to_string(),
+                ));
+            }
+        }
+        match self.core.ensure_running(&nodes, PROBE_PLANE_PORT_BASE).await {
+            Ok(base) => {
+                *self.last_heal_failure.lock().await = None;
+                // 首节点端口与实际基址不符（漂移或映射缺失）→ 按同序重建。
+                // nodes 顺序即 build_test_config 的枚举顺序，i ↔ 端口严格一致。
+                let needs_rebuild = match nodes.first() {
+                    Some(n) => self.plane.resolve_port(&n.tag).await.map(|(p, _)| p) != Some(base),
+                    None => false,
+                };
+                if needs_rebuild {
+                    self.plane.set_ports(ports_for(&nodes, base)).await;
+                    log::warn!(
+                        "[probe] 常驻内核端口段基址 {}，已重建端口映射（{} 节点）",
+                        base,
+                        nodes.len()
+                    );
+                }
+                Ok(base)
+            }
+            Err(e) => {
+                *self.last_heal_failure.lock().await = Some(Instant::now());
+                log::warn!("[probe] 常驻内核自愈重启失败（本轮探测照旧，下轮重试）: {}", e);
+                Err(e)
+            }
+        }
+    }
+
+    /// 轻平面句柄（手动批 / 解锁检测经它测量，与后台探测自动合流）
+    pub fn plane(&self) -> ProbePlane {
+        self.plane.clone()
+    }
+
+    /// 测量一个节点：参数取自平面配置，调用方不得自带（否则口径分裂）
+    ///
+    /// 返回 `None` = 节点不在端口映射里（订阅池外 / 平面未就绪）。
+    pub async fn measure_node(&self, tag: &str) -> Option<ProbeOutcome> {
+        let (url, timeout, reuse) = {
+            let c = self.config.read().await;
+            (
+                c.url.clone(),
+                Duration::from_millis(c.timeout_ms),
+                c.persistent_reuse,
+            )
+        };
+        self.plane.measure_node(tag, &url, timeout, reuse).await
+    }
+
     /// 执行一轮探测：取到期节点 → 受控并发探测 → 回写结果
     ///
     /// 返回本轮实际探测数量。`max_per_round` 保证单轮突发受控。
     pub async fn run_once(&self) -> usize {
         let now = now_ms();
 
-        // 自愈：常驻内核可能被外部清理/崩溃（status 记录仍在但进程已死）。
-        // 每轮先做一次存活校验，死掉即按原节点集重启——否则探测面对死端口
-        // 全部失败、健康度归零、守卫“无健康候选”，直至下次订阅变更才恢复
-        //（2026-10-17 实录：测速批次的游离清理误伤后，错误持续约 25 分钟）。
-        // 指纹命中且进程存活时零开销（一次锁 + try_wait）。
-        //
-        // 重启可能发生端口段漂移（候选段扫描）：返回的 effective_base 与
-        // PROBE_PLANE_PORT_BASE 不同时必须按同序重建 port_of，否则探测
-        // 打到漂移前的死端口（端口缺失 → 手动失败 → 候选池枯竭）。
-        if let Some(nodes) = self.last_nodes.read().await.clone() {
-            match self.core.ensure_running(&nodes, PROBE_PLANE_PORT_BASE).await {
-                Ok(base) => {
-                    // 首节点端口与实际基址不符（漂移或映射缺失）→ 按同序重建。
-                    // nodes 顺序即 build_test_config 的枚举顺序，i ↔ 端口严格一致。
-                    let needs_rebuild = match nodes.first() {
-                        Some(n) => {
-                            self.port_of.read().await.get(&n.tag).copied() != Some(base)
-                        }
-                        None => false,
-                    };
-                    if needs_rebuild {
-                        let mut ports = self.port_of.write().await;
-                        ports.clear();
-                        for (i, n) in nodes.iter().enumerate() {
-                            ports.insert(n.tag.clone(), base + i as u16);
-                        }
-                        log::warn!(
-                            "[probe] 常驻内核端口段基址 {}，已重建端口映射（{} 节点）",
-                            base,
-                            nodes.len()
-                        );
-                    }
-                }
-                Err(e) => {
-                    log::warn!("[probe] 常驻内核自愈重启失败（本轮探测照旧，下轮重试）: {}", e);
-                }
-            }
-        }
+        // 自愈 + 端口映射同步（与手动批共用同一入口，见 ensure_plane）。
+        // 失败已在内部告警；本轮探测照旧，下轮重试。
+        let _ = self.ensure_plane().await;
 
         let due: Vec<String> = {
             let mut t = self.table.write().await;
@@ -398,14 +660,18 @@ impl ProbeScheduler {
             return 0;
         }
 
-        let ports = self.port_of.read().await.clone();
-        let (url, timeout_ms) = {
+        let ports = self.plane.ports_snapshot().await;
+        let (url, timeout, reuse) = {
             let c = self.config.read().await;
-            (c.url.clone(), c.timeout_ms)
+            (
+                c.url.clone(),
+                Duration::from_millis(c.timeout_ms),
+                c.persistent_reuse,
+            )
         };
         let mut tasks = Vec::with_capacity(due.len());
         for tag in due {
-            let Some(port) = ports.get(&tag).copied() else {
+            if !ports.contains_key(&tag) {
                 // 端口缺失（订阅竞态）：作废延迟（不退避——refresh 失败的
                 // 旧路径会在此把新节点全部打入指数退避，候选池长期缩水）
                 let mut t = self.table.write().await;
@@ -413,11 +679,14 @@ impl ProbeScheduler {
                     n.record_manual_failure(now_ms());
                 }
                 continue;
-            };
-            let timeout = Duration::from_millis(timeout_ms);
+            }
+            let plane = self.plane.clone();
             let url = url.clone();
             tasks.push(tokio::spawn(async move {
-                let out = probe_one(port, &url, timeout).await;
+                let out = plane
+                    .measure_node(&tag, &url, timeout, reuse)
+                    .await
+                    .unwrap_or(ProbeOutcome::Failure(FailureClass::Unreachable));
                 (tag, out)
             }));
         }
@@ -515,34 +784,13 @@ impl Default for ProbeScheduler {
     }
 }
 
-/// 单节点探测：经专属端口发一次 HTTP，拿到合法响应即视为可达
-///
-/// 只判「能否拿到响应」——不比对状态码：不同节点对探测 URL 可能返回 204 也
-/// 可能返回 3xx，判状态码会把可用节点误判为失败。
-async fn probe_one(port: u16, url: &str, timeout: Duration) -> ProbeOutcome {
-    let proxy = match reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) {
-        Ok(p) => p,
-        Err(_) => return ProbeOutcome::Failure(FailureClass::Unknown),
-    };
-    let client = match reqwest::Client::builder()
-        .proxy(proxy)
-        .timeout(timeout)
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return ProbeOutcome::Failure(FailureClass::Unknown),
-    };
-
-    let started = std::time::Instant::now();
-    match client.get(url).send().await {
-        Ok(resp) => {
-            // 读完 body：确认响应完整，同时让连接可复用
-            let _ = resp.bytes().await;
-            let ms = started.elapsed().as_millis().clamp(1, u16::MAX as u128) as u16;
-            ProbeOutcome::Success(ms)
-        }
-        Err(e) => ProbeOutcome::Failure(classify_error(&e)),
+/// tag → 专属端口映射（`base + 枚举序号`，与 build_test_config 的顺序严格一致）
+fn ports_for(nodes: &[ParsedOutbound], base: u16) -> HashMap<String, u16> {
+    let mut ports = HashMap::with_capacity(nodes.len());
+    for (i, n) in nodes.iter().enumerate() {
+        ports.insert(n.tag.clone(), base + i as u16);
     }
+    ports
 }
 
 /// 把 reqwest 错误归类为 [`FailureClass`]
@@ -623,5 +871,311 @@ mod tests {
         // 表为空时不得启动任何探测（也不得触碰内核）
         let sch = ProbeScheduler::default();
         assert_eq!(sch.run_once().await, 0);
+    }
+
+    /// 计数式假 mixed 入站：按 HTTP 代理语义收请求、回 204
+    ///
+    /// 返回 (端口, 连接数, 请求数)。连接数区分「预热与被测复用同一连接」和
+    /// 「冷模式另开一条」；请求数用于验证 in-flight 合流。
+    ///
+    /// 用 IP 字面量 URL 避免任何 DNS 依赖（http:// 经 HTTP 代理时客户端只连
+    /// 代理、把绝对 URI 放进请求行，不解析目标主机）。
+    async fn spawn_counting_proxy() -> (
+        u16,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        spawn_proxy_replying(b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n").await
+    }
+
+    /// 同上，但可指定应答状态行（判定 5xx / 4xx 口径用）
+    async fn spawn_proxy_replying(
+        reply: &'static [u8],
+    ) -> (
+        u16,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reqs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (c_counter, r_counter) = (conns.clone(), reqs.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                let (c_counter, r_counter) = (c_counter.clone(), r_counter.clone());
+                c_counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut stream = stream;
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut chunk = [0u8; 512];
+                    loop {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                // 同一连接上可能有多个请求（keep-alive 复用时
+                                // 预热与被测请求走同一条连接），逐个计数并逐个应答
+                                while let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    r_counter.fetch_add(1, Ordering::SeqCst);
+                                    buf.drain(..pos + 4);
+                                    if stream.write_all(reply).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (port, conns, reqs)
+    }
+
+    /// 建一个「端口映射指向假入站」的调度器
+    async fn scheduler_pointing_at(port: u16, tag: &str, reuse: bool) -> Arc<ProbeScheduler> {
+        let sch = Arc::new(ProbeScheduler::default());
+        sch.update_config(ProbeConfig {
+            url: "http://127.0.0.1:9/generate_204".to_string(),
+            timeout_ms: 3_000,
+            persistent_reuse: reuse,
+            ..ProbeConfig::default()
+        })
+        .await;
+        let mut ports = HashMap::new();
+        ports.insert(tag.to_string(), port);
+        sch.plane.set_ports(ports).await;
+        sch
+    }
+
+    #[tokio::test]
+    async fn warm_reuse_measures_second_rtt_on_one_connection() {
+        // 预热 + 被测复用同一条代理连接：这是「稳态延迟」口径的定义
+        let (port, conns, reqs) = spawn_counting_proxy().await;
+        let sch = scheduler_pointing_at(port, "节点A", true).await;
+        assert!(matches!(
+            sch.measure_node("节点A").await,
+            Some(ProbeOutcome::Success(_))
+        ));
+        assert_eq!(conns.load(Ordering::SeqCst), 1, "复用模式不得另开连接");
+        assert_eq!(reqs.load(Ordering::SeqCst), 2, "预热 + 被测各一个请求");
+    }
+
+    #[tokio::test]
+    async fn cold_mode_measures_second_rtt_on_a_new_connection() {
+        // 关闭复用后第二次探测走全新冷连接（对照连接复用带来的差异）
+        let (port, conns, reqs) = spawn_counting_proxy().await;
+        let sch = scheduler_pointing_at(port, "节点A", false).await;
+        assert!(matches!(
+            sch.measure_node("节点A").await,
+            Some(ProbeOutcome::Success(_))
+        ));
+        assert_eq!(conns.load(Ordering::SeqCst), 2, "冷模式必须另开连接");
+        assert_eq!(reqs.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn failure_keeps_its_classification() {
+        // 旧 unified 路径把失败折叠成裸 0，手动批因此拿不到 FailureClass；
+        // 合并后失败必须带分类——退避策略依赖它。
+        let sch = Arc::new(ProbeScheduler::default());
+        // 绑定后立即丢弃监听者，得到一个确定封闭的端口
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut ports = HashMap::new();
+        ports.insert("死节点".to_string(), closed);
+        sch.plane.set_ports(ports).await;
+        assert_eq!(
+            sch.measure_node("死节点").await,
+            Some(ProbeOutcome::Failure(FailureClass::Unreachable))
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_5xx_is_a_node_failure() {
+        // 2026-10-21 实测钉子：真实订阅里 11/16 个节点稳定返回 502，旧判据
+        // 「只判能否拿到响应」把它们记成 record_success 并报出 126~5413ms 延迟，
+        // 等于把死节点喂进选点器候选池。502 = sing-box 建不起出站会话。
+        let (port, _conns, reqs) = spawn_proxy_replying(
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+        )
+        .await;
+        let sch = scheduler_pointing_at(port, "死节点", true).await;
+        assert_eq!(
+            sch.measure_node("死节点").await,
+            Some(ProbeOutcome::Failure(FailureClass::Unreachable))
+        );
+        assert_eq!(
+            reqs.load(Ordering::SeqCst),
+            1,
+            "预热就 5xx 时不得再测第二次（白花一个 timeout）"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_5xx_status_is_still_reachable() {
+        // 判据只砍 5xx：4xx 说明请求确实被送到了源站，节点这一跳是通的。
+        // 一律判 is_success() 会把返回重定向/非 204 的可用节点误杀
+        // （探测面既有结论）。
+        let (port, _conns, reqs) = spawn_proxy_replying(
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+        )
+        .await;
+        let sch = scheduler_pointing_at(port, "节点A", true).await;
+        assert!(
+            matches!(
+                sch.measure_node("节点A").await,
+                Some(ProbeOutcome::Success(_))
+            ),
+            "4xx 应视为可达"
+        );
+        assert_eq!(reqs.load(Ordering::SeqCst), 2, "预热 + 被测各一个请求");
+    }
+
+    #[tokio::test]
+    async fn concurrent_measure_node_coalesces_into_one_measurement() {
+        // in-flight 合流：同节点的 N 个并发请求共享一次真实测量。
+        // 后台探测与手动批共用 measure_node 才有意义——两者参数不同则永远合不上。
+        let (port, _conns, reqs) = spawn_counting_proxy().await;
+        let sch = scheduler_pointing_at(port, "节点A", true).await;
+
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let s = sch.clone();
+            tasks.push(tokio::spawn(async move { s.measure_node("节点A").await }));
+        }
+        let mut outcomes = Vec::new();
+        for t in tasks {
+            outcomes.push(t.await.unwrap());
+        }
+
+        // 一次测量 = 预热 + 被测各一个请求（keep-alive 复用同一连接）
+        assert_eq!(
+            reqs.load(Ordering::SeqCst),
+            2,
+            "合流失效：底层测量被执行了多次"
+        );
+        assert!(
+            outcomes
+                .iter()
+                .all(|o| matches!(o, Some(ProbeOutcome::Success(_)))),
+            "8 个等待者都应拿到成功结果: {:?}",
+            outcomes
+        );
+        let first = outcomes[0];
+        assert!(
+            outcomes.iter().all(|o| *o == first),
+            "所有等待者必须拿到同一个结果对象: {:?}",
+            outcomes
+        );
+    }
+
+    #[tokio::test]
+    async fn coalescing_window_is_not_a_cache() {
+        // 合流窗口只覆盖测量期间。不摘除条目会让 measure_node 退化成永久缓存，
+        // 用户第二次点「测延迟」就拿到上一次的数字。
+        let (port, _conns, reqs) = spawn_counting_proxy().await;
+        let sch = scheduler_pointing_at(port, "节点A", true).await;
+
+        assert!(matches!(
+            sch.measure_node("节点A").await,
+            Some(ProbeOutcome::Success(_))
+        ));
+        assert_eq!(reqs.load(Ordering::SeqCst), 2);
+
+        assert!(matches!(
+            sch.measure_node("节点A").await,
+            Some(ProbeOutcome::Success(_))
+        ));
+        assert_eq!(
+            reqs.load(Ordering::SeqCst),
+            4,
+            "串行的第二次调用必须重新测量，不能吃上次的结果"
+        );
+    }
+
+    #[tokio::test]
+    async fn measure_node_returns_none_for_unmapped_node() {
+        // 订阅池外节点没有专属端口：返回 None，由调用方决定降级还是记失败
+        let (port, _conns, _reqs) = spawn_counting_proxy().await;
+        let sch = scheduler_pointing_at(port, "节点A", true).await;
+        assert_eq!(sch.measure_node("池外节点").await, None);
+    }
+
+    #[tokio::test]
+    #[ignore = "需要当前订阅、sing-box 二进制与网络；用于口径对比取证"]
+    async fn live_probe_plane_latency_distribution() {
+        // 口径统一的阻塞发布取证：跑真实订阅，打出轻平面延迟分布，
+        // 与迁移前 unified 路径的同批样本对比，确认无系统性偏移。
+        let nodes: Vec<_> = crate::commands::subscription::collect_active_outbounds()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|n| crate::core::parser::is_valid_proxy_node(n))
+            .take(16)
+            .collect();
+        assert!(!nodes.is_empty(), "当前订阅没有有效节点");
+
+        let sch = Arc::new(ProbeScheduler::default());
+        sch.refresh(nodes.clone(), false)
+            .await
+            .expect("探测面拉起失败");
+
+        let mut delays: Vec<u16> = Vec::new();
+        for n in &nodes {
+            if let Some(ProbeOutcome::Success(rtt)) = sch.measure_node(&n.tag).await {
+                delays.push(rtt);
+            }
+        }
+        sch.shutdown().await;
+
+        delays.sort_unstable();
+        println!(
+            "live 轻平面延迟: 成功 {}/{} p50={:?} max={:?}",
+            delays.len(),
+            nodes.len(),
+            delays.get(delays.len() / 2),
+            delays.last()
+        );
+        assert!(!delays.is_empty(), "全部节点测量失败");
+    }
+
+    #[tokio::test]
+    async fn set_ports_advances_epoch_so_callers_can_detect_stale_mapping() {
+        // 世代号是「手上这个端口可能已失效」的唯一信号：端口段会因冲突漂移，
+        // 光看端口号无法发现映射被重排过。
+        let plane = ProbePlane::default();
+        assert_eq!(plane.epoch(), 0);
+
+        let mut first = HashMap::new();
+        first.insert("A".to_string(), PROBE_PLANE_PORT_BASE);
+        plane.set_ports(first).await;
+        assert_eq!(plane.epoch(), 1);
+        assert_eq!(
+            plane.resolve_port("A").await,
+            Some((PROBE_PLANE_PORT_BASE, 1))
+        );
+        assert_eq!(plane.resolve_port("B").await, None);
+
+        // 段漂移：同一 tag 换端口，世代推进
+        let mut drifted = HashMap::new();
+        drifted.insert("A".to_string(), PROBE_PLANE_PORT_BASE + 480);
+        plane.set_ports(drifted).await;
+        assert_eq!(
+            plane.resolve_port("A").await,
+            Some((PROBE_PLANE_PORT_BASE + 480, 2))
+        );
+
+        // 清空映射同样推进世代（clear 后在飞测量必须能识别失效）
+        plane.set_ports(HashMap::new()).await;
+        assert_eq!(plane.epoch(), 3);
+        assert_eq!(plane.resolve_port("A").await, None);
     }
 }

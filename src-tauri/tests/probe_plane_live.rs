@@ -50,6 +50,7 @@ async fn probe_plane_scales_and_never_touches_main_instance() {
         url: "http://www.gstatic.com/generate_204".to_string(),
         fresh_ms: 120_000,
         standby_interval_ms: 300_000,
+        persistent_reuse: true,
     });
 
     // ---- 1. 常驻面一次装下全池，零重启 ----

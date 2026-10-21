@@ -1,10 +1,8 @@
 /// IPC 命令 — 智能测速
 /// 作者: TanXiang
 use crate::core::clash_api::ClashApiClient;
-use crate::core::test_core::{
-    plan_batches, TestCoreManager, DEFAULT_PORT_BASE, TEST_CORE_BATCH_SIZE,
-};
 use crate::error::{ApiResponse, AppError};
+use crate::probe::scheduler::{ProbeOutcome, ProbePlane, ProbeScheduler};
 use crate::speedtest::scheduler::SpeedTestScheduler;
 use crate::speedtest::throughput::run_single_throughput_test_with_url;
 use crate::speedtest::ThroughputResult;
@@ -12,7 +10,7 @@ use log::info;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 /// 批量延迟测试取消标志
@@ -35,35 +33,27 @@ pub async fn speedtest_cancel_latency() -> Result<ApiResponse<()>, AppError> {
     Ok(ApiResponse::ok(()))
 }
 
-/// 触发延迟测速（调用 ClashAPI /proxies/{tag}/delay 触发测试，使用配置的 Semaphore 动态并发，削峰平滑调度）
+/// 触发批量延迟测试：全部经轻平面（常驻探测面）测量
 ///
 /// 返回 HashMap<String, u16>：
 /// - delay > 0：测速成功，值为延迟毫秒数
 /// - delay = 0：测速失败（超时或不可达），前端可区分「已测试但失败」与「未测试」
+///
+/// **测量参数不由本函数提供**：URL / 超时 / 并发 / 是否复用预热连接全部取自平面
+/// 配置。后台分层探测与本批必须同口径——否则两者是两种不同的测量，既无法
+/// in-flight 合流，也会让 ProbeTable 收到不可比的样本（UI 显示的延迟排名与
+/// 选点器使用的排名永久分裂）。
 #[tauri::command]
 pub async fn speedtest_run_latency(
     app_handle: AppHandle,
+    probe: State<'_, Arc<ProbeScheduler>>,
     group_tag: String,
     node_tags: Vec<String>,
 ) -> Result<ApiResponse<HashMap<String, u16>>, AppError> {
-    let settings = crate::commands::settings::settings_get_internal(&app_handle);
-    // 削峰限制：默认并发 20，上限 32，防止大批量随机子域并发轰炸触发公共 DNS 限流
-    let concurrency = (settings.latency_test_concurrency as usize).clamp(1, 32);
-
-    let timeout_ms = settings.latency_test_timeout_ms.clamp(500, 30000);
-    let test_url = if settings.latency_test_url.trim().is_empty() {
-        "http://www.gstatic.com/generate_204".to_string()
-    } else {
-        settings.latency_test_url.clone()
-    };
-
     log::info!(
-        "触发 [{}] 分组共 {} 个节点的受控并发延迟测试 (并发上限: {}, 超时: {}ms, URL: {})",
+        "触发 [{}] 分组共 {} 个节点的延迟测试（轻平面）",
         group_tag,
-        node_tags.len(),
-        concurrency,
-        timeout_ms,
-        test_url
+        node_tags.len()
     );
 
     // 空节点列表直接报错，避免启动"0 个节点"的空批次让前端误以为测试完成
@@ -84,7 +74,6 @@ pub async fn speedtest_run_latency(
     let node_tags = match filter_out_group_tags(&clash_client, node_tags).await {
         Ok(v) => v,
         Err(e) => {
-            // 读不到类型时保守放行：内核可能尚未就绪，不该因此让整个测速不可用
             log::warn!("[speedtest] 读取策略组类型失败，跳过组 tag 过滤: {}", e);
             return Ok(ApiResponse::err(
                 AppError::Network(format!("无法校验节点列表（策略组类型读取失败）: {}", e)),
@@ -107,172 +96,134 @@ pub async fn speedtest_run_latency(
     // 命令里调用会占住一个 tokio worker。await 保住「刷新先于探测发出」的顺序。
     let _ = tokio::task::spawn_blocking(crate::system::sysproxy::flush_system_dns_cache).await;
 
-    // 统一延迟模式走 test-core + 持久连接二次请求；关闭时继续使用 ClashAPI /delay。
-    if settings.latency_unified_delay {
-        let results = run_unified_latency_test(
-            app_handle.clone(),
-            group_tag,
-            node_tags,
-            concurrency,
-            timeout_ms,
-            test_url,
-            settings.latency_persistent_reuse,
-        )
-        .await;
-        return Ok(ApiResponse::ok(results));
+    // 平面必须就绪：否则整批节点都拿不到端口，全部记失败
+    if let Err(e) = probe.ensure_plane().await {
+        emit_latency_terminal(&app_handle, node_tags.len());
+        return Ok(ApiResponse::err(
+            AppError::Sidecar(format!("探测面未就绪，无法测延迟: {}", e)),
+            503,
+        ));
     }
 
     let total = node_tags.len();
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
+    let (url, timeout, reuse, concurrency) = {
+        let c = probe.config().await;
+        (
+            c.url.clone(),
+            Duration::from_millis(c.timeout_ms),
+            c.persistent_reuse,
+            c.concurrency.max(1),
+        )
+    };
+    let plane = probe.plane();
+
+    // **有界派发**，不是一次性 spawn 全部节点。
+    //
+    // 一次性 spawn 会让取消形同失效：389 个任务瞬间全部通过取消检查、然后全堵在
+    // 平面的并发信号量里排队，取消标志置位后它们仍会逐个拿到许可把测量跑完。
+    // 现在同时存活的派发任务不超过 `concurrency * 2`，每完成一个才补一个，补位
+    // 前检查取消——取消后在飞的自然收尾，未派发的直接记 0（下方补位循环）。
+    let mut queue = node_tags.clone().into_iter();
     let mut join_set = tokio::task::JoinSet::new();
-
-    for (idx, tag) in node_tags.into_iter().enumerate() {
-        let client = clash_client.clone();
-        let sem = semaphore.clone();
-        let url = test_url.clone();
-        join_set.spawn(async move {
-            if crate::core::parser::is_announcement_or_fake_node(&tag, None, None) {
-                return (tag, 0u16);
-            }
-
-            // 平滑启动调度：每个节点按索引间隔 25ms 平滑推入（上限 2000ms），削平瞬时流量毛刺
-            let stagger_ms = (idx as u64 * 25).min(2000);
-            if stagger_ms > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(stagger_ms)).await;
-            }
-
-            // 检查是否已收到取消指令
-            if LATENCY_CANCELLED.load(Ordering::Relaxed) {
-                return (tag, 0u16);
-            }
-
-            let _permit = sem.acquire().await.ok();
-            if LATENCY_CANCELLED.load(Ordering::Relaxed) {
-                return (tag, 0u16);
-            }
-
-            let first = client.get_node_delay(&tag, &url, timeout_ms).await;
-            let mut delay = match &first {
-                Ok(d) => *d,
-                Err(e) => {
-                    log::debug!("[speedtest] 节点 [{}] 延迟测试失败: {}", tag, e);
-                    0u16
-                }
-            };
-
-            // 仅对「值不值得重试」的失败做一次重试。
-            //
-            // 旧实现对**所有**失败统一「退避 400ms 重试 1 次」。实测该订阅延迟
-            // p50=803ms / p90=1437ms / max=2975ms，超时预算 3000ms——超时的节点
-            // 重试仍然超时，这 400ms + 3s 纯属把整批耗时翻倍：
-            // 370 节点 ÷ 并发 20 = 19 波 × (3s+0.4s+3s) ≈ 121s 最坏耗时。
-            //
-            // 现改为按失败分类决策：只有传输层瞬态错误值得立刻重试；
-            // 超时/不可达/DNS 属确定性失败，直接判失败——探测面会按分类退避后
-            // 在独立进程上重试，既不占用户带宽也不拖慢本批。
-            if delay == 0 && !LATENCY_CANCELLED.load(Ordering::Relaxed) {
-                let transient = match &first {
-                    Err(e) => is_transient_delay_error(e),
-                    Ok(_) => false,
-                };
-                if transient {
-                    if let Ok(retry_d) = client.get_node_delay(&tag, &url, timeout_ms).await {
-                        delay = retry_d;
-                    }
-                }
-            }
-
-            (tag, delay)
-        });
+    let mut in_flight = 0usize;
+    let window = concurrency.saturating_mul(2);
+    while in_flight < window {
+        let Some(tag) = queue.next() else { break };
+        in_flight += 1;
+        join_set.spawn(measure_tag(
+            plane.clone(),
+            tag,
+            url.clone(),
+            timeout,
+            reuse,
+        ));
     }
 
     let mut results = HashMap::new();
-    let mut pending_records: Vec<(String, u16)> = Vec::new();
-    let mut current_index = 0;
-
-    while let Some(res) = join_set.join_next().await {
-        if let Ok((tag, delay)) = res {
-            current_index += 1;
-
-            // 实时向前端广播批量测延迟进度
-            let _ = app_handle.emit(
-                "latency-test-progress",
-                LatencyProgressPayload {
-                    current_index: current_index.min(total),
-                    total,
-                    current_node: tag.clone(),
-                    delay,
-                },
+    let mut pending_records = Vec::new();
+    let mut done_index = 0usize;
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok((tag, delay)) = joined {
+            record_latency_result(
+                &app_handle,
+                &mut done_index,
+                total,
+                &mut results,
+                &mut pending_records,
+                tag,
+                delay,
             );
-
-            // 持久化延迟历史（0=失败也留痕，可看节点存活趋势）——先攒批
-            pending_records.push((tag.clone(), delay));
-            results.insert(tag, delay);
+        }
+        in_flight = in_flight.saturating_sub(1);
+        if LATENCY_CANCELLED.load(Ordering::Relaxed) {
+            continue; // 取消后不再补位
+        }
+        if let Some(tag) = queue.next() {
+            in_flight += 1;
+            join_set.spawn(measure_tag(
+                plane.clone(),
+                tag,
+                url.clone(),
+                timeout,
+                reuse,
+            ));
         }
     }
 
-    // 与测速/解锁统一使用空节点终止哨兵。前端不能只依赖 invoke Promise 的 finally：
-    // 大批量任务若前端保护性超时，迟到的进度事件仍会到达，必须有后端权威终止事件收尾。
-    if let Err(e) = app_handle.emit(
-        "latency-test-progress",
-        LatencyProgressPayload {
-            current_index: total,
-            total,
-            current_node: String::new(),
-            delay: 0,
-        },
-    ) {
-        log::warn!("[speedtest] 发送延迟测试终止事件失败: {}", e);
+    // 取消后未派发的节点、以及任务 panic 等异常未覆盖的节点，一律补 0，
+    // 保证进度事件数与 total 一致。与测速/解锁统一使用空节点终止哨兵：前端
+    // 不能只依赖 invoke Promise 的 finally——大批量任务若前端保护性超时，
+    // 迟到的进度事件仍会到达，必须有后端权威终止事件收尾。
+    for tag in &node_tags {
+        if !results.contains_key(tag) {
+            record_latency_result(
+                &app_handle,
+                &mut done_index,
+                total,
+                &mut results,
+                &mut pending_records,
+                tag.clone(),
+                0,
+            );
+        }
     }
+    emit_latency_terminal(&app_handle, total);
 
     // 攒批写库：300 节点原逐条 fsync，合并为单事务（spawn_blocking 不阻塞 async worker）
     if !pending_records.is_empty() {
+        let records: Vec<(String, u64, u64, Option<u64>)> = pending_records
+            .into_iter()
+            .map(|(tag, delay)| (tag, 0, 0, Some(delay as u64)))
+            .collect();
         tokio::task::spawn_blocking(move || {
-            crate::core::stats_db::add_speedtest_records_batch(
-                pending_records
-                    .into_iter()
-                    .map(|(tag, delay)| (tag, 0, 0, Some(delay as u64)))
-                    .collect(),
-            );
+            crate::core::stats_db::add_speedtest_records_batch(records);
         });
     }
 
-    // 不再触发内核 URLTest 组级重选。
+    // 回灌探测表。手动批与后台探测现在同口径，回灌不会给表引入第二种样本。
+    // 失败用 record_manual_failure（不增 fail_streak、不进退避）：一次失败不
+    // 代表节点真死，指数退避会让健康节点长期缺席自动切换的候选池。退避是
+    // 后台探测的职责——它按 FailureClass 分类决定。
     //
-    // 旧实现在前端刚探完 370 个节点之后，又让内核对该组再全量探一次
-    // （trigger_urltest_group_delay），与 180s 周期心跳撞在一起，等于把探测量
-    // 翻倍；而选点职责现已归探测面（唯一真相源 + 独立进程），内核侧重复测量
-    // 只会重新把探测流量压回主实例——正是 15s 超时的成因。
-    //
-    // 同时把本批结果灌回探测表：用户手动点「测延迟」是一次高意图全量测量，
-    // 不应让这些结果只停留在 speedtest_history 而与调度器状态脱节。
-    // 失败结果用 record_manual_failure（不进退避）：主实例拥塞/瞬态下的一次
-    // 失败不代表节点真死，record_failure 的指数退避会让健康节点长期缺席
-    // 自动切换的候选池。
-    let probe_state: Option<std::sync::Arc<crate::probe::scheduler::ProbeScheduler>> =
-        app_handle.try_state::<std::sync::Arc<crate::probe::scheduler::ProbeScheduler>>().map(|s| s.inner().clone());
-    if let Some(sch) = probe_state {
-        let table = sch.table();
-        let snapshot: Vec<(String, u16)> = results
-            .iter()
-            .map(|(t, d)| (t.clone(), *d))
-            .collect();
-        tauri::async_runtime::spawn(async move {
-            let mut t = table.write().await;
-            let now = chrono::Utc::now().timestamp_millis();
-            for (tag, d) in snapshot {
-                if let Some(n) = t.get_mut(&tag) {
-                    if d > 0 {
-                        n.record_success(d, now);
-                    } else {
-                        n.record_manual_failure(now);
-                    }
+    // 合流场景下同一次测量会被写两遍（后台那一遍带退避语义）：record_success
+    // 多推一个样本，32 窗口取中位数下影响可忽略。
+    {
+        let table = probe.table();
+        let mut t = table.write().await;
+        let now = chrono::Utc::now().timestamp_millis();
+        for (tag, delay) in &results {
+            if let Some(n) = t.get_mut(tag) {
+                if *delay > 0 {
+                    n.record_success(*delay, now);
+                } else {
+                    n.record_manual_failure(now);
                 }
             }
-        });
+        }
     }
 
-    log::info!("延迟测试完成: 成功 {} / 失败 {} / 总计 {}",
+    log::info!(
+        "延迟测试完成: 成功 {} / 失败 {} / 总计 {}",
         results.values().filter(|&&d| d > 0).count(),
         results.values().filter(|&&d| d == 0).count(),
         results.len()
@@ -328,93 +279,26 @@ fn is_group_type(t: &str) -> bool {
     )
 }
 
-/// 判定延迟测试失败是否为「传输层瞬态错误」（值得立即重试一次）
+/// 单节点延迟测量任务
 ///
-/// 与探测面 `FailureClass::worth_retry_now` 保持同一判据：只有 TLS 握手类
-/// 瞬态错误值得重试；超时 / 不可达 / DNS 失败都是确定性结果，重试只会让
-/// 整批耗时翻倍（实测 370 节点最坏 121s）。
-fn is_transient_delay_error(e: &AppError) -> bool {
-    let AppError::Network(msg) = e else {
-        return false;
-    };
-    let m = msg.to_lowercase();
-    // 504 = 内核侧探测超时（确定性：节点就是慢/死）
-    // 503 = 不可达（确定性）
-    // 握手/证书类瞬态错误才重试
-    !m.contains("504")
-        && !m.contains("503")
-        && !m.contains("超时")
-        && !m.contains("timeout")
-        && !m.contains("不可达")
-        && (m.contains("tls")
-            || m.contains("handshake")
-            || m.contains("握手")
-            || m.contains("证书")
-            || m.contains("connection reset")
-            || m.contains("reset by peer"))
-}
-
-fn build_unified_probe_client(port: u16, timeout_ms: u64) -> Option<reqwest::Client> {
-    let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{}", port)).ok()?;
-    reqwest::Client::builder()
-        .proxy(proxy)
-        .pool_idle_timeout(Duration::from_secs(30))
-        .connect_timeout(Duration::from_millis(timeout_ms))
-        .timeout(Duration::from_millis(timeout_ms + 1_500))
-        .build()
-        .ok()
-}
-
-async fn measure_unified_request(client: &reqwest::Client, test_url: &str) -> Option<u16> {
-    let started = Instant::now();
-    let response = client.get(test_url).send().await.ok()?;
-    if !response.status().is_success() {
-        return None;
-    }
-    response.bytes().await.ok()?;
-    Some(
-        started
-            .elapsed()
-            .as_millis()
-            .clamp(1, u16::MAX as u128) as u16,
-    )
-}
-
-/// 统一延迟单节点探测：先预热；按配置复用同一连接或新建冷连接测量。
-async fn measure_unified_probe_delay(
-    port: u16,
-    test_url: &str,
-    timeout_ms: u64,
-    persistent_reuse: bool,
-) -> u16 {
+/// 并发预算由平面持有（与后台探测共用同一个信号量），本批不再另设：两个独立
+/// 信号量会叠加到 2× 并发，在同一个 sing-box 进程里互相抬高分子，而后台样本
+/// 正是选点器的输入。
+async fn measure_tag(
+    plane: ProbePlane,
+    tag: String,
+    url: String,
+    timeout: Duration,
+    reuse: bool,
+) -> (String, u16) {
     if LATENCY_CANCELLED.load(Ordering::Relaxed) {
-        return 0;
+        return (tag, 0);
     }
-    let client = match build_unified_probe_client(port, timeout_ms) {
-        Some(client) => client,
-        None => return 0,
+    let delay = match plane.measure_node(&tag, &url, timeout, reuse).await {
+        Some(ProbeOutcome::Success(rtt)) => rtt,
+        _ => 0,
     };
-
-    // 第一次请求负责建立并预热客户端/节点连接；必须完整消费响应才能可靠复用连接。
-    let warmup = match client.get(test_url).send().await {
-        Ok(response) if response.status().is_success() => response,
-        _ => return 0,
-    };
-    if warmup.bytes().await.is_err() || LATENCY_CANCELLED.load(Ordering::Relaxed) {
-        return 0;
-    }
-
-    if persistent_reuse {
-        return measure_unified_request(&client, test_url).await.unwrap_or(0);
-    }
-
-    // 高级对照模式：丢弃预热客户端，以全新连接测第二次 RTT。
-    drop(client);
-    let cold_client = match build_unified_probe_client(port, timeout_ms) {
-        Some(client) => client,
-        None => return 0,
-    };
-    measure_unified_request(&cold_client, test_url).await.unwrap_or(0)
+    (tag, delay)
 }
 
 fn emit_latency_terminal(app: &AppHandle, total: usize) {
@@ -452,157 +336,6 @@ fn record_latency_result(
     );
     results.insert(tag.clone(), delay);
     pending.push((tag, delay));
-}
-
-/// test-core 统一延迟全量流程：每批一组，复用同一 HTTP 客户端连接测二次 RTT。
-///
-/// 注：`group_tag` 已不再用于触发内核组级重选（探测流量不得回到主实例），
-/// 保留参数是为了不改动调用方签名与既有日志语义。
-async fn run_unified_latency_test(
-    app: AppHandle,
-    #[allow(unused_variables)] group_tag: String,
-    node_tags: Vec<String>,
-    concurrency: usize,
-    timeout_ms: u64,
-    test_url: String,
-    persistent_reuse: bool,
-) -> HashMap<String, u16> {
-    let total = node_tags.len();
-    let mut results = HashMap::new();
-    let mut pending_records = Vec::new();
-    let mut done_index = 0usize;
-
-    // 与测速/解锁共享 test-core 全局锁，覆盖配置写入、子进程启动和停止的完整生命周期。
-    // 排队反馈 + 等锁期间取消即时收尾（2026-10-20 实录：解锁批/测速批握着锁时，
-    // 统一延迟批同样零反馈干等；LATENCY_CANCELLED 是原子标志，可被取消检查闭包消费）。
-    let _core_guard = crate::core::test_core::acquire_global_lock_with_feedback(
-        || {
-            let _ = app.emit(
-                "latency-test-progress",
-                LatencyProgressPayload {
-                    current_index: 0,
-                    total,
-                    current_node: "排队中：等待其他批量任务让出测试内核…".to_string(),
-                    // 0：排队事件不是任何节点的真实延迟；前端处理器以
-                    // current_index > 0 守卫 Map 回填，不会把它写进结果表
-                    delay: 0,
-                },
-            );
-        },
-        || LATENCY_CANCELLED.load(Ordering::Relaxed),
-    )
-    .await;
-    if _core_guard.is_none() || LATENCY_CANCELLED.load(Ordering::Relaxed) {
-        for tag in &node_tags {
-            record_latency_result(&app, &mut done_index, total, &mut results, &mut pending_records, tag.clone(), 0);
-        }
-        emit_latency_terminal(&app, total);
-        return results;
-    }
-
-    let pool = crate::commands::subscription::collect_active_outbounds().unwrap_or_default();
-    let resolved: Vec<Option<crate::core::parser::ParsedOutbound>> = node_tags
-        .iter()
-        .map(|tag| {
-            pool.iter()
-                .find(|node| &node.tag == tag && crate::core::parser::is_valid_proxy_node(node))
-                .cloned()
-        })
-        .collect();
-    let settings = crate::commands::settings::settings_get_internal(&app);
-    let port_base = if settings.test_core_port_base > 0 { settings.test_core_port_base } else { DEFAULT_PORT_BASE };
-    let core_manager = TestCoreManager::new();
-    log::info!(
-        "[speedtest] 开始 unified-delay 测试 (节点: {}, 并发: {}, 批大小: {})",
-        total, concurrency, TEST_CORE_BATCH_SIZE
-    );
-
-    for batch_indices in plan_batches(total, TEST_CORE_BATCH_SIZE) {
-        if LATENCY_CANCELLED.load(Ordering::Relaxed) { break; }
-        let valid: Vec<(String, crate::core::parser::ParsedOutbound)> = batch_indices
-            .iter()
-            .filter_map(|&index| resolved[index].as_ref().map(|node| (node_tags[index].clone(), node.clone())))
-            .collect();
-        let valid_nodes: Vec<crate::core::parser::ParsedOutbound> = valid.iter().map(|(_, node)| node.clone()).collect();
-        if valid_nodes.is_empty() {
-            for &index in &batch_indices {
-                record_latency_result(&app, &mut done_index, total, &mut results, &mut pending_records, node_tags[index].clone(), 0);
-            }
-            continue;
-        }
-
-        let base = match core_manager.spawn(&valid_nodes, port_base).await {
-            Ok(base) => base,
-            Err(e) => {
-                log::warn!("[speedtest] unified-delay test-core 拉起失败: {}", e);
-                for (tag, _) in valid {
-                    record_latency_result(&app, &mut done_index, total, &mut results, &mut pending_records, tag, 0);
-                }
-                continue;
-            }
-        };
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
-        let mut join_set = tokio::task::JoinSet::new();
-        for (port_seq, (tag, _)) in valid.into_iter().enumerate() {
-            let sem = semaphore.clone();
-            let url = test_url.clone();
-            join_set.spawn(async move {
-                let _permit = sem.acquire().await.ok();
-                let delay =
-                    measure_unified_probe_delay(base + port_seq as u16, &url, timeout_ms, persistent_reuse)
-                        .await;
-                (tag, delay)
-            });
-        }
-        while let Some(joined) = join_set.join_next().await {
-            if let Ok((tag, delay)) = joined {
-                record_latency_result(
-                    &app,
-                    &mut done_index,
-                    total,
-                    &mut results,
-                    &mut pending_records,
-                    tag,
-                    delay,
-                );
-            }
-        }
-        core_manager.stop().await;
-    }
-    // 取消或异常未覆盖的节点补 0，并保证进度/终止事件完整收尾。
-    for tag in &node_tags {
-        if !results.contains_key(tag) {
-            record_latency_result(
-                &app,
-                &mut done_index,
-                total,
-                &mut results,
-                &mut pending_records,
-                tag.clone(),
-                0,
-            );
-        }
-    }
-    if !pending_records.is_empty() {
-        tokio::task::spawn_blocking(move || {
-            crate::core::stats_db::add_speedtest_records_batch(
-                pending_records
-                    .into_iter()
-                    .map(|(tag, delay)| (tag, 0, 0, Some(delay as u64)))
-                    .collect(),
-            );
-        });
-    }
-    emit_latency_terminal(&app, total);
-
-    // 同上：不再触发内核 URLTest 组级重选（探测流量不得回到主实例）
-    log::info!(
-        "[speedtest] unified-delay 完成: 成功 {} / 失败 {} / 总计 {}",
-        results.values().filter(|&&delay| delay > 0).count(),
-        results.values().filter(|&&delay| delay == 0).count(),
-        results.len()
-    );
-    results
 }
 
 /// 测速的 selector 降级路径会临时切换主实例出站组——期间必须挂起
@@ -824,104 +557,5 @@ mod tests {
     }
 
     use super::*;
-    use crate::core::test_core::single_node_port_base;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[tokio::test]
-    async fn unified_probe_reuses_one_proxy_connection() {
-        LATENCY_CANCELLED.store(false, Ordering::Relaxed);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let connections = Arc::new(AtomicUsize::new(0));
-        let server_connections = connections.clone();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            server_connections.fetch_add(1, Ordering::SeqCst);
-            let mut buffer = vec![0u8; 4096];
-            loop {
-                let read = socket.read(&mut buffer).await.unwrap();
-                if read == 0 { break; }
-                socket.write_all(b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n").await.unwrap();
-            }
-        });
-
-        let delay =
-            measure_unified_probe_delay(port, "http://www.gstatic.com/generate_204", 3_000, true)
-                .await;
-        server.abort();
-        assert!(delay > 0);
-        assert_eq!(connections.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn unified_probe_cold_mode_uses_new_connection() {
-        LATENCY_CANCELLED.store(false, Ordering::Relaxed);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let connections = Arc::new(AtomicUsize::new(0));
-        let server_connections = connections.clone();
-        let server = tokio::spawn(async move {
-            loop {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                server_connections.fetch_add(1, Ordering::SeqCst);
-                tokio::spawn(async move {
-                    let mut buffer = vec![0u8; 4096];
-                    loop {
-                        let read = socket.read(&mut buffer).await.unwrap_or(0);
-                        if read == 0 { break; }
-                        let _ = socket.write_all(
-                            b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n",
-                        ).await;
-                    }
-                });
-            }
-        });
-
-        let delay =
-            measure_unified_probe_delay(port, "http://www.gstatic.com/generate_204", 3_000, false)
-                .await;
-        server.abort();
-        assert!(delay > 0);
-        assert_eq!(connections.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    #[ignore = "requires a current subscription and network access"]
-    async fn live_unified_probe_current_subscription() {
-        LATENCY_CANCELLED.store(false, Ordering::Relaxed);
-        let nodes: Vec<_> = crate::commands::subscription::collect_active_outbounds()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|node| crate::core::parser::is_valid_proxy_node(node))
-            .take(16)
-            .collect();
-        assert!(!nodes.is_empty(), "current subscription has no valid node");
-        let _guard = crate::core::test_core::acquire_global_lock().await;
-        let core = TestCoreManager::new();
-        let base = core
-            .spawn(&nodes, single_node_port_base(DEFAULT_PORT_BASE))
-            .await
-            .unwrap();
-        let mut tasks = tokio::task::JoinSet::new();
-        for (index, _) in nodes.into_iter().enumerate() {
-            tasks.spawn(async move {
-                measure_unified_probe_delay(
-                    base + index as u16,
-                    "http://www.gstatic.com/generate_204",
-                    5_000,
-                    true,
-                )
-                .await
-            });
-        }
-        let mut delays = Vec::new();
-        while let Some(joined) = tasks.join_next().await {
-            if let Ok(delay) = joined { delays.push(delay); }
-        }
-        core.stop().await;
-        let success = delays.iter().filter(|&&delay| delay > 0).count();
-        println!("live unified delay: {}/{} nodes succeeded", success, delays.len());
-        assert!(success > 0);
-    }
 }

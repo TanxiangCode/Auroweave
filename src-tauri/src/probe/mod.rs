@@ -66,6 +66,9 @@ pub fn pipeline_configs_from_settings(
     settings: &crate::commands::settings::AppSettings,
 ) -> (crate::probe::scheduler::ProbeConfig, crate::probe::selector::SelectorConfig) {
     let mut probe_cfg = crate::probe::scheduler::ProbeConfig::default();
+    // 测量口径是平面级的：这个开关同时决定后台探测与手动批的第二次 RTT 是否
+    // 复用预热连接。两者必须一致，否则是两种口径的测量，无法合流也不可比。
+    probe_cfg.persistent_reuse = settings.latency_persistent_reuse;
     let mut sel_cfg = crate::probe::selector::SelectorConfig::default();
     if let Some(cfg) = settings.group_configs.get("auto") {
         if let Some(secs) = cfg.interval.filter(|s| *s > 0) {
