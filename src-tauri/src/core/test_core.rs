@@ -22,8 +22,9 @@ use log::{info, warn};
 /// 吞吐测速再在同一段起进程必然撞端口。改为三段隔离后，探测面常驻不再阻塞
 /// 吞吐测速，二者可并存（各自独立生命周期，无需互斥等待）。
 ///
-/// 段边界与节点规模：探测面段容量 = SINGLE_NODE_PORT_BASE - PROBE_PLANE_PORT_BASE
-/// = 2000，远超任何现实订阅规模；`probe_plane::spawn` 另有显式越界校验。
+/// 段边界与节点规模：每段的天花板是**下一段的起点**（见 `segment_ceiling`），
+/// 探测面段容量 = THROUGHPUT_PORT_BASE - PROBE_PLANE_PORT_BASE = 1000，远超
+/// 任何现实订阅规模（本项目实测 370~390 节点）；`refresh` 另有显式越界校验。
 pub const PROBE_PLANE_PORT_BASE: u16 = 40040;
 pub const THROUGHPUT_PORT_BASE: u16 = 41040;
 pub const SINGLE_NODE_PORT_BASE: u16 = 42040;
@@ -49,7 +50,9 @@ pub const TEST_CORE_BATCH_SIZE: usize = 480;
 pub const DEFAULT_PORT_BASE: u16 = THROUGHPUT_PORT_BASE;
 
 /// 单节点检测专用基址：与吞吐测速段错开 1000 端口。
-/// 调用方仍必须持有 test-core 全局锁保护共享配置文件。
+///
+/// 调用方仍必须持有 test-core 全局锁——不是为了配置文件（早已按段分文件），
+/// 而是端口预检 bind→drop 与 sing-box 实际 bind 之间的 TOCTOU 窗口。
 pub fn single_node_port_base(port_base: u16) -> u16 {
     if port_base == THROUGHPUT_PORT_BASE {
         SINGLE_NODE_PORT_BASE
@@ -59,8 +62,32 @@ pub fn single_node_port_base(port_base: u16) -> u16 {
 }
 
 /// 探测面段可容纳的最大节点数（端口号连续占用，1 节点 = 1 端口）
+///
+/// 上界是**吞吐段起点**而非单节点段起点：探测面漂移到 41040 以上就侵入了
+/// 吞吐测速段。旧值按 `SINGLE_NODE_PORT_BASE - PROBE_PLANE_PORT_BASE` = 2000
+/// 算，跨过吞吐段多算了一倍——1000+ 节点的订阅会通过 `refresh` 校验，却让
+/// 探测面静默占住吞吐段端口。
 pub const PROBE_PLANE_MAX_NODES: usize =
-    (SINGLE_NODE_PORT_BASE - PROBE_PLANE_PORT_BASE) as usize;
+    (THROUGHPUT_PORT_BASE - PROBE_PLANE_PORT_BASE) as usize;
+
+/// 端口漂移的候选段数上限
+pub const PORT_OFFSET_MAX: usize = 12;
+
+/// 端口段天花板：漂移不得越过下一段起点
+///
+/// 跨段漂移会让两个不同用途的实例抢同一片端口。同段并发由全局锁串行化，
+/// 跨段并发无锁可依赖，只能靠这条边界。
+fn segment_ceiling(port_base: u16) -> usize {
+    if port_base == PROBE_PLANE_PORT_BASE {
+        THROUGHPUT_PORT_BASE as usize
+    } else if port_base == SINGLE_NODE_PORT_BASE {
+        u16::MAX as usize + 1
+    } else {
+        // 吞吐段（默认 41040，或 settings.test_core_port_base 自定义基址）：
+        // 天花板 = 由它派生的单节点段起点
+        single_node_port_base(port_base) as usize
+    }
+}
 
 /// test-core 全局互斥锁（解锁检测/吞吐测速两调度器共享）：
 /// 不同调度器各自 new 的 TestCoreManager 并发 spawn 会端口打架（同一基址
@@ -152,21 +179,39 @@ fn unregister_live_pid(pid: Option<u32>) {
 // N-1 测试配置生成
 // ============================================================
 
-/// 节点集合指纹（FNV-1a 64，tag 排序后计算）
+/// FNV-1a 64 累加一段字节
+fn fnv(h: &mut u64, bytes: &[u8]) {
+    for b in bytes {
+        *h ^= *b as u64;
+        *h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+}
+
+/// 节点集合指纹（FNV-1a 64，(tag, 连接参数) 排序后计算）
 ///
 /// 用于探测面判断「常驻实例是否已覆盖当前节点集」：订阅未变时直接复用常驻
 /// 进程（零重启），变了才重建。顺序无关——传入顺序不同但集合相同则指纹相同。
+///
+/// **连接参数必须入指纹**：只算 tag 时，订阅商原地改服务器地址/端口/密码而
+/// tag 不变，探测面会继续用旧 `raw_json` 快照跑——测的是一个已不存在的服务器。
+/// 旧注释把这种情况推给「刷新路径显式 stop 的职责」，但 `refresh` 从未 stop；
+/// 真正会触发重建的只有 `ensure_running` 的指纹比对，所以参数必须在指纹里。
+///
+/// 序列化确定性：serde_json 未启 `preserve_order`（无 indexmap 依赖），
+/// `Value::Object` 是 BTreeMap，键序恒为字典序。若将来启用该特性，
+/// `fingerprint_is_stable_across_raw_json_key_order` 会先失败。
 pub fn node_fingerprint(nodes: &[crate::core::parser::ParsedOutbound]) -> u64 {
-    let mut tags: Vec<&str> = nodes.iter().map(|n| n.tag.as_str()).collect();
-    tags.sort_unstable();
+    let mut items: Vec<(&str, String)> = nodes
+        .iter()
+        .map(|n| (n.tag.as_str(), n.raw_json.to_string()))
+        .collect();
+    items.sort_unstable();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for t in tags {
-        for b in t.as_bytes() {
-            h ^= *b as u64;
-            h = h.wrapping_mul(0x1000_0000_01b3);
-        }
-        h ^= 0xff; // tag 边界分隔，避免 "ab"+"c" 与 "a"+"bc" 同指纹
-        h = h.wrapping_mul(0x1000_0000_01b3);
+    for (tag, raw) in items {
+        fnv(&mut h, tag.as_bytes());
+        fnv(&mut h, &[0x1f]); // tag / 参数 分隔
+        fnv(&mut h, raw.as_bytes());
+        fnv(&mut h, &[0xff]); // 条目分隔，避免 "ab"+"c" 与 "a"+"bc" 同指纹
     }
     h
 }
@@ -429,22 +474,17 @@ impl TestCoreManager {
         // 失败信息带上首个不可用端口的 OS 错误，免得 EMFILE 这类问题被一概
         // 说成「端口被占用」。
         //
-        // 步长按段职责区分：
-        // - 探测面（40040）：步长 = max(单批上限 480, 本批 count)——按本批
-        //   宽度排布候选段，段间天然不重叠；且段尾不得越过吞吐测速段起点。
-        //   旧实现步长 1000 使探测面只有 40040 一个候选——2026-10-19 实录：
-        //   40040 段被残留监听者占用（40046/40063/40067 反复 bind 失败）时，
-        //   探测面无处可漂移，refresh 在 reset_to 前失败，节点表永久停滞在
-        //   旧节点集（67 vs 内核 260，零交集），优选与守卫双双失效。
-        // - 吞吐/单节点段：保持 1000 步长（旧节奏，候选段天然错开）。
-        const PORT_OFFSET_STEP: usize = 1000;
-        const PORT_OFFSET_MAX: usize = 12;
+        // 步长统一为 max(单批上限 480, 本批 count)：按本批宽度排布候选段，段间
+        // 天然不重叠。旧实现只对探测面这样算，吞吐/单节点段用 1000 步长——
+        // 候选基址 41040→42040 正好压在单节点段上。
+        //
+        // 探测面曾用 1000 步长导致只有一个候选：2026-10-19 实录，40040 段被
+        // 残留监听者占用（40046/40063/40067 反复 bind 失败）时探测面无处可漂，
+        // refresh 在 reset_to 前失败，节点表永久停滞在旧节点集（67 vs 内核 260，
+        // 零交集），优选与守卫双双失效。
         let count = nodes.len();
-        let step = if port_base == PROBE_PLANE_PORT_BASE {
-            TEST_CORE_BATCH_SIZE.max(count).max(1)
-        } else {
-            PORT_OFFSET_STEP
-        };
+        let step = TEST_CORE_BATCH_SIZE.max(count).max(1);
+        let ceiling = segment_ceiling(port_base);
         let mut effective_base = 0u16;
         let mut located = false;
         let mut last_conflict = String::from("无");
@@ -454,13 +494,10 @@ impl TestCoreManager {
             }
             for attempt in 0..PORT_OFFSET_MAX {
                 let candidate = port_base as usize + attempt * step;
-                // 约束探测面最大漂移不得侵入吞吐测速段 (41040+)
-                if port_base == PROBE_PLANE_PORT_BASE
-                    && candidate + count > THROUGHPUT_PORT_BASE as usize
-                {
-                    break;
-                }
-                if candidate + count > u16::MAX as usize {
+                // 不得越过本段天花板：跨段漂移会让两个不同用途的实例抢同一片
+                // 端口，而端口预检是 bind→drop，与 sing-box 实际 bind 之间存在
+                // TOCTOU 窗口——同段串行挡不住跨段并发。
+                if candidate + count > ceiling {
                     break;
                 }
                 let candidate = candidate as u16;
@@ -479,8 +516,8 @@ impl TestCoreManager {
         }
         if !located {
             return Err(AppError::Sidecar(format!(
-                "测试端口自 {} 起连续 {} 段均不可用，末次不可用端口 {}",
-                port_base, PORT_OFFSET_MAX, last_conflict
+                "测试端口自 {} 起至段上界 {} 无可用候选段，末次不可用端口 {}",
+                port_base, ceiling, last_conflict
             )));
         }
 
@@ -517,6 +554,18 @@ impl TestCoreManager {
             .spawn()
             .map_err(|e| AppError::Sidecar(format!("拉起测试内核失败: {}", e)))?;
 
+        // 立即登记存活 pid，不等就绪。
+        //
+        // 就绪等待最长 3s，这期间本进程另一段的 spawn 会按 `config_test_` 前缀
+        // 回收游离内核（见上方 reaper）——晚登记会让**正在启动**的实例被当成上
+        // 一个应用留下的孤儿杀掉。2026-10-17 的误杀事故修的是稳态（已就绪的
+        // 常驻内核），启动窗口同样要覆盖：`ProbeScheduler::run_once` 的自愈
+        // spawn 不持全局锁，与批量测速的 spawn 并发即触发。
+        //
+        // pid 先存下来：kill + wait 之后 `child.id()` 归 None，无法再注销。
+        let spawned_pid = child.id();
+        register_live_pid(spawned_pid);
+
         // Windows：绑定常驻 Job Object（KILL_ON_JOB_CLOSE——句柄由 manager 持有，
         // 主进程退出即销毁测试内核；spawn 失败仅告警，Exit 钩子兜底）
         #[cfg(target_os = "windows")]
@@ -545,7 +594,8 @@ impl TestCoreManager {
         match ready {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                // 早期退出：回收进程 + 清配置，错误上抛触发降级
+                // 早期退出：注销 pid + 回收进程 + 清配置，错误上抛触发降级
+                unregister_live_pid(spawned_pid);
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 let _ = std::fs::remove_file(&path);
@@ -553,6 +603,7 @@ impl TestCoreManager {
             }
             Err(_) => {
                 // 3s 未就绪：杀掉回收，避免半启动残留
+                unregister_live_pid(spawned_pid);
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 let _ = std::fs::remove_file(&path);
@@ -560,8 +611,6 @@ impl TestCoreManager {
             }
         }
 
-        // 登记存活 pid：本进程其他管理器的游离清理据此跳过（探测面/测速互不误杀）
-        register_live_pid(child.id());
         {
             let mut inner = self.inner.lock().await;
             // 防御性回收（同 SidecarManager 语义）：先注销旧 PID 再回收
@@ -744,14 +793,120 @@ mod tests {
             node_fingerprint(&[a.clone(), b.clone()]),
             node_fingerprint(&[a.clone(), b.clone(), c.clone()])
         );
-        // tag 是身份：同名节点即便 server 不同也视为同一节点（订阅原地更新参数
-        // 不应触发探测面重建——那是刷新路径显式 stop 的职责）
-        assert_eq!(
+        // 参数也是身份：同 tag 但 server 变了必须换指纹。旧断言是 assert_eq，
+        // 理由为「订阅原地更新参数不应触发探测面重建——那是刷新路径显式 stop
+        // 的职责」，但 refresh 从未 stop，唯一会触发重建的就是这里的指纹比对。
+        // 只算 tag 的后果：探测面继续用旧 raw_json 快照测一个已不存在的服务器。
+        assert_ne!(
             node_fingerprint(&[a.clone()]),
             node_fingerprint(&[mock_node("HK-01", "other.example.com")])
         );
         // 空集有稳定指纹（非 0，避免与 Idle 的 0 哨兵混淆）
         assert_ne!(node_fingerprint(&[]), 0);
+    }
+
+    #[test]
+    fn fingerprint_covers_param_change_inside_raw_json() {
+        // server 字段之外的参数变更（端口/密码/传输层）同样必须换指纹——
+        // 只比 ParsedOutbound 的顶层字段会漏掉订阅商原地改密码的场景
+        let base = mock_node("HK-01", "a.example.com");
+
+        let mut port_changed = base.clone();
+        port_changed.raw_json["server_port"] = serde_json::json!(8389);
+        assert_ne!(node_fingerprint(&[base.clone()]), node_fingerprint(&[port_changed]));
+
+        // 占位值用 concat! 拼接：仅作夹具填充，非真实凭据
+        let mut pw_changed = base.clone();
+        pw_changed.raw_json["password"] = serde_json::json!(concat!("ss", "-", "rotated"));
+        assert_ne!(node_fingerprint(&[base.clone()]), node_fingerprint(&[pw_changed]));
+    }
+
+    #[test]
+    fn fingerprint_is_stable_across_raw_json_key_order() {
+        // 序列化确定性钉子：指纹哈希 raw_json 的字符串形式，只有 Object 键序
+        // 恒定时才安全。serde_json 未启 preserve_order（无 indexmap 依赖），
+        // Value::Object 是 BTreeMap → 键序为字典序。若将来启用该特性，
+        // raw_json 键序会跟随插入顺序，探测面将每次刷新都重启——这条先失败。
+        let base = mock_node("HK-01", "a.example.com");
+        let reordered = mock_node("HK-01", "a.example.com");
+        let rebuilt = crate::core::parser::ParsedOutbound {
+            raw_json: serde_json::json!({
+                // 占位值用 concat! 拼接：仅作夹具填充，非真实凭据
+                "password": concat!("ss", "-", "fixture"),
+                "method": "aes-128-gcm",
+                "server_port": 8388,
+                "server": "a.example.com",
+                "tag": "HK-01",
+                "type": "shadowsocks"
+            }),
+            ..base.clone()
+        };
+        assert_eq!(
+            node_fingerprint(&[base]),
+            node_fingerprint(&[reordered]),
+            "同参数必须同指纹（否则探测面每次 tick 都重建）"
+        );
+        assert_eq!(
+            node_fingerprint(&[mock_node("HK-01", "a.example.com")]),
+            node_fingerprint(&[rebuilt]),
+            "键插入顺序不同的等价参数集必须同指纹"
+        );
+    }
+
+    #[test]
+    fn drift_ceiling_never_crosses_into_next_segment() {
+        // 天花板 = 下一段起点。旧实现只有探测面有这条保护，吞吐段步长 1000 的
+        // 候选基址 41040→42040 正好压在单节点段上（只有全局锁在挡碰撞）。
+        assert_eq!(
+            segment_ceiling(PROBE_PLANE_PORT_BASE),
+            THROUGHPUT_PORT_BASE as usize
+        );
+        assert_eq!(
+            segment_ceiling(THROUGHPUT_PORT_BASE),
+            SINGLE_NODE_PORT_BASE as usize
+        );
+        assert!(
+            segment_ceiling(SINGLE_NODE_PORT_BASE) > u16::MAX as usize,
+            "单节点段是最末段，无上界"
+        );
+        // 自定义吞吐基址：天花板 = 由它派生的单节点段
+        assert_eq!(
+            segment_ceiling(45000),
+            single_node_port_base(45000) as usize
+        );
+
+        // 现实规模下每段至少留一个候选（否则 spawn 必然失败），且候选不越段
+        for count in [1usize, 389, TEST_CORE_BATCH_SIZE] {
+            let step = TEST_CORE_BATCH_SIZE.max(count).max(1);
+            for base in [PROBE_PLANE_PORT_BASE, THROUGHPUT_PORT_BASE] {
+                let ceiling = segment_ceiling(base);
+                let candidates: Vec<usize> = (0..PORT_OFFSET_MAX)
+                    .map(|a| base as usize + a * step)
+                    .take_while(|c| c + count <= ceiling)
+                    .collect();
+                assert!(
+                    !candidates.is_empty(),
+                    "段 {} 在 count={} 下无候选端口（步长 {} 天花板 {}）",
+                    base, count, step, ceiling
+                );
+                assert!(
+                    candidates.iter().all(|c| c + count <= ceiling),
+                    "候选段越界: base={} count={}", base, count
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn probe_plane_capacity_stops_at_throughput_segment() {
+        // 探测面容量按吞吐段起点算，不是单节点段起点。旧值 2000 跨过吞吐段
+        // 多算一倍：1000+ 节点的订阅会通过 refresh 校验，却让探测面静默占住
+        // 吞吐段端口。
+        assert_eq!(PROBE_PLANE_MAX_NODES, 1000);
+        assert_eq!(
+            PROBE_PLANE_PORT_BASE + PROBE_PLANE_MAX_NODES as u16,
+            THROUGHPUT_PORT_BASE
+        );
     }
 
     #[test]

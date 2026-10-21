@@ -649,9 +649,11 @@ pub async fn speedtest_run_single(
         .find(|n| n.tag == node_tag && crate::core::parser::is_valid_proxy_node(n))
     {
         let core = crate::core::test_core::TestCoreManager::new();
-        // 单节点也必须持有 test-core 全局锁：所有实例共享 config_test.json。
+        // 单节点也必须持有 test-core 全局锁：与批量吞吐同段，端口预检（bind→drop）
+        // 与 sing-box 实际 bind 之间有 TOCTOU 窗口。配置文件不是共享的——早已
+        // 按段分文件（config_test_{base}.json）。
         let _core_guard = crate::core::test_core::acquire_global_lock().await;
-        // 单节点错开 +500 端口段；全局锁负责配置/进程互斥。
+        // 单节点错开 +1000 端口段；全局锁负责端口预检的原子性。
         match core
             .spawn(std::slice::from_ref(&node), crate::core::test_core::single_node_port_base(port_base))
             .await
