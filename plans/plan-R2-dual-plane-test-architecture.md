@@ -193,27 +193,36 @@ plan R 把探测面当作「既有专属端口，已就位」的可信执行面�
 | 用例 | 断言 | 覆盖 |
 |------|------|------|
 | 漂移不越段 | 吞吐段起始端口被占 → 候选基址 + count 恒 ≤ 段上界，绝不落入 42040（钉住 P0-1） | ✅ `drift_ceiling_never_crosses_into_next_segment` + `probe_plane_capacity_stops_at_throughput_segment` |
-| 启动窗口不被误杀 | A 段实例处于「已 spawn 未就绪」状态时 B 段执行 spawn → A 的 pid 不被 reaper 回收（钉住 P0-2） | ⚠️ **代码已改、无自动化用例**：reaper 是进程级 pgrep，单测需真起两个 sing-box。建议手工验证或留集成用例 |
+| 解锁与吞吐可并行 | 解锁批（轻平面）与吞吐批（重平面）同时在飞 → 两者都完成、轻平面不被重平面时隙挡住 | ✅ `tests/dual_plane_acceptance.rs`（**架构验收**）：延迟+解锁在 5.91s 完成，**此刻吞吐任务仍在运行**；端口段实测轻 40050..40051 / 重 41040..41041 不重叠；吞吐自身测出非零（下载 0.01 / 上传 0.18 Mbps）。判据不用耗时阈值——解锁本身就要几秒，任何「几秒」线都是拍出来的；「结果到手时对方还在跑」是无阈值的事实 |
+| 启动窗口不被误杀 | A 段实例处于「已 spawn 未就绪」状态时 B 段执行 spawn → A 的 pid 不被 reaper 回收（钉住 P0-2） | ❌ **不自动化**。在测试里跑 `reap_foreign_cores` 会按 `config_test_` 前缀杀掉**正在运行的应用**的测试内核——登记表是进程内静态的，测试进程看不到应用实例的 pid。这条只能靠 `spawn()` 内「登记在就绪等待之前」的代码顺序保证，两个失败分支都配了 `unregister_live_pid` |
+| 平面重启单飞 | N 个并发任务同时发现平面死亡 → `ensure_running` 只触发一次重启 | ⚠️ **代码已实现（1s 冷却），无自动化用例**：需要一个可持续失败的 `resolve_binary_path`/端口预检才能进失败分支，注入代价高于价值 |
+| 单点降级也串行 | 批量吞吐在飞 + 单点吞吐走 selector 降级 → 两者不同时压用户出口 | ⚠️ 互斥机制本身已测（`heavy_plane_serves_batch_and_single_serially` 第 2 段排队 300ms、`rotation_lock_is_exclusive`）；缺的只是「降级那行确实调用了 `plane.acquire()`」的接线断言，要伪造整个 Tauri 命令状态 |
 | 指纹覆盖参数变更 | tag 集不变、server 地址变 → 指纹变化 → 探测面重启（钉住 P0-3） | ✅ `fingerprint_is_order_independent_and_change_sensitive`（断言已反转）+ `fingerprint_covers_param_change_inside_raw_json` + `fingerprint_is_stable_across_raw_json_key_order`（preserve_order 哨兵） |
 | in-flight 合流 | 同一 node 并发 N 次延迟请求 → 底层测量恰好 1 次，N 个等待者拿到同一结果 | ✅ `concurrent_measure_node_coalesces_into_one_measurement`（8 并发 → 2 个 HTTP 请求）+ `coalescing_window_is_not_a_cache`（串行第二次必须重测） |
 | 口径统一（**阻塞发布**） | 迁移前后同一批节点的延迟分布无系统性偏移 | ✅ 实测取证 + 结论写入根因报告；过程中发现并修掉 502 判据缺陷 |
 | 状态判据 | 5xx 记失败且不测第二次；2xx/3xx/4xx 视为可达；失败带 FailureClass | ✅ `gateway_5xx_is_a_node_failure` + `non_5xx_status_is_still_reachable` + `failure_keeps_its_classification` |
 | epoch 过期重试 | 任务持有 `(port, epoch)` 期间平面重建 → 识别过期 → 按新映射重试一次；世代未变时不得重试 | ✅ `stale_epoch_retries_once_on_the_new_mapping`（黑洞端口制造跨越重建的测量）+ `failure_without_epoch_change_is_not_retried` + `set_ports_advances_epoch_so_callers_can_detect_stale_mapping` |
-| 平面重启单飞 | N 个并发任务同时发现平面死亡 → 只重启一次 | ⚠️ **代码已改（1s 冷却）、无自动化用例**：需构造 spawn 持续失败 |
 | 解锁期间选点挂起 | 解锁批在飞时 `AutoSelector.run_once` 返回 `Hold`；批结束（含取消/失败）后恢复 | ✅ `suspended_selector_holds_and_touches_nothing` + `suspend_flag_defaults_off`（selector.rs 此前**完全没有**这两条覆盖）。「批结束必恢复」由单一入口/出口结构保证，未见断言 |
 | 轮换不重叠 | 吞吐降级与解锁降级不得同时改用户出口 | ✅ `rotation_lock_is_exclusive`（两路降级现共用 `core/egress_rotation` 一个许可） |
 | 吞吐时隙互斥 | 时隙被占用时第二个请求必须排队 | ✅ `heavy_plane_serves_batch_and_single_serially` 第 2 段（实测排队 300ms，`#[ignore]` 需二进制）；`oversized_pool_is_rejected_before_spawning` 钉容量护栏 |
-| 单点降级也串行 | 批量吞吐在飞 + 单点吞吐走 selector 降级 → 两者不同时压用户出口 | ⚠️ **代码已改（降级测速也 `plane.acquire()`）、无自动化用例** |
 | 整批取消 | 批任务取消 → 未开始任务作废、在飞任务自然收尾、终止哨兵事件必达 | ✅ 部分：`unlock_one_drops_queued_work_when_cancelled`、`measure_node_returns_none_for_unmapped_node`。哨兵必达沿用既有前端用例（vitest `batch-task-progress`） |
 | 手选保护不回归 | 吞吐/解锁轮换期间 `set_probe_suspended` 生效、结束后恢复 | ✅ selector 30+ 既有测试全绿 |
 | 守卫独立 | 守卫仍走主实例 `/delay` 并写 `record_observed`，不进任何平面 | ✅ guard 未被改动，其既有用例全绿 |
 | 重平面端到端 | 端口落在吞吐段、健康节点测出非零吞吐、stop 后映射清空 | ✅ `heavy_plane_serves_batch_and_single_serially`（实测 41040-41051、非零 2/12） |
 | 轻平面端到端 | 真实订阅拉起、按 tag 取端口、测出延迟分布 | ✅ `live_probe_plane_latency_distribution`（实测 p50 1104ms） |
 
-**未覆盖的三条**（启动窗口误杀 / 重启单飞 / 单点降级串行）都是「需要真起子进程或真失败」
-一类，单测代价高。它们的共同特征是**只在竞态窗口内出问题**，建议合入一次手工验证：
-批量测速跑到一半重启探测面、并发点开单点测速、观察日志有无 `已清理 N 个游离测试内核`
-打到常驻实例。
+### 三条未自动化覆盖项的处置
+
+- **启动窗口不被误杀**：主动**不做**。在测试里调 `reap_foreign_cores` 会按
+  `config_test_` 前缀杀掉正在运行的应用自己的测试内核——登记表是**进程内静态**
+  的，测试进程看不到应用实例的 pid。写这个测试的代价是让 `cargo test --ignored`
+  变成一件会破坏用户环境的事，不可接受。改由代码顺序保证（登记在就绪等待之前，
+  两个失败分支各配 `unregister_live_pid`）。
+- **平面重启单飞**：冷却已实现，但要触发它需要注入一个持续失败的
+  `resolve_binary_path` 或占满 12 个候选段，构造成本高于这条 6 行守卫的价值。
+- **单点降级也串行**：互斥机制与轮换锁都已各自有测试，缺的仅是降级那一行的
+  接线断言，要伪造整个 Tauri 命令状态。手工验证路径：批量测速跑起来后立刻
+  点一个池外节点单点测速，观察两者是否串行推进。
 
 ## 7. 风险与取舍
 
