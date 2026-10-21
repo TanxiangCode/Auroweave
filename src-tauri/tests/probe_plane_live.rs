@@ -252,16 +252,25 @@ async fn guard_fails_over_when_current_node_dies() {
     sel.set_members(vec!["DEAD".into(), "GOOD".into()]).await;
 
     let guard = ActiveHealthGuard::new(
-        HealthGuardConfig { url: "http://www.gstatic.com/generate_204".into(),
-                            timeout_ms: 2000, interval_ms: 200, fail_threshold: 2 },
+        HealthGuardConfig {
+            url: "http://www.gstatic.com/generate_204".into(),
+            timeout_ms: 2000,
+            interval_ms: 200,
+            fail_threshold: 2,
+            // 本测试内核 route.final = "auto"：守卫从顶层组出发解析**用户真实
+            // 生效出口**，root_group 给错会让它整场测不到 DEAD
+            root_group: "auto".into(),
+            ..Default::default()
+        },
         table.clone(),
         sel.clone(),
-    ).with_client(client.clone());
+    )
+    .with_client(client.clone());
 
-    // 确认初始状态：auto 选中 DEAD
-    let now_sel = sel.current_selection().await;
-    eprintln!("初始 auto.now = {:?}", now_sel);
-    assert_eq!(now_sel.as_deref(), Some("DEAD"), "前置：auto 应选中 DEAD");
+    // 确认初始状态：auto 选中 DEAD（内核真相，不是内存里的观测缓存）
+    let (now_sel, members) = sel.current_group_state().await.expect("读不到 auto 组状态");
+    eprintln!("初始 auto.now = {:?}，成员 {:?}", now_sel, members);
+    assert_eq!(now_sel, "DEAD", "前置：auto 应选中 DEAD");
 
     // 驱动守卫直到完成故障转移（上限 ~6s）
     let t0 = Instant::now();
