@@ -135,6 +135,10 @@ export const useUnlockStore = defineStore("unlock", () => {
   async function checkSingle(nodeTag: string, withIp = true) {
     checkingNodes.value.add(nodeTag);
     checkingNodes.value = new Set(checkingNodes.value);
+    // 2026-10-20：启动即清旧徽章——重测时旧结果不再顶着"已完成"观感
+    const cleared = { ...unlockMap.value };
+    delete cleared[nodeTag];
+    unlockMap.value = cleared;
     try {
       const res = await runUnlockCheckSingle(nodeTag, [], withIp);
       if (res.success && res.data) {
@@ -163,6 +167,13 @@ export const useUnlockStore = defineStore("unlock", () => {
     activeBatchTags = [...nodeTags];
     activeBatchTags.forEach((tag) => checkingNodes.value.add(tag));
     checkingNodes.value = new Set(checkingNodes.value);
+    // 2026-10-20：启动即清除本批旧解锁徽章（同 speedtest store 语义）——
+    // 旧 yes/no/risky 徽章不残留，未出结果的节点只显示转圈
+    const clearedUnlock = { ...unlockMap.value };
+    nodeTags.forEach((tag) => {
+      delete clearedUnlock[tag];
+    });
+    unlockMap.value = clearedUnlock;
     // 立即铺一条 0/total 进度：首个事件要等 test-core 拉起并跑完第一个节点才发，
     // 留空会让进度条在开头一段时间内完全缺席，取消按钮也就无从点起
     batchProgress.value = {

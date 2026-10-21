@@ -87,8 +87,53 @@ impl UnlockCheckScheduler {
         let mixed_port = crate::speedtest::get_mixed_port(&app);
 
         tokio::spawn(async move {
-            // 全局 test-core 互斥：与吞吐测速调度器共享（并发 spawn 端口打架）
-            let _core_guard = crate::core::test_core::acquire_global_lock().await;
+            let mut persist_batch: Vec<UnlockCheckResult> = Vec::with_capacity(total);
+            let mut done_index: usize = 0;
+            let mut cancelled = false;
+
+            // 全局 test-core 互斥：与吞吐测速/统一延迟调度器共享（并发 spawn 端口打架）。
+            // 排队反馈 + 等锁期间取消即时收尾（2026-10-20 实录：389 节点串行测速
+            // 握着锁 20-40 分钟，解锁批排在后面零反馈，前端只有假的 0/total 进度条，
+            // 用户以为卡死；等锁期间点取消也要等整批测速跑完才生效）。
+            let cancel_seen = std::sync::atomic::AtomicBool::new(false);
+            let _core_guard = crate::core::test_core::acquire_global_lock_with_feedback(
+                || {
+                    let _ = app.emit(
+                        "unlock-check-progress",
+                        UnlockBatchProgress {
+                            current_index: 0,
+                            total,
+                            current_node: "排队中：等待其他批量任务让出测试内核…".to_string(),
+                            result: None,
+                        },
+                    );
+                },
+                || {
+                    if cancel_seen.load(std::sync::atomic::Ordering::SeqCst) {
+                        return true;
+                    }
+                    // try_recv 消费取消消息：借 AtomicBool 记住「已取消」，
+                    // 避免后续循环重复 try_recv 永远返回空
+                    if rx.try_recv().is_ok() {
+                        cancel_seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            .await;
+            if cancel_seen.load(std::sync::atomic::Ordering::SeqCst) {
+                cancelled = true;
+            }
+            if _core_guard.is_none() {
+                // 等锁期间被取消：不发节点检测、不起进程，直接终止事件收尾
+                // （前端 store 的 isTerminal 分支复位全部批次状态）
+                info!("批量解锁检测在排队等锁期间被取消，直接收尾");
+                finish_batch(&app, persist_batch, total, true).await;
+                return;
+            }
+
             info!(
                 "开始批量解锁检测 (共 {} 节点, 服务: {:?}, IP 层: {}, 并发: {})",
                 total,
@@ -96,10 +141,6 @@ impl UnlockCheckScheduler {
                 with_ip,
                 concurrency
             );
-
-            let mut persist_batch: Vec<UnlockCheckResult> = Vec::with_capacity(total);
-            let mut done_index: usize = 0;
-            let mut cancelled = false;
 
             // tag → 订阅池节点匹配（未命中=订阅刚刷新节点已消失，记 Failed）
             let nodes_for_tags: Vec<(String, Option<crate::core::parser::ParsedOutbound>)> =

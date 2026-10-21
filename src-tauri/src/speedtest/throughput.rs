@@ -216,7 +216,69 @@ async fn measure_download(
 }
 
 
+/// 上传测速端点：Cloudflare 为主，httpbin 兜底。
+///
+/// 背景（2026-10-20 实录）：`speed.cloudflare.com/__up` 在所有节点出口
+/// （机场机房 IP）100% 连接级失败——stats.dat 近 24h 753 条测速记录
+/// `upload_bps` 全为 0，而直连同一端点 200 正常。CF 对机房 IP 的风控
+/// 与机场封堵两种形态都会让上行恒显示 0。httpbin.org/post 经节点出口
+/// 实测 200 可达，作为兜底至少能测出真实上行。
+const UPLOAD_URLS: [&str; 2] = [
+    "https://speed.cloudflare.com/__up",
+    "https://httpbin.org/post",
+];
+
+/// 单端点上传尝试的结局（换源决策的依据）
+enum UploadAttempt {
+    /// 测出有效上行（bps）
+    Measured(u64),
+    /// 出口不可达（首包超时）——换源也无用，别再白等一个 wait
+    Unreachable,
+    /// 端点拒绝（连接成功但状态码非 2xx，如 CF 风控 403）或连接级失败——
+    /// 出口是活的，换备用源可能有用
+    Rejected(String),
+}
+
+/// 上传测速：主端点失败（封禁/连接失败）时换备用源，出口不可达（首包
+/// 超时）则不换——给死节点省一个 wait 的首包预算。
 async fn measure_upload(client: &reqwest::Client, duration_secs: u64) -> Result<u64, AppError> {
+    for (index, url) in UPLOAD_URLS.iter().enumerate() {
+        match upload_via(client, duration_secs, url).await {
+            UploadAttempt::Measured(bps) => {
+                if index > 0 {
+                    log::info!(
+                        "[throughput] 主上传源不可用，已切换备用源: {}",
+                        endpoint_label(url)
+                    );
+                }
+                return Ok(bps);
+            }
+            UploadAttempt::Unreachable => {
+                log::warn!(
+                    "[throughput] 上传测速源不可达（首包超时），不再换源: {}",
+                    endpoint_label(url)
+                );
+                return Ok(0);
+            }
+            UploadAttempt::Rejected(reason) => {
+                log::warn!(
+                    "[throughput] 上传测速源被拒 [{}]: {}",
+                    endpoint_label(url),
+                    reason
+                );
+                // 继续循环：换备用源
+            }
+        }
+    }
+    Ok(0)
+}
+
+/// 单端点循环上传（分块计时）。返回语义见 `UploadAttempt`。
+async fn upload_via(
+    client: &reqwest::Client,
+    duration_secs: u64,
+    url: &str,
+) -> UploadAttempt {
     let start = Instant::now();
     let duration = Duration::from_secs(duration_secs);
     let mut uploaded_bytes: u64 = 0;
@@ -234,7 +296,7 @@ async fn measure_upload(client: &reqwest::Client, duration_secs: u64) -> Result<
         let res = match timeout(
             wait,
             client
-                .post("https://speed.cloudflare.com/__up")
+                .post(url)
                 .body(reqwest::Body::from(payload))
                 .send(),
         )
@@ -243,29 +305,33 @@ async fn measure_upload(client: &reqwest::Client, duration_secs: u64) -> Result<
             Ok(r) => r,
             Err(_) => {
                 log::warn!("[throughput] 上传测速首包超时（区别于真实 0 带宽）");
-                break;
+                return UploadAttempt::Unreachable;
             }
         };
 
-        if let Ok(r) = res {
-            if r.status().is_success() {
-                uploaded_bytes += payload.len() as u64;
-            } else {
-                log::warn!("[throughput] 上传测速收到非成功状态: {}", r.status());
-                break;
+        match res {
+            Ok(r) => {
+                if r.status().is_success() {
+                    uploaded_bytes += payload.len() as u64;
+                } else {
+                    // 连接成功但被拒（如 CF 对机房 IP 的风控）：出口是活的，
+                    // 换源可能有用。带真实状态码——此前统一文案吃掉线索。
+                    return UploadAttempt::Rejected(format!("HTTP {}", r.status()));
+                }
             }
-        } else {
-            log::warn!("[throughput] 上传测速请求失败: 网络错误（区别于真实 0 带宽）");
-            break;
+            Err(e) => {
+                // 网络错误带真实原因：此前统一文案让「机房 IP 被 CF 风控」
+                // 与「机场封端口」无法区分，排查全靠猜。
+                return UploadAttempt::Rejected(format!("网络错误: {}", e));
+            }
         }
     }
 
     let elapsed = start.elapsed().as_secs_f64();
-
     if elapsed > 0.1 && uploaded_bytes > 0 {
-        Ok((uploaded_bytes as f64 / elapsed) as u64)
+        UploadAttempt::Measured((uploaded_bytes as f64 / elapsed) as u64)
     } else {
-        Ok(0)
+        UploadAttempt::Unreachable
     }
 }
 
@@ -359,5 +425,97 @@ mod tests {
             result.download_bps as f64 / 1024.0 / 1024.0
         );
         assert!(result.download_bps > 0);
+    }
+
+    /// 本地 HTTP 出站：对任意 POST 一律 403（模拟 CF 对机房 IP 的风控拒绝）。
+    /// 先排空请求体再回 403：reqwest 上传 1MB body 期间服务端若提前断开，
+    /// send() 会报「error sending request」而不是收到 403（测试抖动根因）。
+    async fn rejecting_egress() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        // 排空 body（上传块正好 1MB）再响应：reqwest 上传期间
+                        // 服务端若提前断开，send() 会报「error sending request」
+                        // 而不是收到 403。排空上限必须等于 body 大小——上限大于
+                        // body 时 read 会阻塞等不存在的后续字节，服务端永远不应答。
+                        let mut drained = 0usize;
+                        let mut buf = [0u8; 8192];
+                        while drained < 1024 * 1024 {
+                            match stream.read(&mut buf).await {
+                                Ok(0) => break,
+                                Ok(n) => drained += n,
+                                Err(_) => break,
+                            }
+                        }
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    });
+                }
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn upload_attempt_unreachable_when_egress_black_holes() {
+        // 黑洞出站（连得上、永不回话）：结局必须是 Unreachable——首包超时
+        // 说明节点出口不可达，换备用源也只是再等一个 wait。
+        let port = black_hole_egress().await;
+        let client = reqwest::Client::builder()
+            .proxy(Proxy::all(format!("http://127.0.0.1:{}", port)).unwrap())
+            .build()
+            .unwrap();
+
+        let started = Instant::now();
+        let outcome = upload_via(&client, 1, "https://example.com/__up").await;
+        assert!(
+            matches!(outcome, UploadAttempt::Unreachable),
+            "黑洞出站应判 Unreachable"
+        );
+        // duration=1 → wait=2s，必须远早于整体超时返回
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "Unreachable 判定应在首包超时后尽快返回，实际 {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_attempt_rejected_carries_status_code() {
+        // 403 拒绝（连接成功、端点封禁）：结局必须是 Rejected 且带真实状态码。
+        // 2026-10-20 实录：CF __up 对机房 IP 100% 失败而 upload 恒显示 0，
+        // 统一文案吃掉状态码是排查卡死的直接原因。Rejected 才会触发换源。
+        let port = rejecting_egress().await;
+        let client = reqwest::Client::builder()
+            .proxy(Proxy::all(format!("http://127.0.0.1:{}", port)).unwrap())
+            .build()
+            .unwrap();
+
+        let outcome = upload_via(&client, 2, "http://127.0.0.1:9/__up").await;
+        match outcome {
+            UploadAttempt::Rejected(reason) => {
+                assert!(
+                    reason.contains("403"),
+                    "拒绝原因必须带真实状态码，实际: {}",
+                    reason
+                );
+            }
+            _ => panic!("403 拒绝应判 Rejected（换源依据），实际不是"),
+        }
+    }
+
+    #[test]
+    fn upload_fallback_chain_covers_cloudflare_rejection() {
+        // 备选链必须包含 httpbin：CF __up 被机房 IP 风控时至少能测出真实上行
+        assert_eq!(UPLOAD_URLS[0], "https://speed.cloudflare.com/__up");
+        assert_eq!(UPLOAD_URLS[1], "https://httpbin.org/post");
+        assert_eq!(UPLOAD_URLS.len(), 2);
     }
 }

@@ -473,8 +473,26 @@ async fn run_unified_latency_test(
     let mut done_index = 0usize;
 
     // 与测速/解锁共享 test-core 全局锁，覆盖配置写入、子进程启动和停止的完整生命周期。
-    let _core_guard = crate::core::test_core::acquire_global_lock().await;
-    if LATENCY_CANCELLED.load(Ordering::Relaxed) {
+    // 排队反馈 + 等锁期间取消即时收尾（2026-10-20 实录：解锁批/测速批握着锁时，
+    // 统一延迟批同样零反馈干等；LATENCY_CANCELLED 是原子标志，可被取消检查闭包消费）。
+    let _core_guard = crate::core::test_core::acquire_global_lock_with_feedback(
+        || {
+            let _ = app.emit(
+                "latency-test-progress",
+                LatencyProgressPayload {
+                    current_index: 0,
+                    total,
+                    current_node: "排队中：等待其他批量任务让出测试内核…".to_string(),
+                    // 0：排队事件不是任何节点的真实延迟；前端处理器以
+                    // current_index > 0 守卫 Map 回填，不会把它写进结果表
+                    delay: 0,
+                },
+            );
+        },
+        || LATENCY_CANCELLED.load(Ordering::Relaxed),
+    )
+    .await;
+    if _core_guard.is_none() || LATENCY_CANCELLED.load(Ordering::Relaxed) {
         for tag in &node_tags {
             record_latency_result(&app, &mut done_index, total, &mut results, &mut pending_records, tag.clone(), 0);
         }

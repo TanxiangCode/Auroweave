@@ -171,7 +171,10 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
 
           // 单节点测试或已结束批次也会走同一事件流；没有活动批量进度时只回填结果，
           // 绝不能让迟到事件重新创建底部 Dock。
-          if (payload.current_node && payload.delay >= 0 && !latencyBatchCancelled.value) {
+          // current_index > 0 守卫：真实结果事件的序号从 1 起（record_latency_result
+          // 先递增再发）；后端等锁期间的「排队中」事件序号为 0，不是任何节点的
+          // 延迟，不能写进 latencyMap（2026-10-20）。
+          if (payload.current_node && payload.current_index > 0 && payload.delay >= 0 && !latencyBatchCancelled.value) {
             latencyMap.value = {
               ...latencyMap.value,
               [payload.current_node]: payload.delay,
@@ -211,6 +214,16 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
     // 记录本批次 tags 快照：并发场景下 finally 只删自己批次的节点，
     // 避免批次 A 结束时误删批次 B 仍在测试中的标记
     const batchTags = [...nodeTags];
+
+    // 2026-10-20：启动即清除本批旧结果——旧数值顶着"已完成"的观感，
+    // 新批次逐个出结果前用户看到的还是上一轮的数字（上一轮全失败时
+    // 就是一排红色「超时」赖着不走的直接观感来源）。清除后未测节点
+    // 显示灰色「未测」+ 转圈，新结果到达即替换。
+    const clearedLatency = { ...latencyMap.value };
+    batchTags.forEach((tag) => {
+      delete clearedLatency[tag];
+    });
+    latencyMap.value = clearedLatency;
 
     activeLatencyTests++;
     isTestingLatency.value = true;
@@ -279,6 +292,11 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
     testingNodes.value.add(nodeTag);
     testingNodes.value = new Set(testingNodes.value); // 触发 Vue Set 响应式更新
 
+    // 2026-10-20：启动即清旧值——重测时旧结果不再顶着"已完成"观感
+    const cleared = { ...throughputMap.value };
+    delete cleared[nodeTag];
+    throughputMap.value = cleared;
+
     try {
       const res = await runSingleThroughputTest(nodeTag);
       if (res.success && res.data) {
@@ -305,6 +323,13 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
     activeBatchTags = [...nodeTags];
     activeBatchTags.forEach((tag) => testingNodes.value.add(tag));
     testingNodes.value = new Set(testingNodes.value);
+    // 2026-10-20：启动即清除本批旧测速结果（同 testLatency 语义）——
+    // 旧速度值/失败标记不残留，未出结果的节点显示转圈而非上一轮数字
+    const clearedThroughput = { ...throughputMap.value };
+    activeBatchTags.forEach((tag) => {
+      delete clearedThroughput[tag];
+    });
+    throughputMap.value = clearedThroughput;
     // 立即铺一条 0/total 进度：批次首个节点结束前后端不发事件，
     // 留空会让进度条（连带取消按钮）在整批首轮探测期间缺席
     batchProgress.value = {

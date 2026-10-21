@@ -104,6 +104,20 @@ fn apply_settings_migrations(settings: &mut AppSettings) {
         settings.migrated_auto_group_v1 = true;
     }
 
+    // 统一延迟模式默认开启的一次性迁移（2026-10-20）：ClashAPI /delay 老路
+    // 对主核心拨号能力强依赖，订阅刷新窗口期（新节点域名未进 DNS 解析链）
+    // 整批 503/504，失败值 0 全部显示红色「超时」——用户侧观感即「延迟全红」。
+    // 存量 settings.json 里该字段全是旧的显式 false，翻转默认值对它们无效，
+    // 故一次性迁移；用户之后仍可在设置页显式关闭（迁移只执行一次，
+    // 不会覆盖迁移后的用户选择）。
+    if !settings.migrated_unified_delay_v1 {
+        if !settings.latency_unified_delay {
+            settings.latency_unified_delay = true;
+            log::info!("[settings] 已将手动延迟测试迁移为统一 test-core 路径（默认开启）");
+        }
+        settings.migrated_unified_delay_v1 = true;
+    }
+
     let legacy_primary = "https://speed.cloudflare.com/__down?bytes=25000000";
     let legacy_fallback = "https://fast.com";
     if settings.speed_test_url == legacy_primary
@@ -228,6 +242,10 @@ pub struct AppSettings {
     #[serde(default = "default_false")]
     pub migrated_auto_group_v1: bool,
 
+    /// 统一延迟模式默认开启的一次性迁移标记（见 apply_settings_migrations）
+    #[serde(default = "default_false")]
+    pub migrated_unified_delay_v1: bool,
+
     // TUN 进阶选项（sing-box 1.14.0：dns_mode 显式化 + UDP NAT 上限）
     #[serde(default = "default_tun_dns_mode")]
     pub tun_dns_mode: String,
@@ -242,7 +260,14 @@ pub struct AppSettings {
     #[serde(default = "default_latency_test_url")]
     pub latency_test_url: String,
     /// 手动延迟测试使用独立 test-core：先预热持久连接，再统计第二次请求 RTT。
-    #[serde(default)]
+    ///
+    /// 默认 true（2026-10-20 修复）：ClashAPI /delay 老路的失败是系统性的——
+    /// 实测 347 节点批 222 个 503/504（对主核心拨号能力/DNS 链覆盖强依赖，
+    /// 订阅刷新窗口期新域名未进解析链即整批失败），失败值 0 全部显示红色
+    /// 「超时」，用户侧观感即「延迟结果全红」。test-core 路径与探测面同构
+    /// （独立进程、不占主核心、DNS 对齐后与用户路径同解析链），是可靠路径。
+    /// 老路保留供设置页显式回退。
+    #[serde(default = "default_true")]
     pub latency_unified_delay: bool,
 
     #[serde(default = "default_true")]
@@ -363,6 +388,8 @@ impl Default for AppSettings {
             load_balance_enabled: false,
             load_balance_interval_secs: 30,
             migrated_auto_group_v1: true,
+            // 新装默认即为统一延迟路径，无需迁移
+            migrated_unified_delay_v1: true,
             tun_dns_mode: default_tun_dns_mode(),
             udp_nat_max: default_udp_nat_max(),
 
@@ -370,7 +397,7 @@ impl Default for AppSettings {
             latency_test_concurrency: 20,
             latency_test_timeout_ms: 5000,
             latency_test_url: "http://www.gstatic.com/generate_204".to_string(),
-            latency_unified_delay: false,
+            latency_unified_delay: true,
             latency_persistent_reuse: true,
 
             // 置顶收藏节点（默认空）
@@ -417,8 +444,12 @@ lazy_static::lazy_static! {
         std::sync::Mutex::new(None);
 }
 
-/// 内部加载设置函数 (供各 Rust 模块使用)
-pub fn settings_get_internal(_app_handle: &tauri::AppHandle) -> AppSettings {
+/// 内部加载设置（无 AppHandle 变体：test-core 等无 handle 的上下文调用）
+///
+/// 与 settings_get_internal 行为完全一致（mtime 缓存），只是不需要
+/// tauri::AppHandle——调用方拿不到 handle 时走这里，避免为读两行配置
+/// 在调用链上层层传递 handle。
+pub fn settings_get_cached() -> AppSettings {
     let path = get_settings_path();
     let mtime = fs::metadata(&path)
         .and_then(|m| m.modified())
@@ -448,6 +479,11 @@ pub fn settings_get_internal(_app_handle: &tauri::AppHandle) -> AppSettings {
     apply_settings_migrations(&mut loaded);
     *cache = Some((mtime, loaded.clone()));
     loaded
+}
+
+/// 内部加载设置函数 (供各 Rust 模块使用)
+pub fn settings_get_internal(_app_handle: &tauri::AppHandle) -> AppSettings {
+    settings_get_cached()
 }
 
 /// 检查 config 的 route.rule_set 中是否已注册指定 tag 的规则集
@@ -1683,14 +1719,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn old_settings_default_unified_delay_to_disabled() {
+    fn old_settings_default_unified_delay_to_enabled() {
+        // 2026-10-20：缺省字段的 serde 默认值翻转为 true——ClashAPI /delay 老路
+        // 失败是系统性的（实测 347 节点批 222 个 503/504，失败值 0 全显示红色
+        // 「超时」），新装与升级后缺省字段都应走统一 test-core 路径。
+        // 存量 settings.json 里的显式 false 由 apply_settings_migrations 一次性
+        // 迁移（见 legacy_false_unified_delay_migrates_to_enabled_once）。
         let mut value = serde_json::to_value(AppSettings::default()).unwrap();
         let object = value.as_object_mut().unwrap();
         object.remove("latency_unified_delay");
         object.remove("latency_persistent_reuse");
         let settings: AppSettings = serde_json::from_value(value).unwrap();
-        assert!(!settings.latency_unified_delay);
+        assert!(settings.latency_unified_delay);
         assert!(settings.latency_persistent_reuse);
+    }
+
+    #[test]
+    fn legacy_false_unified_delay_migrates_to_enabled_once() {
+        // 存量 settings.json 里 latency_unified_delay 是旧的显式 false：
+        // 迁移必须一次性翻转为 true；迁移后用户显式关闭的选择不得被翻回
+        let mut settings = AppSettings::default();
+        settings.latency_unified_delay = false;
+        settings.migrated_unified_delay_v1 = false;
+        apply_settings_migrations(&mut settings);
+        assert!(
+            settings.latency_unified_delay,
+            "存量显式 false 必须一次性迁移为 true"
+        );
+        assert!(settings.migrated_unified_delay_v1);
+
+        // 迁移完成后用户显式关闭 → 再跑迁移不得翻回
+        settings.latency_unified_delay = false;
+        apply_settings_migrations(&mut settings);
+        assert!(
+            !settings.latency_unified_delay,
+            "迁移只执行一次，不得覆盖用户的显式选择"
+        );
     }
 
     #[test]

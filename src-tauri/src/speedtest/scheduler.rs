@@ -59,10 +59,57 @@ impl SpeedTestScheduler {
         let parallel_updown = settings.speedtest_parallel_updown;
 
         tokio::spawn(async move {
-            // 全局 test-core 互斥：与解锁检测调度器共享（并发 spawn 端口打架）
-            let _core_guard = crate::core::test_core::acquire_global_lock().await;
+            let mut cancelled = false;
 
+            // 全局 test-core 互斥：与解锁检测/统一延迟调度器共享（并发 spawn 端口打架）。
+            // 排队反馈 + 等锁期间取消即时收尾（2026-10-20 实录：串行测速 389 节点
+            // ≈ 20-40 分钟握着锁，后启动的解锁批零反馈干等、取消不生效；测速批排在
+            // 别的 test-core 任务后时同理）。
+            let cancel_seen = std::sync::atomic::AtomicBool::new(false);
+            let _core_guard = crate::core::test_core::acquire_global_lock_with_feedback(
+                || {
+                    let _ = app.emit(
+                        "speedtest-progress",
+                        BatchProgress {
+                            current_index: 0,
+                            total: node_tags.len(),
+                            current_node: "排队中：等待其他批量任务让出测试内核…".to_string(),
+                            result: None,
+                        },
+                    );
+                },
+                || {
+                    if cancel_seen.load(std::sync::atomic::Ordering::SeqCst) {
+                        return true;
+                    }
+                    if rx.try_recv().is_ok() {
+                        cancel_seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            .await;
+            if cancel_seen.load(std::sync::atomic::Ordering::SeqCst) {
+                cancelled = true;
+            }
             let total = node_tags.len();
+            if _core_guard.is_none() {
+                // 等锁期间被取消：直接终止事件收尾（前端复位），不起进程不测节点
+                info!("批量测速在排队等锁期间被取消，直接收尾");
+                let _ = app.emit(
+                    "speedtest-progress",
+                    BatchProgress {
+                        current_index: total,
+                        total,
+                        current_node: String::new(),
+                        result: None,
+                    },
+                );
+                return;
+            }
+
             info!(
                 "开始批量测速 (共 {} 个节点, test-core 路径, 并发: {})...",
                 total, concurrency
@@ -86,7 +133,6 @@ impl SpeedTestScheduler {
             }
 
             let mut done_index: usize = 0;
-            let mut cancelled = false;
             let core_manager = TestCoreManager::new();
 
             'batch_loop: for batch_indices in

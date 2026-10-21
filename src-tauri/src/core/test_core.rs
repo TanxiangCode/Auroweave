@@ -72,6 +72,51 @@ pub async fn acquire_global_lock() -> tokio::sync::MutexGuard<'static, ()> {
     TEST_CORE_GLOBAL_LOCK.lock().await
 }
 
+/// 非阻塞尝试获取全局互斥 guard：Some = 立即拿到；None = 正被占用
+pub fn try_acquire_global_lock() -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    TEST_CORE_GLOBAL_LOCK.try_lock().ok()
+}
+
+/// 带排队反馈的全局锁获取：锁被占用期间先调一次 `on_queued`（调用方发
+/// 排队进度事件），随后每 250ms 检查一次 `is_cancelled`；取消标志置位
+/// 立即返回 None（调用方按取消收尾），否则等到锁后返回 Some(guard)。
+///
+/// 2026-10-20 实录：串行批量测速（并发 1、389 节点 ≈ 20-40 分钟）整批
+/// 握着全局锁，解锁批/统一延迟批排在后面只能干等——前端只有假的 0/total
+/// 进度（解锁）或「正在准备测延迟...」（延迟），进度条完全不动；等锁期间
+/// 点取消也要等锁的主人不跑完才生效。排队提示让用户知道「在排队」，
+/// 取消检查让退出不等锁。
+///
+/// 锁 future 跨循环轮询持有（Box::pin）：tokio Mutex 是 FIFO 公平锁，
+/// 每轮重建 lock() future 会丢失排队位置， contended 下可能饿死。
+pub async fn acquire_global_lock_with_feedback<F, FC>(
+    mut on_queued: F,
+    mut is_cancelled: FC,
+) -> Option<tokio::sync::MutexGuard<'static, ()>>
+where
+    F: FnMut(),
+    FC: FnMut() -> bool,
+{
+    if let Some(guard) = TEST_CORE_GLOBAL_LOCK.try_lock().ok() {
+        return Some(guard);
+    }
+    on_queued();
+    let mut lock_fut = Box::pin(TEST_CORE_GLOBAL_LOCK.lock());
+    loop {
+        if is_cancelled() {
+            return None;
+        }
+        tokio::select! {
+            guard = &mut lock_fut => return Some(guard),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
+                if is_cancelled() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 /// 本进程内存活测试内核的 pid 登记表（探测面 / 吞吐测速 / 解锁检测各管理器共享）
 ///
 /// 背景（2026-10-17 实录）：`TestCoreManager::spawn` 前的游离清理按
@@ -142,7 +187,19 @@ pub fn plan_batches(len: usize, batch_size: usize) -> Vec<Vec<usize>> {
 ///   规避订阅刷新双写问题——test-core 消费的是生成时刻快照）
 /// - route：`inbound: t-in-{i} → outbound: t-node-{i}` 逐条钉死
 ///
-/// 每个出站显式携带 `domain_resolver: local`：1.14 对「server 为域名且无解析器」
+/// **解析链与主实例对齐（2026-10-20 修复）**：此前每个出站统一覆盖
+/// `domain_resolver: local`，测速/检测路径与用户路径解析到**不同入口 IP**。
+/// 实录：某订阅服务器域名 5 个 A 记录分列 5 国 Oracle 机房（法兰克福/伦敦/
+/// 凤凰城/米兰/新加坡），local（系统 DNS）与 bootstrap（阿里 DoH）答案顺序
+/// 不同——同一节点，Milan 入口实测 2.1Mbps（App 测速 261.4KB/s），
+/// Singapore 入口实测 37Mbps（fast.com），测速数字与真实体验脱节的直接根因。
+/// 现在：出站保留 raw_json 自带的 domain_resolver，缺失时补 `bootstrap`
+/// （与 ConfigBuilder 阶段1 给主实例每个节点出站的处理一致）；dns 段提供
+/// bootstrap/bootstrap-backup/local 三服务器 + 节点域名主备对冲链
+/// （双 DoH 负答回退 local 的运营商递归逃生门，与主实例 build_dns_rules
+/// 同构——2026-10-20 DNS 分裂故障转移风暴的修复同源）。
+///
+/// 每个出站显式携带 domain_resolver：1.14 对「server 为域名且无解析器」
 /// 的出站直接 FATAL（见 singbox 1.14 升级实测记录）。P0 修复刻意**不**使用
 /// `route.default_domain_resolver`——该字段会让出站解析绕过 dns.rules。
 /// 无 TUN / clash_api / cache_file：短命测试实例零状态零控制面，
@@ -150,6 +207,8 @@ pub fn plan_batches(len: usize, batch_size: usize) -> Vec<Vec<usize>> {
 pub fn build_test_config(
     nodes: &[crate::core::parser::ParsedOutbound],
     port_base: u16,
+    bootstrap_doh: &str,
+    bootstrap_backup_doh: &str,
 ) -> Result<Value, AppError> {
     let mut inbounds = Vec::with_capacity(nodes.len());
     let mut outbounds = Vec::with_capacity(nodes.len() + 1);
@@ -164,12 +223,11 @@ pub fn build_test_config(
         }));
         let mut raw = node.raw_json.clone();
         raw["tag"] = json!(format!("t-node-{i}"));
-        // P0 修复（与主配置同源）：显式绑定 domain_resolver。
-        // 1.14 中 route.default_domain_resolver 一旦指定 tag 会绕过 dns.rules，
-        // 而此处测试实例的 dns 段只有一个 local server，指定它没有收益，
-        // 反而让"去掉该字段"这条更干净的路径不可行。因此这里给每个节点
-        // 显式绑定，direct 同样显式绑定——两者都不依赖 default 字段。
-        raw["domain_resolver"] = json!("local");
+        // 与主实例对齐：ConfigBuilder 阶段1 给每个节点出站补 bootstrap。
+        // raw_json 已带 domain_resolver 时尊重订阅侧显式指定，缺失才补。
+        if raw.get("domain_resolver").is_none() {
+            raw["domain_resolver"] = json!("bootstrap");
+        }
         outbounds.push(raw);
         rules.push(json!({
             "inbound": [format!("t-in-{i}")],
@@ -178,20 +236,49 @@ pub fn build_test_config(
     }
 
     // direct 兜底出站：mixed 入站的非代理流量语义安全（本配置所有流量均被
-    // inbound 规则钉死，final 仅在规则异常未命中时兜底）
+    // inbound 规则钉死，final 仅在规则异常未命中时兜底）。direct 走系统
+    // local 解析，与主实例 direct 出站同语义。
     outbounds.push(json!({ "type": "direct", "tag": "direct", "domain_resolver": "local" }));
+
+    // 节点服务器域名 → 主实例同款主备对冲链（含双 DoH 负答回退 local 的
+    // 运营商递归逃生门）。「机场域名只存在于运营商递归」是 2026-10-20
+    // 实录场景；探测面与主实例解析真相源必须一致，否则优选/守卫会拿
+    // 分裂的结论做决策（表上健康、实际拨不通）。
+    let server_domains: Vec<String> = {
+        let mut domains: Vec<String> = nodes
+            .iter()
+            .filter_map(|n| n.server.as_ref())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.parse::<std::net::IpAddr>().is_err())
+            .collect();
+        domains.sort();
+        domains.dedup();
+        domains
+    };
+    // has_geosite/has_geoip=false：测试实例无 geo rule-set 文件，引用未注册
+    // rule_set 会被内核初始化期拒载；smart_v2/fake_ip 对短命测试实例不适用。
+    let dns_rules = crate::core::config_builder::build_dns_rules(
+        &server_domains,
+        false,
+        false,
+        false,
+        false,
+    );
 
     Ok(json!({
         // 探测是海量短连接，info 级会刷日志；warn 足够暴露配置错误
         "log": { "level": "warn" },
-        // 极简 DNS：仅提供各出站 domain_resolver 引用的 local 解析器
-        // （实测：无 dns 段时 resolver "local" 不存在，启动直接 FATAL）。
-        // 节点域名由远端解析（代理协议 CONNECT 主机名透传），本地解析器
-        // 只兜底规则/直连出站的域名字段。
+        // 解析链：bootstrap（主，直连 DoH）→ bootstrap-backup（异构运营商）→
+        // local（系统/运营商递归）。三个 server 与主实例中 outbound 实际
+        // 引用的同身份同地址（用户可在设置页自定义 DoH 地址，由调用方透传，
+        // 防两条生成路径漂移）。
         "dns": {
             "servers": [
-                { "tag": "local", "type": "local" }
+                crate::core::config_builder::canonical_bootstrap_server(bootstrap_doh),
+                crate::core::config_builder::canonical_bootstrap_backup_server(bootstrap_backup_doh),
+                json!({ "tag": "local", "type": "local" })
             ],
+            "rules": dns_rules,
             "final": "local"
         },
         "inbounds": inbounds,
@@ -399,7 +486,18 @@ impl TestCoreManager {
 
         // 生成 + 原子写配置（复用 fs_utils；写盘在 async 上下文但量小可忽略）
         // 按端口段分文件：探测面常驻时不被短命的吞吐测速覆盖
-        let config = build_test_config(nodes, effective_base)?;
+        //
+        // bootstrap DoH 地址从 settings 透传：test-core 必须与主实例解析
+        // 节点服务器域名时用**同一个 DoH**，否则两条路径可能落到不同入口
+        // IP（2026-10-20 实录：local vs bootstrap 分列米兰/新加坡两个
+        // Oracle 入口，同节点测速差 18 倍）。
+        let settings = crate::commands::settings::settings_get_cached();
+        let config = build_test_config(
+            nodes,
+            effective_base,
+            &settings.dns_bootstrap_doh,
+            &settings.dns_bootstrap_backup_doh,
+        )?;
         let path = test_config_path_for(effective_base);
         crate::fs_utils::atomic_write(&path, &serde_json::to_vec_pretty(&config).unwrap_or_default())
             .map_err(|e| AppError::Io(format!("写入测试配置失败: {}", e)))?;
@@ -694,7 +792,7 @@ mod tests {
         let nodes: Vec<_> = (0..3)
             .map(|i| mock_node(&format!("节点{i}"), &format!("srv{i}.example.com")))
             .collect();
-        let cfg = build_test_config(&nodes, 40040).unwrap();
+        let cfg = build_test_config(&nodes, 40040, "", "").unwrap();
 
         let inbounds = cfg["inbounds"].as_array().unwrap();
         assert_eq!(inbounds.len(), 3);
@@ -716,14 +814,151 @@ mod tests {
         assert_eq!(rules[1]["outbound"], json!("t-node-1"));
 
         // 1.14 强制项：server 为域名的出站若无 domain_resolver 即 FATAL。
-        // P0 修复后改为每个出站自带解析器，route 上不再有 default_domain_resolver
+        // 每个出站自带解析器，route 上不再有 default_domain_resolver
         // （留着它会让出站解析绕过 dns.rules）。
         assert!(cfg["route"].get("default_domain_resolver").is_none());
-        assert_eq!(outbounds[0]["domain_resolver"], json!("local"));
+        // 2026-10-20 修复：节点出站解析器补 bootstrap（与主实例同链），
+        // 不再一律覆盖为 local——两者会落到不同入口 IP。
+        assert_eq!(outbounds[0]["domain_resolver"], json!("bootstrap"));
         assert_eq!(outbounds[3]["domain_resolver"], json!("local"));
-        assert_eq!(cfg["dns"]["servers"][0]["type"], json!("local"));
+        let dns_servers = cfg["dns"]["servers"].as_array().unwrap();
+        assert_eq!(dns_servers[0]["tag"], json!("bootstrap"));
+        assert_eq!(dns_servers[1]["tag"], json!("bootstrap-backup"));
+        assert_eq!(dns_servers[2]["tag"], json!("local"));
         // 测试配置不启控制面/缓存（与主实例隔离）
         assert!(cfg.get("experimental").is_none());
+    }
+
+    #[test]
+    fn test_config_resolution_chain_matches_main_instance() {
+        // 2026-10-20 实录回归钉子：test-core 曾把出站解析统一覆盖为 local，
+        // 与主实例（bootstrap DoH）落到不同入口 IP——某订阅域名 5 个 A 记录
+        // 分列 5 国 Oracle 机房，local 答案（米兰）与 bootstrap 答案（新加坡）
+        // 路由质量差 18 倍：App 测速 261.4KB/s vs fast.com 37Mbps。
+        // 现在三条全部钉住：出站补 bootstrap、dns 三服务器身份齐全、
+        // 节点域名链带 local 逃生门（双 DoH 负答场景）。
+        let nodes = vec![
+            mock_node("n1", "aaa.zf-fast.9999231.xyz"),
+            mock_node("n2", "bbb.zf-fast.9999231.xyz"),
+        ];
+        let cfg = build_test_config(&nodes, 40040, "", "").unwrap();
+
+        // 出站解析器 = bootstrap（raw_json 未带时补齐；带则保留，见另一测试）
+        let outbounds = cfg["outbounds"].as_array().unwrap();
+        assert_eq!(outbounds[0]["domain_resolver"], json!("bootstrap"));
+        assert_eq!(outbounds[1]["domain_resolver"], json!("bootstrap"));
+        // direct 兜底仍走系统 local（与主实例 direct 出站同语义）
+        assert_eq!(outbounds[2]["domain_resolver"], json!("local"));
+
+        // dns 服务器身份与主实例一致（默认 223.5.5.5 / 1.12.12.12）
+        let servers = cfg["dns"]["servers"].as_array().unwrap();
+        assert_eq!(servers[0]["tag"], json!("bootstrap"));
+        assert_eq!(servers[0]["server"], json!("223.5.5.5"));
+        assert_eq!(servers[1]["tag"], json!("bootstrap-backup"));
+        assert_eq!(servers[1]["server"], json!("1.12.12.12"));
+        assert_eq!(servers[2]["tag"], json!("local"));
+
+        // 节点域名主备对冲链必须存在且带 local 逃生门
+        let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+        let has_evaluate = dns_rules.iter().any(|r| {
+            r.get("domain")
+                .and_then(|d| d.as_array())
+                .map(|a| a.iter().any(|x| x == "aaa.zf-fast.9999231.xyz"))
+                .unwrap_or(false)
+                && r.get("action").and_then(|a| a.as_str()) == Some("evaluate")
+                && r.get("server").and_then(|s| s.as_str()) == Some("bootstrap")
+        });
+        assert!(has_evaluate, "节点域名必须 evaluate→bootstrap（与主实例同链）");
+        let has_local_escape = dns_rules.iter().any(|r| {
+            r.get("match_response") == Some(&json!(true))
+                && r.get("response_rcode").and_then(|s| s.as_str()) == Some("NXDOMAIN")
+                && r.get("action").and_then(|a| a.as_str()) == Some("route")
+                && r.get("server").and_then(|s| s.as_str()) == Some("local")
+        });
+        assert!(
+            has_local_escape,
+            "双 DoH 负答必须回退 local（运营商递归逃生门，2026-10-20 分裂事故同源）"
+        );
+
+        // 主根域通配链同样注入（机场轮换出新子域、尚未进订阅快照的场景）
+        let has_suffix = dns_rules.iter().any(|r| {
+            r.get("domain_suffix")
+                .and_then(|d| d.as_array())
+                .map(|a| a.iter().any(|x| x == "9999231.xyz"))
+                .unwrap_or(false)
+        });
+        assert!(has_suffix, "主根域通配链必须注入");
+    }
+
+    #[test]
+    fn test_config_custom_bootstrap_doh_passes_through() {
+        // 用户在设置页自定义 DoH 地址时，test-core 必须用同款（防两路径漂移）
+        let nodes = vec![mock_node("n1", "srv.example.com")];
+        let cfg = build_test_config(&nodes, 40040, "dns.alidns.com", "doh.pub").unwrap();
+        let servers = cfg["dns"]["servers"].as_array().unwrap();
+        assert_eq!(servers[0]["server"], json!("dns.alidns.com"));
+        // server 为域名时按 1.14 强制要求补 domain_resolver（防解析环）
+        assert_eq!(servers[0]["domain_resolver"], json!("local"));
+        assert_eq!(servers[1]["server"], json!("doh.pub"));
+    }
+
+    #[test]
+    fn test_config_preserves_explicit_domain_resolver() {
+        // 订阅侧 raw_json 显式带了 domain_resolver 时尊重订阅，不被覆盖
+        let mut node = mock_node("n1", "srv.example.com");
+        node.raw_json["domain_resolver"] = json!("local");
+        let cfg = build_test_config(&[node], 40040, "", "").unwrap();
+        let outbounds = cfg["outbounds"].as_array().unwrap();
+        assert_eq!(outbounds[0]["domain_resolver"], json!("local"));
+    }
+
+    #[test]
+    fn test_config_empty_and_ip_servers_skip_domain_chain() {
+        // server 为 IP 字面量或缺失时不注入域名链（无域名可解析），
+        // 但 bootstrap 服务器与节点出站解析器仍须就位（其它节点可能是域名）
+        let mut ip_node = mock_node("ip1", "1.2.3.4");
+        ip_node.server = Some("1.2.3.4".to_string());
+        let cfg = build_test_config(&[ip_node], 40040, "", "").unwrap();
+        assert_eq!(cfg["outbounds"][0]["domain_resolver"], json!("bootstrap"));
+        let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+        // 仅剩 clash_mode 基础规则（无 evaluate 链）
+        assert!(dns_rules
+            .iter()
+            .all(|r| r.get("action").and_then(|a| a.as_str()) != Some("evaluate")));
+    }
+
+    #[tokio::test]
+    async fn global_lock_helpers_contention_and_cancel_semantics() {
+        // 全局锁三个辅助函数的语义钉在一个顺序测试里：TEST_CORE_GLOBAL_LOCK
+        // 是进程级静态锁，拆成多个 #[tokio::test] 会互相干扰（并行执行时
+        // 别的测试持着锁，try/feedback 的断言随机失败）。
+        //
+        // 1. try 占用语义：持有时 try 失败——排队反馈循环的第一步判断依赖它
+        let held = acquire_global_lock().await;
+        assert!(
+            try_acquire_global_lock().is_none(),
+            "锁被持有时 try_acquire 必须失败"
+        );
+
+        // 2. 等锁期间取消必须立即返回 None（调用方按取消收尾），不能干等到
+        //    锁的主人跑完——2026-10-20 实录：解锁批等串行测速 20-40 分钟，
+        //    等锁期间点取消也不生效。排队前必须先发一次排队提示。
+        let mut queued_emitted = false;
+        let guard = acquire_global_lock_with_feedback(
+            || queued_emitted = true,
+            || true, // 取消标志恒真
+        )
+        .await;
+        assert!(guard.is_none(), "取消标志置位必须立即返回 None");
+        assert!(queued_emitted, "排队前必须先发一次排队提示");
+
+        // 3. 释放后带反馈获取应立即拿到且不发排队提示（无排队可言）
+        drop(held);
+        let mut queued_emitted = false;
+        let g = acquire_global_lock_with_feedback(|| queued_emitted = true, || false).await;
+        assert!(g.is_some(), "锁空闲必须立即拿到");
+        assert!(!queued_emitted, "无排队不应发排队提示");
+        drop(g);
     }
 
     #[test]
@@ -733,7 +968,7 @@ mod tests {
             mock_node("proxy", "a.example.com"),
             mock_node("auto", "b.example.com"),
         ];
-        let cfg = build_test_config(&nodes, 40040).unwrap();
+        let cfg = build_test_config(&nodes, 40040, "", "").unwrap();
         let outbounds = cfg["outbounds"].as_array().unwrap();
         assert_eq!(outbounds[0]["tag"], json!("t-node-0"));
         assert_eq!(outbounds[1]["tag"], json!("t-node-1"));
