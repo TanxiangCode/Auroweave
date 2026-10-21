@@ -1,22 +1,33 @@
 /// IPC 命令 — AI 服务解锁检测（Gemini / Claude / ChatGPT）
 /// 作者: TanXiang
 ///
-/// 架构（plans/plan-N-test-core.md）：
-/// - **主路径（test-core）**：拉起独立测试内核实例，N 入站/N 出站/inbound 规则
-///   钉死——每节点一个专属端口，Semaphore 受控并发检测，主 selector/用户流量零打扰。
-/// - **降级路径（selector 轮换）**：test-core 拉起失败时逐节点切主 selector 检测
-///   （v1 语义，batch 串行）。
-/// ip 层随批次并发：ip-api 限速按出口 IP 计数（45/min per IP），批量下每查询
-/// 来自各节点自己的出口，天然分散；429 时单发换 freeipapi 容错。
+/// 架构（plans/plan-R2-dual-plane-test-architecture.md Phase 2）：
+/// - **主路径（轻平面）**：复用常驻探测面的专属端口。每节点一个入站、inbound
+///   规则钉死到该节点出站——与延迟测量同一个进程、同一套路由，不额外拉进程、
+///   不抢任何锁。解锁是连接密集（每服务一次跟随重定向的 HTTPS GET + 一次 ip-api
+///   查询）而非带宽密集，归轻平面职责。
+/// - **降级路径（selector 轮换）**：平面不可用、或节点不在订阅池内（自定义分组
+///   显示名 / 已被订阅刷新移除）时，逐节点切主 selector 检测（v1 语义，串行，
+///   由 rotation_lock 保证两个轮换不重叠）。
+///
+/// ip 层：ip-api 的 45 req/min 是**服务端按出口 IP 计的免费额度**，代码里没有任何
+/// 客户端节流——批量下每次查询来自各节点自己的出口，天然分散，所以只在主路径成立。
+/// 降级路径所有节点共用用户当前出口 IP，45/min 会变成硬瓶颈。429 时单发换
+/// freeipapi 容错。
+///
+/// 整批期间挂起自动切换与健康守卫（`set_probe_suspended`）：降级路径要临时改
+/// 用户真实出口，主路径的解锁流量又会抬高同进程其他节点的延迟样本，而
+/// `best_of` 据此切换出口是不可逆动作。
 use crate::core::clash_api::ClashApiClient;
-use crate::core::test_core::{plan_batches, TestCoreManager, DEFAULT_PORT_BASE, TEST_CORE_BATCH_SIZE};
+use crate::probe::scheduler::{ProbePlane, ProbeScheduler};
 use crate::core::unlock_check::{
     check_current_exit, UnlockCheckParams, UnlockCheckResult, UnlockService, UnlockStatus,
 };
 use crate::error::{ApiResponse, AppError};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc;
 use log::{info, warn};
 
@@ -59,11 +70,8 @@ impl UnlockCheckScheduler {
 
         let settings = crate::commands::settings::settings_get_internal(&app);
         let params = UnlockCheckParams::from_settings(&settings);
-        let port_base = if settings.test_core_port_base > 0 {
-            settings.test_core_port_base
-        } else {
-            DEFAULT_PORT_BASE
-        };
+        // 并发上限留在命令层：解锁只有命令层一个消费者（UnlockCheckScheduler 无
+        // 定时器，不存在后台解锁），塞进平面反而要运行期改信号量容量。
         let concurrency = (settings.unlock_test_concurrency as usize).clamp(2, 16);
         let services: Vec<UnlockService> = if services.is_empty() {
             vec![UnlockService::Gemini, UnlockService::Claude, UnlockService::Chatgpt]
@@ -78,174 +86,109 @@ impl UnlockCheckScheduler {
             .collect();
         let total = node_tags.len();
 
-        // 节点池：订阅存储快照（生成时刻锁定；订阅刷新不影响进行中批次）
-        let pool = crate::commands::subscription::collect_active_outbounds()
-            .unwrap_or_default();
-
-        let core_manager = Arc::new(TestCoreManager::new());
         let clash_client = ClashApiClient::default();
         let mixed_port = crate::speedtest::get_mixed_port(&app);
+
+        // ---- 轻平面（常驻探测面）句柄 ----
+        //
+        // 此前解锁自拉一个 test-core 装在吞吐段、并整批握全局锁，于是 389 节点
+        // 串行吞吐批会把解锁批挡在后面 20-40 分钟。解锁是连接密集而非带宽密集
+        // （每服务一次跟随重定向的 HTTPS GET + 一次 ip-api 查询），与延迟同属
+        // 轻平面职责：同一个常驻实例、同一套 inbound→outbound 钉死路由。
+        //
+        // ip-api 的 45 req/min 是服务端按出口 IP 计的免费额度，靠「每节点独立
+        // 出口」天然分散——端口钉死路由不变就自动成立，换实例不影响。反过来，
+        // 一旦降级走 selector 轮换，所有节点共用用户当前出口 IP，45/min 就是
+        // 硬瓶颈（该路径逐节点串行，本身也慢）。
+        //
+        // 端口映射方式与旧路径不同：旧路径按「批内有效节点序号」位置算
+        // （base + port_seq），轻平面按「全量节点枚举序」建表，必须按 tag 查。
+        let scheduler = app
+            .try_state::<std::sync::Arc<crate::probe::scheduler::ProbeScheduler>>()
+            .map(|s| s.inner().clone());
+        let (plane, plane_ready) = match &scheduler {
+            Some(sch) => (sch.plane(), sch.ensure_plane().await.is_ok()),
+            // 无调度器（探测管线未建）：空映射平面，全部节点自然落到 selector 降级
+            None => (crate::probe::scheduler::ProbePlane::default(), false),
+        };
+        drop(scheduler);
 
         tokio::spawn(async move {
             let mut persist_batch: Vec<UnlockCheckResult> = Vec::with_capacity(total);
             let mut done_index: usize = 0;
             let mut cancelled = false;
 
-            // 全局 test-core 互斥：与吞吐测速/统一延迟调度器共享（并发 spawn 端口打架）。
-            // 排队反馈 + 等锁期间取消即时收尾（2026-10-20 实录：389 节点串行测速
-            // 握着锁 20-40 分钟，解锁批排在后面零反馈，前端只有假的 0/total 进度条，
-            // 用户以为卡死；等锁期间点取消也要等整批测速跑完才生效）。
-            let cancel_seen = std::sync::atomic::AtomicBool::new(false);
-            let _core_guard = crate::core::test_core::acquire_global_lock_with_feedback(
-                || {
-                    let _ = app.emit(
-                        "unlock-check-progress",
-                        UnlockBatchProgress {
-                            current_index: 0,
-                            total,
-                            current_node: "排队中：等待其他批量任务让出测试内核…".to_string(),
-                            result: None,
-                        },
-                    );
-                },
-                || {
-                    if cancel_seen.load(std::sync::atomic::Ordering::SeqCst) {
-                        return true;
-                    }
-                    // try_recv 消费取消消息：借 AtomicBool 记住「已取消」，
-                    // 避免后续循环重复 try_recv 永远返回空
-                    if rx.try_recv().is_ok() {
-                        cancel_seen.store(true, std::sync::atomic::Ordering::SeqCst);
-                        true
-                    } else {
-                        false
-                    }
-                },
-            )
-            .await;
-            if cancel_seen.load(std::sync::atomic::Ordering::SeqCst) {
-                cancelled = true;
-            }
-            if _core_guard.is_none() {
-                // 等锁期间被取消：不发节点检测、不起进程，直接终止事件收尾
-                // （前端 store 的 isTerminal 分支复位全部批次状态）
-                info!("批量解锁检测在排队等锁期间被取消，直接收尾");
-                finish_batch(&app, persist_batch, total, true).await;
-                return;
-            }
+            // 整批挂起自动切换与健康守卫，收尾时恢复（单一入口单一出口，
+            // 主路径 / 降级路径 / 取消 / 空批全部覆盖）。两个理由：
+            //
+            // 1. 降级路径会临时切用户真实出口，期间自动优选可能把正在测的节点
+            //    切走，守卫还会对临时选中的坏节点触发伪故障转移（吞吐批早已这么
+            //    做；解锁轮换路径此前漏调，是缺陷）。
+            // 2. 主路径的解锁流量灌在探测面进程里，会抬高**同进程其他节点**的
+            //    延迟样本（抢的是这个 sing-box 的 CPU 与事件循环，不限于同节点），
+            //    而 best_of 据此切换用户出口——那是不可逆动作。守卫本身走主实例、
+            //    不受平面噪声影响，但挂起标志是 selector 级、二者共用。
+            //
+            // 代价：解锁批期间（389 节点 / 并发 8 ≈ 2-3 分钟）没有自动故障转移。
+            crate::commands::speedtest::set_probe_suspended(&app, true).await;
 
-            info!(
-                "开始批量解锁检测 (共 {} 节点, 服务: {:?}, IP 层: {}, 并发: {})",
-                total,
-                services.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-                with_ip,
-                concurrency
-            );
-
-            // tag → 订阅池节点匹配（未命中=订阅刚刷新节点已消失，记 Failed）
-            let nodes_for_tags: Vec<(String, Option<crate::core::parser::ParsedOutbound>)> =
-                node_tags
-                    .iter()
-                    .map(|tag| {
-                        let node = pool
-                            .iter()
-                            .find(|n| n.tag == *tag)
-                            .filter(|n| crate::core::parser::is_valid_proxy_node(n))
-                            .cloned();
-                        (tag.clone(), node)
-                    })
-                    .collect();
-
-            // ---- test-core 主路径：分批（TEST_CORE_BATCH_SIZE/批）并发 ----
-            for batch_indices in plan_batches(nodes_for_tags.len(), TEST_CORE_BATCH_SIZE) {
-                if cancelled || rx.try_recv().is_ok() {
-                    cancelled = true;
-                    break;
-                }
-
-                let batch: Vec<(String, Option<crate::core::parser::ParsedOutbound>)> =
-                    batch_indices.iter().map(|&i| nodes_for_tags[i].clone()).collect();
-                let valid_nodes: Vec<crate::core::parser::ParsedOutbound> =
-                    batch.iter().filter_map(|(_, n)| n.clone()).collect();
-
-                // 全失效批次（节点均已被订阅刷新移除）：直接记 Failed，不起进程
-                if valid_nodes.is_empty() {
-                    for (tag, _) in &batch {
-                        persist_batch.push(failed_result(tag, &services));
-                        done_index += 1;
-                        let _ = app.emit(
-                            "unlock-check-progress",
-                            UnlockBatchProgress {
-                                current_index: done_index,
-                                total,
-                                current_node: tag.clone(),
-                                result: Some(persist_batch.last().unwrap().clone()),
-                            },
-                        );
-                    }
-                    continue;
-                }
-
-                let spawn_res = core_manager.spawn(&valid_nodes, port_base).await;
-                let base = match spawn_res {
-                    Ok(b) => b,
-                    Err(e) => {
-                        warn!("[unlock] test-core 拉起失败，整批降级 selector 轮换: {}", e);
-                        break; // 跳出分批循环进入 legacy 路径（本批起）
-                    }
-                };
-
-                // 批内并发探测：Semaphore 受控；端口 = base + 批内有效节点序号。
-                // 任务取 owned 克隆（JoinSet 跨 await，不能借用外层局部）
-                let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
+            if plane_ready && total > 0 {
+                let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
+                let cancelled_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let mut queue = node_tags.clone().into_iter();
                 let mut join_set = tokio::task::JoinSet::new();
-                let mut port_seq = 0usize;
-                for (tag, node) in &batch {
-                    if node.is_none() {
-                        // 无效节点不入 test-core（端口序列只推进有效节点）
-                        continue;
-                    }
-                    let port = base + port_seq as u16;
-                    port_seq += 1;
-                    join_set.spawn({
-                        let sem = semaphore.clone();
-                        let tag = tag.clone();
-                        let services = services.clone();
-                        let params = params.clone();
-                        async move {
-                            let _permit = sem.acquire().await.ok();
-                            let res = check_current_exit(port, &services, with_ip, &params).await;
-                            let mut r = res.unwrap_or_else(|_| failed_result(&tag, &services));
-                            r.node_tag = tag;
-                            r
-                        }
-                    });
+                // 有界派发：一次性 spawn 全部节点会让取消形同失效——任务瞬间全部
+                // 通过取消检查，然后全堵在信号量上，标志置位后仍会逐个拿到许可跑完。
+                let window = concurrency.saturating_mul(2);
+
+                while join_set.len() < window {
+                    let Some(tag) = queue.next() else { break };
+                    join_set.spawn(unlock_one(
+                        plane.clone(),
+                        semaphore.clone(),
+                        tag,
+                        services.clone(),
+                        with_ip,
+                        params.clone(),
+                        cancelled_flag.clone(),
+                    ));
                 }
 
-                // 每节点探测完成即推送（进度跨批累计）。攒到批末才发在 32/批的
-                // 旧配置下已经要等一整批，如今一轮装得下整个订阅（480/批），
-                // 攒批发等于整轮跑完前前端零更新。
                 while let Some(joined) = join_set.join_next().await {
                     if rx.try_recv().is_ok() {
                         cancelled = true;
-                        // 已提交的探测任务无法中断，等本批自然收尾后统一退出
-                        break;
+                        cancelled_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
-                    if let Ok(r) = joined {
-                        persist_batch.push(r.clone());
+                    if let Ok((_, Some(result))) = joined {
+                        persist_batch.push(result.clone());
                         done_index += 1;
                         let _ = app.emit(
                             "unlock-check-progress",
                             UnlockBatchProgress {
                                 current_index: done_index.min(total),
                                 total,
-                                current_node: r.node_tag.clone(),
-                                result: Some(r),
+                                current_node: result.node_tag.clone(),
+                                result: Some(result),
                             },
                         );
                     }
+                    if cancelled {
+                        continue; // 不再补位，在飞任务自然收尾
+                    }
+                    if let Some(tag) = queue.next() {
+                        join_set.spawn(unlock_one(
+                            plane.clone(),
+                            semaphore.clone(),
+                            tag,
+                            services.clone(),
+                            with_ip,
+                            params.clone(),
+                            cancelled_flag.clone(),
+                        ));
+                    }
                 }
-                core_manager.stop().await;
+            } else if total > 0 {
+                warn!("[unlock] 轻平面不可用，整批降级 selector 轮换");
             }
 
             // ---- 降级路径：从尚未完成的节点起走 selector 轮换（v1 语义） ----
@@ -276,6 +219,7 @@ impl UnlockCheckScheduler {
                 }
             }
 
+            crate::commands::speedtest::set_probe_suspended(&app, false).await;
             finish_batch(&app, persist_batch, total, cancelled).await;
         });
     }
@@ -310,6 +254,55 @@ fn failed_result(tag: &str, services: &[UnlockService]) -> UnlockCheckResult {
     }
 }
 
+/// 单节点解锁检测（轻平面主路径的一轮任务）
+///
+/// 取并发许可 → 解析专属端口 → 检测。许可与解析同序，拿到的端口就是测量开始
+/// 一刻的映射。
+///
+/// 返回 `None` = 本轮没测：节点不在平面端口映射里（订阅池外，交给 selector
+/// 轮换降级），或批次已取消（整批终止，不再派发）。
+async fn unlock_one(
+    plane: ProbePlane,
+    semaphore: Arc<tokio::sync::Semaphore>,
+    tag: String,
+    services: Vec<UnlockService>,
+    with_ip: bool,
+    params: UnlockCheckParams,
+    cancelled: Arc<AtomicBool>,
+) -> (String, Option<UnlockCheckResult>) {
+    if cancelled.load(Ordering::Relaxed) {
+        return (tag, None);
+    }
+    let Ok(_permit) = semaphore.acquire_owned().await else {
+        return (tag, None);
+    };
+    if cancelled.load(Ordering::Relaxed) {
+        return (tag, None);
+    }
+    let Some((port, _epoch)) = plane.resolve_port(&tag).await else {
+        return (tag, None);
+    };
+    match check_current_exit(port, &services, with_ip, &params).await {
+        Ok(mut r) => {
+            r.node_tag = tag.clone();
+            (tag, Some(r))
+        }
+        Err(e) => {
+            warn!("[unlock] 轻平面节点 [{}] 检测失败: {}", tag, e);
+            let failed = failed_result(&tag, &services);
+            (tag, Some(failed))
+        }
+    }
+}
+
+/// selector 轮换互斥：轮换会临时改用户真实出口，两个轮换并发即互相踩出口，且
+/// 各自的「还原原选择」会互相覆盖——最后还原的那个赢，用户可能被留在被测节点上。
+/// 批量降级路径与单点降级路径共用这一个许可。
+fn rotation_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// selector 轮换降级路径（v1 语义原样保留：切组 → 检测 → 还原，批内串行）
 ///
 /// 返回 true 表示中途取消。
@@ -327,6 +320,7 @@ async fn run_selector_loop(
     done_index: &mut usize,
     persist_batch: &mut Vec<UnlockCheckResult>,
 ) -> bool {
+    let _rotation = rotation_lock().lock().await;
     let original_now: Option<String> = clash_client
         .get_proxies()
         .await
@@ -468,60 +462,45 @@ pub async fn unlock_check_single(
 
     let settings = crate::commands::settings::settings_get_internal(&app_handle);
     let params = UnlockCheckParams::from_settings(&settings);
-    let port_base = if settings.test_core_port_base > 0 {
-        settings.test_core_port_base
-    } else {
-        DEFAULT_PORT_BASE
-    };
-
-    // ---- 主路径：订阅池命中 → test-core 专属端口（零打扰） ----
-    if let Some(node) = crate::commands::subscription::collect_active_outbounds()
-        .unwrap_or_default()
-        .into_iter()
-        .find(|n| n.tag == node_tag && crate::core::parser::is_valid_proxy_node(n))
+    // ---- 主路径：轻平面（常驻探测面）专属端口 ----
+    //
+    // 旧路径每次单点检测都要拉一个 test-core、持全局锁、错开 +1000 端口段——
+    // 用户点一下可能要先等吞吐批让锁（最长 20-40 分钟）。现在常驻内核已在跑，
+    // 取端口即测：零 spawn、零排队。
+    //
+    // 单点不与批量共用解锁信号量：那个上限是批量为「一轮 389 节点」设的，单点
+    // 天然只有 1，多这一个会话对探测面无实质压力。
+    if let Some(sch) = app_handle
+        .try_state::<std::sync::Arc<ProbeScheduler>>()
+        .map(|s| s.inner().clone())
     {
-        let core = crate::core::test_core::TestCoreManager::new();
-        // 单节点也必须持有 test-core 全局锁：所有实例共享 config_test.json。
-        let _core_guard = crate::core::test_core::acquire_global_lock().await;
-        // 单节点错开 +500 端口段；全局锁负责配置/进程互斥。
-        let result = match core
-            .spawn(std::slice::from_ref(&node), crate::core::test_core::single_node_port_base(port_base))
-            .await
-        {
-            Ok(base) => {
-                let res = check_current_exit(base, &services, with_ip, &params).await;
-                core.stop().await; // 检测完立即销毁（短生命周期语义）
-                match res {
-                    Ok(mut r) => {
-                        r.node_tag = node_tag.clone();
-                        r
-                    }
-                    Err(e) => {
-                        warn!("[unlock] 单节点 test-core 检测失败: {}", e);
-                        failed_result(&node_tag, &services)
-                    }
+        if sch.ensure_plane().await.is_ok() {
+            match sch.plane().resolve_port(&node_tag).await {
+                Some((port, _epoch)) => {
+                    let result = match check_current_exit(port, &services, with_ip, &params).await {
+                        Ok(mut r) => {
+                            r.node_tag = node_tag.clone();
+                            r
+                        }
+                        Err(e) => {
+                            warn!("[unlock] 单节点轻平面检测失败: {}", e);
+                            failed_result(&node_tag, &services)
+                        }
+                    };
+                    // 落库（失败仅记日志，见 add_unlock_record）
+                    let rec = result.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::core::stats_db::add_unlock_record(&rec);
+                    });
+                    info!("[unlock] 单节点检测完成（轻平面）: [{}]", node_tag);
+                    return Ok(ApiResponse::ok(result));
                 }
+                // 池外节点（自定义分组显示名 / 已被订阅刷新移除）：落到降级路径
+                None => {}
             }
-            Err(e) => {
-                warn!("[unlock] test-core 拉起失败，单节点降级 selector 路径: {}", e);
-                return check_single_via_selector(
-                    &app_handle,
-                    &node_tag,
-                    &services,
-                    with_ip,
-                    &params,
-                )
-                .await;
-            }
-        };
-
-        // 落库（失败仅记日志，见 add_unlock_record）
-        let rec = result.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::core::stats_db::add_unlock_record(&rec);
-        });
-        info!("[unlock] 单节点检测完成（test-core）: [{}]", node_tag);
-        return Ok(ApiResponse::ok(result));
+        } else {
+            warn!("[unlock] 轻平面不可用，单节点降级 selector 路径");
+        }
     }
 
     // ---- 降级：节点不在订阅池（selector 组内显示名/已删节点）走 v1 语义 ----
@@ -536,6 +515,7 @@ async fn check_single_via_selector(
     with_ip: bool,
     params: &UnlockCheckParams,
 ) -> Result<ApiResponse<UnlockCheckResult>, AppError> {
+    let _rotation = rotation_lock().lock().await;
     let clash_client = ClashApiClient::default();
     let mixed_port = crate::speedtest::get_mixed_port(app_handle);
 
@@ -563,7 +543,21 @@ async fn check_single_via_selector(
         }
     }
 
-    let mut result = check_current_exit(mixed_port, services, with_ip, params).await?;
+    // 检测失败也必须先还原再返回：用 `?` 直接上抛会让 `restored` 随作用域
+    // 析构，用户被留在被测节点上（历史缺陷，与吞吐单点路径同源）。
+    let mut result = match check_current_exit(mixed_port, services, with_ip, params).await {
+        Ok(r) => r,
+        Err(e) => {
+            if let Some((g_tag, original_now)) = restored {
+                if !original_now.is_empty() {
+                    if let Err(re) = clash_client.select_node(&g_tag, &original_now).await {
+                        warn!("[unlock] 检测失败后还原节点选择失败: {}", re);
+                    }
+                }
+            }
+            return Err(e);
+        }
+    };
     result.node_tag = node_tag.to_string();
 
     // 落库
@@ -632,5 +626,89 @@ pub async fn unlock_check_get_latest(
     match crate::core::stats_db::get_latest_unlock_per_node() {
         Ok(records) => Ok(ApiResponse::ok(records)),
         Err(e) => Ok(ApiResponse::err(format!("查询解锁检测历史失败: {}", e), 500)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn services() -> Vec<UnlockService> {
+        vec![UnlockService::Chatgpt]
+    }
+
+    #[tokio::test]
+    async fn unlock_one_skips_nodes_without_a_pinned_port() {
+        // 池外节点必须回到 selector 降级路径，而不是随便打到一个端口上
+        let plane = ProbePlane::default();
+        let (tag, res) = unlock_one(
+            plane,
+            Arc::new(tokio::sync::Semaphore::new(2)),
+            "池外节点".to_string(),
+            services(),
+            false,
+            UnlockCheckParams::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        assert_eq!(tag, "池外节点");
+        assert!(res.is_none(), "无专属端口时不得发起检测");
+    }
+
+    #[tokio::test]
+    async fn unlock_one_drops_queued_work_when_cancelled() {
+        // 有界派发的取消语义依赖这里：等待并发许可期间被取消，任务不得继续检测。
+        // 端口指向一个已封闭的端口——若取消检查失效，会拿到 Some(失败结果)。
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let plane = ProbePlane::default();
+        let mut ports = std::collections::HashMap::new();
+        ports.insert("节点A".to_string(), closed);
+        plane.set_ports(ports).await;
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        // 占满预算，让任务阻塞在 acquire_owned 上
+        let blocker = sem.clone().acquire_owned().await.unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+
+        let waiter = {
+            let (plane, sem, flag) = (plane.clone(), sem.clone(), flag.clone());
+            tokio::spawn(async move {
+                unlock_one(
+                    plane,
+                    sem,
+                    "节点A".to_string(),
+                    services(),
+                    false,
+                    UnlockCheckParams::default(),
+                    flag,
+                )
+                .await
+            })
+        };
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        flag.store(true, Ordering::Relaxed);
+        drop(blocker); // 放行：任务此刻被唤醒，但取消标志已置位
+
+        let (_, res) = waiter.await.unwrap();
+        assert!(res.is_none(), "取消后不得再发起检测");
+    }
+
+    #[tokio::test]
+    async fn rotation_lock_is_exclusive() {
+        // 两个 selector 轮换并发会互相踩用户出口，且各自的「还原原选择」互相
+        // 覆盖——最后还原的那个赢，用户可能被留在被测节点上。
+        let held = rotation_lock().lock().await;
+        assert!(
+            rotation_lock().try_lock().is_err(),
+            "轮换期间不得有第二个轮换进入"
+        );
+        drop(held);
+        assert!(rotation_lock().try_lock().is_ok());
     }
 }

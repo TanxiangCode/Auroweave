@@ -119,3 +119,41 @@ export function isMacOS(): boolean {
   const platform = (navigator as { platform?: string }).platform || "";
   return /mac/i.test(platform);
 }
+
+/**
+ * 把 epoch 毫秒时间戳格式化为「多久以前」
+ *
+ * 用于「只有一个值、但必须知道它多旧」的展示位——解锁徽章的颜色胶囊本身不带
+ * 时间信息，用户无法区分 5 分钟前与 3 周前的检测结果。
+ *
+ * 阈值：1 分钟内记「刚刚」；<1 小时按分钟；<1 天按小时；<30 天按天；更久直接
+ * 给日期——写「50 天前」仍让人以为在近期，绝对日期更可核查。
+ *
+ * 时间戳无效（非有限值 / <=0）或来自未来（时钟偏差）返回 ""，由调用方省略整段，
+ * 不得输出「-3 分钟前」这种看起来像数据的垃圾。
+ *
+ * @param ts - epoch 毫秒
+ * @param now - 当前 epoch 毫秒；缺省取 Date.now()（纯函数，便于测试注入）
+ * @returns 如 "刚刚" / "5 分钟前" / "3 小时前" / "2 天前" / "2026-09-30"
+ *
+ * @example
+ * formatTimeAgo(0, t)                 // ""（未测）
+ * formatTimeAgo(t - 30_000, t)        // "刚刚"
+ * formatTimeAgo(t - 5 * 60_000, t)    // "5 分钟前"
+ * formatTimeAgo(t + 60_000, t)        // ""（未来）
+ */
+export function formatTimeAgo(ts: number, now: number = Date.now()): string {
+  if (!Number.isFinite(ts) || ts <= 0 || !Number.isFinite(now)) return "";
+  const elapsed = now - ts;
+  if (elapsed < 0) return "";
+  const MIN = 60_000;
+  const HOUR = 3_600_000;
+  const DAY = 86_400_000;
+  if (elapsed < MIN) return "刚刚";
+  if (elapsed < HOUR) return `${Math.floor(elapsed / MIN)} 分钟前`;
+  if (elapsed < DAY) return `${Math.floor(elapsed / HOUR)} 小时前`;
+  if (elapsed < 30 * DAY) return `${Math.floor(elapsed / DAY)} 天前`;
+  const d = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}

@@ -341,7 +341,7 @@ fn record_latency_result(
 /// 测速的 selector 降级路径会临时切换主实例出站组——期间必须挂起
 /// AutoSelector 与健康守卫：否则自动优选会把正在测的节点切走（测速结果
 /// 张冠李戴），守卫还会对临时切换的坏节点触发伪故障转移。
-async fn set_probe_suspended(app: &AppHandle, on: bool) {
+pub(crate) async fn set_probe_suspended(app: &AppHandle, on: bool) {
     if let Some(sch) = app
         .try_state::<std::sync::Arc<crate::probe::scheduler::ProbeScheduler>>()
         .map(|s| s.inner().clone())

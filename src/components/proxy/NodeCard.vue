@@ -128,7 +128,7 @@ import type { UnlockStatus, UnlockServiceId } from "@/types";
 import BaseIcon from "@/components/common/BaseIcon.vue";
 import SvgIcon from "@/components/common/SvgIcon.vue";
 // 测速结果为字节/秒（字段名 download_bps 为历史误称），按 1024 进制 KB/s 展示
-import { formatThroughputCompact } from "@/utils/format";
+import { formatThroughputCompact, formatTimeAgo } from "@/utils/format";
 // 地区组/系统组 tag → 中文友好名（"US-auto" → "美国 · 自动优选"；普通节点原样）
 import { groupDisplayName } from "@/utils/region";
 
@@ -207,6 +207,9 @@ const unlockTitle = computed(() => {
     return `${meta.label}: ${st ? statusLabel[st] ?? st : "未测"}`;
   });
   if (rec.country_code) parts.push(`出口: ${rec.country_code}`);
+  // 胶囊颜色本身不带时间：不加这一项，用户无法区分 5 分钟前与 3 周前的结果
+  const ago = formatTimeAgo(rec.tested_at);
+  if (ago) parts.push(`检测于 ${ago}`);
   return parts.join(" · ");
 });
 
