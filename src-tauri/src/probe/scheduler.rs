@@ -9,11 +9,11 @@
 /// 生命周期：应用启动时 refresh 一次，订阅刷新时再次 refresh（指纹未变则零
 /// 重启），退出时随进程树回收。
 use super::table::{FailureClass, ProbeTable};
-use crate::core::test_core::{TestCoreManager, PROBE_PLANE_MAX_NODES, PROBE_PLANE_PORT_BASE};
+use crate::core::test_core::{PlanePorts, TestCoreManager, PROBE_PLANE_MAX_NODES, PROBE_PLANE_PORT_BASE};
 use crate::core::parser::ParsedOutbound;
 use log::info;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OnceCell, RwLock};
@@ -104,10 +104,8 @@ impl ProbeConfig {
 /// `tokio::spawn` 任务能持有它：任务需要 owned 数据，而 `run_once` 只有 `&self`。
 #[derive(Clone)]
 pub struct ProbePlane {
-    /// tag → 专属端口（与 test-core 配置生成顺序严格一致）
-    port_of: Arc<RwLock<HashMap<String, u16>>>,
-    /// 平面世代：端口映射每次重建 +1
-    epoch: Arc<AtomicU64>,
+    /// 端口映射 + 世代（与重平面吞吐面共用 `PlanePorts` 同一实现）
+    ports: PlanePorts,
     /// 同节点的在飞测量：并发请求共享同一次真实测量
     inflight: Arc<Mutex<HashMap<String, Arc<OnceCell<Option<ProbeOutcome>>>>>>,
     /// 并发预算：**后台探测与手动批共用**
@@ -127,34 +125,28 @@ impl Default for ProbePlane {
 impl ProbePlane {
     pub fn with_concurrency(concurrency: usize) -> Self {
         Self {
-            port_of: Arc::new(RwLock::new(HashMap::new())),
-            epoch: Arc::new(AtomicU64::new(0)),
+            ports: PlanePorts::default(),
             inflight: Arc::new(Mutex::new(HashMap::new())),
             semaphore: Arc::new(tokio::sync::Semaphore::new(concurrency.max(1))),
         }
     }
 
     /// 重写端口映射并推进世代
-    ///
-    /// 世代推进让在飞测量能识别「手上的端口可能已失效」——端口段会因冲突漂移，
-    /// 光看端口号无法发现映射被重排过。
     pub async fn set_ports(&self, ports: HashMap<String, u16>) {
-        *self.port_of.write().await = ports;
-        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.ports.set_ports(ports).await;
     }
 
     pub async fn ports_snapshot(&self) -> HashMap<String, u16> {
-        self.port_of.read().await.clone()
+        self.ports.snapshot().await
     }
 
     pub fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::SeqCst)
+        self.ports.epoch()
     }
 
     /// 解析节点 tag → (专属端口, 平面世代)
     pub async fn resolve_port(&self, tag: &str) -> Option<(u16, u64)> {
-        let port = self.port_of.read().await.get(tag).copied()?;
-        Some((port, self.epoch()))
+        self.ports.resolve(tag).await
     }
 
     /// 测量一个节点的延迟，同节点的并发请求合流为一次真实测量
@@ -479,7 +471,7 @@ impl ProbeScheduler {
             .await?;
 
         // tag → 端口（与 build_test_config 的枚举顺序严格一致；基址以实际生效段为准）
-        let ports = ports_for(&nodes, base);
+        self.plane.ports.rebuild(&nodes, base).await;
 
         // 成功就绪后再持久化节点快照
         *self.last_nodes.write().await = Some(nodes.clone());
@@ -504,7 +496,6 @@ impl ProbeScheduler {
                 }
             }
         }
-        self.plane.set_ports(ports).await;
         // 节点集变化后旧 pin 记录失效（tag 可能已消失）
         *self.prev_pinned.lock().await = None;
 
@@ -598,14 +589,8 @@ impl ProbeScheduler {
         match self.core.ensure_running(&nodes, PROBE_PLANE_PORT_BASE).await {
             Ok(base) => {
                 *self.last_heal_failure.lock().await = None;
-                // 首节点端口与实际基址不符（漂移或映射缺失）→ 按同序重建。
-                // nodes 顺序即 build_test_config 的枚举顺序，i ↔ 端口严格一致。
-                let needs_rebuild = match nodes.first() {
-                    Some(n) => self.plane.resolve_port(&n.tag).await.map(|(p, _)| p) != Some(base),
-                    None => false,
-                };
-                if needs_rebuild {
-                    self.plane.set_ports(ports_for(&nodes, base)).await;
+                // 首节点端口与实际基址不符（漂移或映射缺失）→ 按同序重建
+                if self.plane.ports.rebuild_if_drifted(&nodes, base).await {
                     log::warn!(
                         "[probe] 常驻内核端口段基址 {}，已重建端口映射（{} 节点）",
                         base,
@@ -782,15 +767,6 @@ impl Default for ProbeScheduler {
     fn default() -> Self {
         Self::new(ProbeConfig::default())
     }
-}
-
-/// tag → 专属端口映射（`base + 枚举序号`，与 build_test_config 的顺序严格一致）
-fn ports_for(nodes: &[ParsedOutbound], base: u16) -> HashMap<String, u16> {
-    let mut ports = HashMap::with_capacity(nodes.len());
-    for (i, n) in nodes.iter().enumerate() {
-        ports.insert(n.tag.clone(), base + i as u16);
-    }
-    ports
 }
 
 /// 把 reqwest 错误归类为 [`FailureClass`]

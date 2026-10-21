@@ -56,6 +56,11 @@ pub fn run() {
     let unlock_scheduler = Arc::new(UnlockCheckScheduler::new());
     // 探测调度器：常驻 test-core + 分层/抖动/退避的延迟测量（唯一真相源）。
     // 与吞吐测速的短命 test-core 走不同端口段，二者可并存互不阻塞。
+    // 重平面：吞吐测量的常驻（空闲回收）专属内核。批量与单点共用同一实例，
+    // 串行由 plane.acquire() 的时隙锁保证（取代原 TEST_CORE_GLOBAL_LOCK）。
+    let throughput_plane = Arc::new(speedtest::plane::ThroughputPlane::new());
+    let throughput_plane_for_exit = throughput_plane.clone();
+    throughput_plane.spawn_idle_reaper();
     let probe_scheduler = Arc::new(ProbeScheduler::new(ProbeConfig::default()));
     let probe_scheduler_for_exit = probe_scheduler.clone();
     // test-core 管理器：Exit 钩子持有（退出清理短命测试内核）；
@@ -68,6 +73,7 @@ pub fn run() {
         .manage(speedtest_scheduler.clone())
         .manage(unlock_scheduler.clone())
         .manage(probe_scheduler.clone())
+        .manage(throughput_plane.clone())
         // 健康守卫句柄槽：setup 启动、订阅刷新补建（ensure_pipeline）、Exit 停止
         .manage(probe::GuardSlot::default())
         .manage(probe::LbSlot::default())
@@ -310,6 +316,14 @@ pub fn run() {
                     let probe = probe_scheduler_for_exit.clone();
                     tauri::async_runtime::block_on(async move {
                         probe.shutdown().await;
+                    });
+                }
+                // 重平面：停止吞吐专属内核并释放端口段（kill_on_drop 兜不住
+                // block_on 之外的子进程，显式 stop 保证退出无残留）
+                {
+                    let plane = throughput_plane_for_exit.clone();
+                    tauri::async_runtime::block_on(async move {
+                        plane.stop().await;
                     });
                 }
                 // 健康守卫：停止循环（其依赖的主实例此时尚未停止）

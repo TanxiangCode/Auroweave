@@ -1,14 +1,18 @@
 /// 串行批量测速调度器
 /// 作者: TanXiang
 ///
-/// 双路径（plans/plan-N-test-core.md N-5）：
-/// - 主路径 test-core：独立测试内核实例，节点池快照 + 专属端口，selector/用户流量
-///   零打扰；并发受 settings.speedtest_test_concurrency 控制（默认 1 = 串行，
-///   并发会互相抢带宽致数值失真——迁移只为零打扰，不为提速）
-/// - 降级路径：test-core 拉起失败走 v1 selector 轮换（原语义不变）
+/// 双路径（plans/plan-R2-dual-plane-test-architecture.md Phase 3）：
+/// - 主路径 **重平面**（`super::plane::ThroughputPlane`）：常驻（空闲回收）专属
+///   内核，每节点一个钉死端口，按 tag 查；selector/用户流量零打扰。并发受
+///   settings.speedtest_test_concurrency 控制（默认 1 = 串行，并发会互相抢带宽
+///   致数值失真——这里保留上限 4 只作用户显式选择，不是提速手段）
+/// - 降级路径：重平面不可用或节点已不在映射里，走 v1 selector 轮换
+///
+/// 串行语义：`ThroughputPlane::acquire()` 的时隙锁，**按并发块获取/释放**。
+/// 锁序固定为 rotation_lock → plane 时隙，两处降级路径同序，不构成环形等待。
 use super::{throughput::run_single_throughput_test_with_url, BatchProgress, ThroughputResult};
 use crate::core::clash_api::ClashApiClient;
-use crate::core::test_core::{plan_batches, TestCoreManager, DEFAULT_PORT_BASE, TEST_CORE_BATCH_SIZE};
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
@@ -28,7 +32,7 @@ impl SpeedTestScheduler {
         }
     }
 
-    /// 批量测速入口：test-core 零打扰路径，失败降级 selector 轮换
+    /// 批量测速入口：重平面零打扰路径，失败降级 selector 轮换
     pub async fn run_batch(
         &self,
         app: tauri::AppHandle,
@@ -46,132 +50,61 @@ impl SpeedTestScheduler {
         let clash_client = ClashApiClient::default();
         let mixed_port = super::get_mixed_port(&app);
         // 用户设置的测速数据源（设置页 speed_test_url；空串回退内置 Cloudflare）
-        let test_url = crate::commands::settings::settings_get_internal(&app).speed_test_url;
         let settings = crate::commands::settings::settings_get_internal(&app);
-        let port_base = if settings.test_core_port_base > 0 {
-            settings.test_core_port_base
-        } else {
-            DEFAULT_PORT_BASE
-        };
+        let test_url = settings.speed_test_url.clone();
+        let port_base = settings.test_core_port_base;
         // 吞吐并发默认 1（串行）：并发抢带宽数值失真；上限 4 防误配拖垮全批
         let concurrency = (settings.speedtest_test_concurrency.max(1) as usize).min(4);
         // 上下行并行测速（O-6，默认关保精度）
         let parallel_updown = settings.speedtest_parallel_updown;
+        let plane: Arc<super::plane::ThroughputPlane> = app
+            .state::<Arc<super::plane::ThroughputPlane>>()
+            .inner()
+            .clone();
 
         tokio::spawn(async move {
-            let mut cancelled = false;
-
-            // 全局 test-core 互斥：与解锁检测/统一延迟调度器共享（并发 spawn 端口打架）。
-            // 排队反馈 + 等锁期间取消即时收尾（2026-10-20 实录：串行测速 389 节点
-            // ≈ 20-40 分钟握着锁，后启动的解锁批零反馈干等、取消不生效；测速批排在
-            // 别的 test-core 任务后时同理）。
-            let cancel_seen = std::sync::atomic::AtomicBool::new(false);
-            let _core_guard = crate::core::test_core::acquire_global_lock_with_feedback(
-                || {
-                    let _ = app.emit(
-                        "speedtest-progress",
-                        BatchProgress {
-                            current_index: 0,
-                            total: node_tags.len(),
-                            current_node: "排队中：等待其他批量任务让出测试内核…".to_string(),
-                            result: None,
-                        },
-                    );
-                },
-                || {
-                    if cancel_seen.load(std::sync::atomic::Ordering::SeqCst) {
-                        return true;
-                    }
-                    if rx.try_recv().is_ok() {
-                        cancel_seen.store(true, std::sync::atomic::Ordering::SeqCst);
-                        true
-                    } else {
-                        false
-                    }
-                },
-            )
-            .await;
-            if cancel_seen.load(std::sync::atomic::Ordering::SeqCst) {
-                cancelled = true;
-            }
             let total = node_tags.len();
-            if _core_guard.is_none() {
-                // 等锁期间被取消：直接终止事件收尾（前端复位），不起进程不测节点
-                info!("批量测速在排队等锁期间被取消，直接收尾");
-                let _ = app.emit(
-                    "speedtest-progress",
-                    BatchProgress {
-                        current_index: total,
-                        total,
-                        current_node: String::new(),
-                        result: None,
-                    },
-                );
-                return;
-            }
+            let mut cancelled = false;
+            let mut done_index: usize = 0;
 
-            info!(
-                "开始批量测速 (共 {} 个节点, test-core 路径, 并发: {})...",
-                total, concurrency
-            );
-
-            // 节点池快照：test-core 消费生成时刻的订阅数据
+            // ---- 主路径：重平面（N 入站/N 出站逐条钉死，按 tag 查端口）----
+            //
+            // 旧实现自拉 test-core、并整批持有全局锁：389 节点串行 ≈ 20-40 分钟，
+            // 期间的单点测速与新批次只能干等。现在实例常驻（空闲回收），
+            // 互斥改为**按并发块获取/释放**。
             let pool = crate::commands::subscription::collect_active_outbounds()
                 .unwrap_or_default();
-            let mut resolved: Vec<(String, Option<crate::core::parser::ParsedOutbound>)> =
-                Vec::with_capacity(total);
-            for tag in &node_tags {
-                let node = pool
-                    .iter()
-                    .find(|n| n.tag == *tag)
-                    .filter(|n| crate::core::parser::is_valid_proxy_node(n))
-                    .cloned();
-                if node.is_none() {
-                    warn!("[speedtest] 节点 [{}] 不在订阅池（刷新后消失），记 0 结果", tag);
-                }
-                resolved.push((tag.clone(), node));
+            let valid_nodes: Vec<crate::core::parser::ParsedOutbound> = pool
+                .iter()
+                .filter(|n| crate::core::parser::is_valid_proxy_node(n))
+                .cloned()
+                .collect();
+            let plane_ready = plane.ensure_ready(&valid_nodes, port_base).await.is_ok();
+            if !plane_ready && total > 0 {
+                warn!("[speedtest] 重平面拉起失败，批量测速降级 selector 轮换");
             }
 
-            let mut done_index: usize = 0;
-            let core_manager = TestCoreManager::new();
-
-            'batch_loop: for batch_indices in
-                plan_batches(resolved.len(), TEST_CORE_BATCH_SIZE)
-            {
-                if rx.try_recv().is_ok() {
-                    cancelled = true;
-                    break;
-                }
-                let batch: Vec<(String, Option<crate::core::parser::ParsedOutbound>)> =
-                    batch_indices.iter().map(|&i| resolved[i].clone()).collect();
-                let valid_nodes: Vec<crate::core::parser::ParsedOutbound> =
-                    batch.iter().filter_map(|(_, n)| n.clone()).collect();
-
-                let base = match core_manager.spawn(&valid_nodes, port_base).await {
-                    Ok(b) => b,
-                    Err(e) => {
-                        warn!("[speedtest] test-core 拉起失败，批量测速降级 selector 轮换: {}", e);
-                        break 'batch_loop; // 未完成节点走 legacy
+            if plane_ready {
+                // 一次锁住 concurrency 个节点、测完即放手。整批握锁会把后来的
+                // 单点测速挡 20-40 分钟；逐节点握锁又会让用户显式设置的 2-4 路
+                // 并发被静默降级成串行。
+                for chunk in node_tags.chunks(concurrency) {
+                    if rx.try_recv().is_ok() {
+                        cancelled = true;
+                        break;
                     }
-                };
-
-                // 批内受控并发测速；JoinSet 任务取 owned（端口/节点名/配置克隆）
-                let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
-                let mut join_set = tokio::task::JoinSet::new();
-                let mut port_seq = 0usize;
-                for (tag, node) in &batch {
-                    if node.is_none() {
-                        continue; // 无效节点不入 test-core
-                    }
-                    let port = base + port_seq as u16;
-                    port_seq += 1;
-                    join_set.spawn({
-                        let sem = semaphore.clone();
+                    let _slot = plane.acquire().await;
+                    let mut join_set = tokio::task::JoinSet::new();
+                    for tag in chunk {
                         let tag = tag.clone();
+                        let plane = plane.clone();
                         let test_url = test_url.clone();
-                        let parallel_updown = parallel_updown;
-                        async move {
-                            let _permit = sem.acquire().await.ok();
+                        join_set.spawn(async move {
+                            // 不在平面映射里（订阅刚刷新、节点已消失）：交给降级
+                            let Some((port, _epoch)) = plane.resolve(&tag).await else {
+                                warn!("[speedtest] 节点 [{}] 不在重平面端口映射（刷新后消失）", tag);
+                                return (tag, None);
+                            };
                             let res = run_single_throughput_test_with_url(
                                 &tag,
                                 3,
@@ -179,41 +112,38 @@ impl SpeedTestScheduler {
                                 &test_url,
                                 parallel_updown,
                             )
-                            .await;
-                            let r = res.unwrap_or(ThroughputResult {
-                                download_bps: 0,
-                                upload_bps: 0,
-                                tested_at: chrono::Utc::now().timestamp_millis(),
-                            });
-                            (tag, r)
+                            .await
+                            .unwrap_or_else(|_| zero_result());
+                            (tag, Some(res))
+                        });
+                    }
+                    while let Some(joined) = join_set.join_next().await {
+                        if rx.try_recv().is_ok() {
+                            cancelled = true;
                         }
-                    });
-                }
-
-                while let Some(joined) = join_set.join_next().await {
-                    if rx.try_recv().is_ok() {
-                        cancelled = true;
-                        break; // 在飞测速自然收尾后统一退出
+                        if let Ok((tag, Some(res))) = joined {
+                            done_index += 1;
+                            cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(tag.clone(), res.clone());
+                            let _ = app.emit(
+                                "speedtest-progress",
+                                BatchProgress {
+                                    current_index: done_index.min(total),
+                                    total,
+                                    current_node: tag.clone(),
+                                    result: Some(res.clone()),
+                                },
+                            );
+                            persist_one((tag, res));
+                        }
                     }
-                    if let Ok((tag, res)) = joined {
-                        cache
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(tag.clone(), res.clone());
-                        done_index += 1;
-                        let _ = app.emit(
-                            "speedtest-progress",
-                            BatchProgress {
-                                current_index: done_index.min(total),
-                                total,
-                                current_node: tag.clone(),
-                                result: Some(res.clone()),
-                            },
-                        );
-                        persist_one((tag, res));
+                    // _slot 随本轮迭代结束 drop → 放行排队的单点测速
+                    if cancelled {
+                        break;
                     }
                 }
-                core_manager.stop().await;
             }
 
             // ---- 降级/收尾：未完成节点走 selector 轮换（v1 语义） ----
@@ -243,6 +173,7 @@ impl SpeedTestScheduler {
                         &mut done_index,
                         &cache,
                         parallel_updown,
+                        &plane,
                     )
                     .await;
                 }
@@ -276,6 +207,15 @@ impl SpeedTestScheduler {
     }
 }
 
+/// 测速失败的零值结果（保持 tested_at 真实，前端据此区分「已测但失败」）
+fn zero_result() -> ThroughputResult {
+    ThroughputResult {
+        download_bps: 0,
+        upload_bps: 0,
+        tested_at: chrono::Utc::now().timestamp_millis(),
+    }
+}
+
 /// 单条测速记录落库（spawn_blocking 避免 std Mutex + fsync 阻塞 async worker）
 fn persist_one(rec: (String, ThroughputResult)) {
     let (tag, res) = rec;
@@ -302,7 +242,12 @@ async fn run_selector_loop(
     done_index: &mut usize,
     cache: &Arc<Mutex<HashMap<String, ThroughputResult>>>,
     parallel_updown: bool,
+    plane: &Arc<super::plane::ThroughputPlane>,
 ) {
+    // 锁序固定：先出口轮换互斥，再按需取重平面时隙（见 run_selector_loop 内）。
+    // 另一个方向（先时隙后轮换）会构成环形等待，吞吐/解锁两处降级必须同序。
+    let _rotation = crate::core::egress_rotation::rotation_lock().lock().await;
+
     // 挂起自动切换与守卫（测速结束/取消后必须恢复）
     if let Some(sch) = app
         .try_state::<std::sync::Arc<crate::probe::scheduler::ProbeScheduler>>()
@@ -324,11 +269,7 @@ async fn run_selector_loop(
         //    避免把当前节点（上一个节点）的测速结果错误归属到目标节点名下
         if let Err(e) = clash_client.select_node(group_tag, &node_tag).await {
             warn!("[speedtest] 切换节点 [{}] 失败，跳过测速: {}", node_tag, e);
-            let res = ThroughputResult {
-                download_bps: 0,
-                upload_bps: 0,
-                tested_at: chrono::Utc::now().timestamp_millis(),
-            };
+            let res = zero_result();
             cache.lock().unwrap_or_else(|e| e.into_inner()).insert(node_tag.clone(), res.clone());
             *done_index += 1;
             let _ = app.emit(
@@ -343,14 +284,15 @@ async fn run_selector_loop(
             continue;
         }
 
-        // 2. 测量 3 秒速度（用户设置的测速 URL，经主 mixed 端口）
-        let res = run_single_throughput_test_with_url(&node_tag, 3, mixed_port, test_url, parallel_updown)
-            .await
-            .unwrap_or(ThroughputResult {
-                download_bps: 0,
-                upload_bps: 0,
-                tested_at: chrono::Utc::now().timestamp_millis(),
-            });
+        // 2. 测量 3 秒速度（用户设置的测速 URL，经主 mixed 端口）。
+        // 降级路径打满的是**用户真实出口**，与平面测速同属重流量，并发即两边
+        // 数字一起失真——所以每节点也要占一个重平面时隙。
+        let res = {
+            let _slot = plane.acquire().await;
+            run_single_throughput_test_with_url(&node_tag, 3, mixed_port, test_url, parallel_updown)
+                .await
+                .unwrap_or_else(|_| zero_result())
+        };
 
         // 3. 更新缓存 + 落库
         cache.lock().unwrap_or_else(|e| e.into_inner()).insert(node_tag.clone(), res.clone());

@@ -3,6 +3,7 @@
 use crate::core::clash_api::ClashApiClient;
 use crate::error::{ApiResponse, AppError};
 use crate::probe::scheduler::{ProbeOutcome, ProbePlane, ProbeScheduler};
+use crate::speedtest::plane::ThroughputPlane;
 use crate::speedtest::scheduler::SpeedTestScheduler;
 use crate::speedtest::throughput::run_single_throughput_test_with_url;
 use crate::speedtest::ThroughputResult;
@@ -369,31 +370,41 @@ pub async fn speedtest_run_single(
     let settings = crate::commands::settings::settings_get_internal(&app_handle);
     let test_url = settings.speed_test_url.clone();
     let parallel_updown = settings.speedtest_parallel_updown;
-    let port_base = if settings.test_core_port_base > 0 {
-        settings.test_core_port_base
-    } else {
-        crate::core::test_core::DEFAULT_PORT_BASE
-    };
-
-    // ---- 主路径：订阅池命中 → test-core 专属端口（selector/用户流量零打扰） ----
-    if let Some(node) = crate::commands::subscription::collect_active_outbounds()
-        .unwrap_or_default()
-        .into_iter()
-        .find(|n| n.tag == node_tag && crate::core::parser::is_valid_proxy_node(n))
-    {
-        let core = crate::core::test_core::TestCoreManager::new();
-        // 单节点也必须持有 test-core 全局锁：与批量吞吐同段，端口预检（bind→drop）
-        // 与 sing-box 实际 bind 之间有 TOCTOU 窗口。配置文件不是共享的——早已
-        // 按段分文件（config_test_{base}.json）。
-        let _core_guard = crate::core::test_core::acquire_global_lock().await;
-        // 单节点错开 +1000 端口段；全局锁负责端口预检的原子性。
-        match core
-            .spawn(std::slice::from_ref(&node), crate::core::test_core::single_node_port_base(port_base))
+    // ---- 主路径：重平面（常驻专属内核，按 tag 取端口）----
+    //
+    // 旧路径每次单点测速都要拉一个 test-core、持全局锁、错开 +1000 端口段——
+    // 用户点一下可能要先等批量测速让锁（最长 20-40 分钟）。现在实例常驻，取
+    // 端口即测；互斥只占一个时隙，排队上限是一个并发块的测速时间。
+    let plane: Arc<ThroughputPlane> = app_handle
+        .state::<Arc<ThroughputPlane>>()
+        .inner()
+        .clone();
+    let pool = crate::commands::subscription::collect_active_outbounds().unwrap_or_default();
+    let valid_nodes: Vec<crate::core::parser::ParsedOutbound> = pool
+        .iter()
+        .filter(|n| crate::core::parser::is_valid_proxy_node(n))
+        .cloned()
+        .collect();
+    let in_pool = valid_nodes.iter().any(|n| n.tag == node_tag);
+    if in_pool {
+        if plane
+            .ensure_ready(&valid_nodes, settings.test_core_port_base)
             .await
+            .is_ok()
         {
-            Ok(base) => {
-                let result = run_single_throughput_test_with_url(&node_tag, 5, base, &test_url, parallel_updown).await;
-                core.stop().await; // 测速完立即销毁
+            if let Some((port, _epoch)) = plane.resolve(&node_tag).await {
+                // 单点用 5 秒探测时长（批量 3 秒）：单点更看重读数稳定而非总耗时
+                let result = {
+                    let _slot = plane.acquire().await;
+                    run_single_throughput_test_with_url(
+                        &node_tag,
+                        5,
+                        port,
+                        &test_url,
+                        parallel_updown,
+                    )
+                    .await
+                };
                 match result {
                     Ok(res) => {
                         crate::core::stats_db::add_speedtest_record(
@@ -402,16 +413,14 @@ pub async fn speedtest_run_single(
                             res.upload_bps,
                             None,
                         );
-                        info!("[speedtest] 单节点测速完成（test-core）: [{}]", node_tag);
+                        info!("[speedtest] 单节点测速完成（重平面）: [{}]", node_tag);
                         return Ok(ApiResponse::ok(res));
                     }
                     Err(e) => return Ok(ApiResponse::err(format!("单节点测速失败: {}", e), 500)),
                 }
             }
-            Err(e) => {
-                // 拉起失败降级 selector 路径（下方继续）
-                log::warn!("[speedtest] test-core 拉起失败，单节点测速降级 selector 路径: {}", e);
-            }
+        } else {
+            log::warn!("[speedtest] 重平面拉起失败，单节点测速降级 selector 路径");
         }
     }
 
@@ -420,6 +429,9 @@ pub async fn speedtest_run_single(
     // 单节点测速必须先把所在 selector 组切换到目标节点，否则测的是
     // 用户当前选中的其他节点（历史缺陷：测速结果张冠李戴）。
     // 全程挂起自动切换/守卫：测速结束（含提前失败）必须恢复。
+    // 锁序固定：先出口轮换互斥，再取重平面时隙（与批量降级路径同序，不成环）。
+    // 降级测的是用户真实出口，与平面测速同属重流量，并发即两边数字一起失真。
+    let _rotation = crate::core::egress_rotation::rotation_lock().lock().await;
     set_probe_suspended(&app_handle, true).await;
     let client = ClashApiClient::default();
     let mut restored: Option<(String, String)> = None; // (group_tag, original_now)
@@ -447,7 +459,10 @@ pub async fn speedtest_run_single(
         }
     }
 
-    let result = run_single_throughput_test_with_url(&node_tag, 5, mixed_port, &test_url, parallel_updown).await;
+    let result = {
+        let _slot = plane.acquire().await;
+        run_single_throughput_test_with_url(&node_tag, 5, mixed_port, &test_url, parallel_updown).await
+    };
 
     // 持久化单节点测速历史
     if let Ok(ref res) = result {

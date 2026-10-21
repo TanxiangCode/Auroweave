@@ -19,6 +19,7 @@
 /// 用户真实出口，主路径的解锁流量又会抬高同进程其他节点的延迟样本，而
 /// `best_of` 据此切换出口是不可逆动作。
 use crate::core::clash_api::ClashApiClient;
+use crate::core::egress_rotation::rotation_lock;
 use crate::probe::scheduler::{ProbePlane, ProbeScheduler};
 use crate::core::unlock_check::{
     check_current_exit, UnlockCheckParams, UnlockCheckResult, UnlockService, UnlockStatus,
@@ -294,15 +295,6 @@ async fn unlock_one(
         }
     }
 }
-
-/// selector 轮换互斥：轮换会临时改用户真实出口，两个轮换并发即互相踩出口，且
-/// 各自的「还原原选择」会互相覆盖——最后还原的那个赢，用户可能被留在被测节点上。
-/// 批量降级路径与单点降级路径共用这一个许可。
-fn rotation_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-}
-
 /// selector 轮换降级路径（v1 语义原样保留：切组 → 检测 → 还原，批内串行）
 ///
 /// 返回 true 表示中途取消。

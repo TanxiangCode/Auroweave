@@ -2,6 +2,7 @@
 /// 作者: TanXiang
 pub mod throughput;
 pub mod scheduler;
+pub mod plane;
 
 use serde::{Deserialize, Serialize};
 use std::fs;

@@ -9,3 +9,4 @@ pub mod stats_db;
 pub mod traffic_monitor;
 pub mod unlock_check;
 pub mod test_core;
+pub mod egress_rotation;

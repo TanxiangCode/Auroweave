@@ -27,7 +27,6 @@ use log::{info, warn};
 /// 任何现实订阅规模（本项目实测 370~390 节点）；`refresh` 另有显式越界校验。
 pub const PROBE_PLANE_PORT_BASE: u16 = 40040;
 pub const THROUGHPUT_PORT_BASE: u16 = 41040;
-pub const SINGLE_NODE_PORT_BASE: u16 = 42040;
 
 /// 单批次节点上限（吞吐测速路径的出站/入站对数）。
 ///
@@ -49,18 +48,6 @@ pub const TEST_CORE_BATCH_SIZE: usize = 480;
 /// 默认端口基址（settings.test_core_port_base 可覆盖；作用于吞吐测速段）
 pub const DEFAULT_PORT_BASE: u16 = THROUGHPUT_PORT_BASE;
 
-/// 单节点检测专用基址：与吞吐测速段错开 1000 端口。
-///
-/// 调用方仍必须持有 test-core 全局锁——不是为了配置文件（早已按段分文件），
-/// 而是端口预检 bind→drop 与 sing-box 实际 bind 之间的 TOCTOU 窗口。
-pub fn single_node_port_base(port_base: u16) -> u16 {
-    if port_base == THROUGHPUT_PORT_BASE {
-        SINGLE_NODE_PORT_BASE
-    } else {
-        port_base.wrapping_add(1000)
-    }
-}
-
 /// 探测面段可容纳的最大节点数（端口号连续占用，1 节点 = 1 端口）
 ///
 /// 上界是**吞吐段起点**而非单节点段起点：探测面漂移到 41040 以上就侵入了
@@ -75,71 +62,89 @@ pub const PORT_OFFSET_MAX: usize = 12;
 
 /// 端口段天花板：漂移不得越过下一段起点
 ///
-/// 跨段漂移会让两个不同用途的实例抢同一片端口。同段并发由全局锁串行化，
-/// 跨段并发无锁可依赖，只能靠这条边界。
+/// 只剩两段：探测面（40040，常驻轻平面）与吞吐（41040 起，重平面）。
+/// 原 42040 单节点段随「单点吞吐与批量共用重平面同一实例」退役；吞吐段
+/// 上方不再有本应用的其它住户，且它只向上漂，不可能撞到位于其下方的探测面。
+///
+/// 这条边界是**删掉全局锁后的安全依据**：端口预检是 bind→drop，与 sing-box
+/// 实际 bind 之间有 TOCTOU 窗口，同段并发由 `ensure_running` 的 lifecycle_lock
+/// 串行化（每段一个管理器实例），跨段并发只能靠段边界不重叠来保证。
 fn segment_ceiling(port_base: u16) -> usize {
     if port_base == PROBE_PLANE_PORT_BASE {
         THROUGHPUT_PORT_BASE as usize
-    } else if port_base == SINGLE_NODE_PORT_BASE {
-        u16::MAX as usize + 1
     } else {
-        // 吞吐段（默认 41040，或 settings.test_core_port_base 自定义基址）：
-        // 天花板 = 由它派生的单节点段起点
-        single_node_port_base(port_base) as usize
+        u16::MAX as usize + 1
     }
 }
 
-/// test-core 全局互斥锁（解锁检测/吞吐测速两调度器共享）：
-/// 不同调度器各自 new 的 TestCoreManager 并发 spawn 会端口打架（同一基址
-/// 段），任何 spawn 前必须持有此锁；guard 跨 await 由调用方生命周期保证。
-static TEST_CORE_GLOBAL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// 获取全局互斥 guard（批量调度器整批生命周期持有）
-pub async fn acquire_global_lock() -> tokio::sync::MutexGuard<'static, ()> {
-    TEST_CORE_GLOBAL_LOCK.lock().await
+/// 平面端口映射 + 世代号（轻平面探测面与重平面吞吐面共用）
+///
+/// 映射本身只是 `tag → base + 枚举序号`，但**世代号不可省**：端口段会因冲突
+/// 漂移（见 spawn 的候选段扫描），也随订阅刷新重建，光看端口号无法发现「我
+/// 手上这个端口已经被换掉了」。调用方拿到 (port, epoch)，测量失败且期间
+/// epoch 变过就按新映射重试一次，否则会把漂移后的死端口当成节点故障。
+#[derive(Clone, Default)]
+pub struct PlanePorts {
+    port_of: Arc<tokio::sync::RwLock<std::collections::HashMap<String, u16>>>,
+    epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
-/// 非阻塞尝试获取全局互斥 guard：Some = 立即拿到；None = 正被占用
-pub fn try_acquire_global_lock() -> Option<tokio::sync::MutexGuard<'static, ()>> {
-    TEST_CORE_GLOBAL_LOCK.try_lock().ok()
-}
-
-/// 带排队反馈的全局锁获取：锁被占用期间先调一次 `on_queued`（调用方发
-/// 排队进度事件），随后每 250ms 检查一次 `is_cancelled`；取消标志置位
-/// 立即返回 None（调用方按取消收尾），否则等到锁后返回 Some(guard)。
-///
-/// 2026-10-20 实录：串行批量测速（并发 1、389 节点 ≈ 20-40 分钟）整批
-/// 握着全局锁，解锁批/统一延迟批排在后面只能干等——前端只有假的 0/total
-/// 进度（解锁）或「正在准备测延迟...」（延迟），进度条完全不动；等锁期间
-/// 点取消也要等锁的主人不跑完才生效。排队提示让用户知道「在排队」，
-/// 取消检查让退出不等锁。
-///
-/// 锁 future 跨循环轮询持有（Box::pin）：tokio Mutex 是 FIFO 公平锁，
-/// 每轮重建 lock() future 会丢失排队位置， contended 下可能饿死。
-pub async fn acquire_global_lock_with_feedback<F, FC>(
-    mut on_queued: F,
-    mut is_cancelled: FC,
-) -> Option<tokio::sync::MutexGuard<'static, ()>>
-where
-    F: FnMut(),
-    FC: FnMut() -> bool,
-{
-    if let Some(guard) = TEST_CORE_GLOBAL_LOCK.try_lock().ok() {
-        return Some(guard);
+impl PlanePorts {
+    /// 重写端口映射并推进世代
+    pub async fn set_ports(&self, ports: std::collections::HashMap<String, u16>) {
+        *self.port_of.write().await = ports;
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
-    on_queued();
-    let mut lock_fut = Box::pin(TEST_CORE_GLOBAL_LOCK.lock());
-    loop {
-        if is_cancelled() {
-            return None;
+
+    pub async fn snapshot(&self) -> std::collections::HashMap<String, u16> {
+        self.port_of.read().await.clone()
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// 解析节点 tag → (专属端口, 平面世代)
+    pub async fn resolve(&self, tag: &str) -> Option<(u16, u64)> {
+        let port = self.port_of.read().await.get(tag).copied()?;
+        Some((port, self.epoch()))
+    }
+
+    /// 首节点端口是否仍等于实际生效基址——不等即说明段漂移或映射缺失，需重建
+    pub async fn needs_rebuild(
+        &self,
+        nodes: &[crate::core::parser::ParsedOutbound],
+        base: u16,
+    ) -> bool {
+        match nodes.first() {
+            Some(n) => self.resolve(&n.tag).await.map(|(p, _)| p) != Some(base),
+            None => false,
         }
-        tokio::select! {
-            guard = &mut lock_fut => return Some(guard),
-            _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
-                if is_cancelled() {
-                    return None;
-                }
-            }
+    }
+
+    /// 按 build_test_config 的枚举顺序重建映射（i ↔ 端口严格一致）
+    pub async fn rebuild(&self, nodes: &[crate::core::parser::ParsedOutbound], base: u16) {
+        let mut ports = std::collections::HashMap::with_capacity(nodes.len());
+        for (i, n) in nodes.iter().enumerate() {
+            ports.insert(n.tag.clone(), base + i as u16);
+        }
+        self.set_ports(ports).await;
+    }
+
+    /// 首节点端口与实际生效基址不符（段漂移或映射缺失）→ 按同序重建，返回是否重建
+    ///
+    /// 轻/重两个平面共用：漏掉这一步会让测量打到漂移前的死端口，而失败被归因到
+    /// 节点本身（记失败 → 退避 → 候选池枯竭），2026-10-19 就是这么坏的。
+    pub async fn rebuild_if_drifted(
+        &self,
+        nodes: &[crate::core::parser::ParsedOutbound],
+        base: u16,
+    ) -> bool {
+        if self.needs_rebuild(nodes, base).await {
+            self.rebuild(nodes, base).await;
+            true
+        } else {
+            false
         }
     }
 }
@@ -751,20 +756,19 @@ mod tests {
         // 探测面 / 吞吐 / 单节点三段必须互不重叠且升序——重叠会导致常驻探测面
         // 与短命吞吐测速抢同一批端口（实测 370 节点时表现为后者起不来）
         assert!(PROBE_PLANE_PORT_BASE < THROUGHPUT_PORT_BASE);
-        assert!(THROUGHPUT_PORT_BASE < SINGLE_NODE_PORT_BASE);
         // 探测面段容量须覆盖现实订阅规模（本项目实测 370~380 节点）
         assert!(
             PROBE_PLANE_MAX_NODES >= 1000,
             "探测面段容量 {} 过小，370 节点订阅会越界",
             PROBE_PLANE_MAX_NODES
         );
-        // 单节点基址在默认吞吐基址下映射到独立段，不落在探测面段内
-        let single = single_node_port_base(DEFAULT_PORT_BASE);
-        assert!(single >= SINGLE_NODE_PORT_BASE);
+        // 探测面段全部端口都必须在吞吐段之下（42040 单节点段已随
+        // 「单点吞吐与批量共用重平面」退役，吞吐段上方无本应用其它住户）
         assert!(
-            (PROBE_PLANE_PORT_BASE..PROBE_PLANE_PORT_BASE + PROBE_PLANE_MAX_NODES as u16)
-                .all(|p| p != single),
-            "单节点端口不得落入探测面段"
+            (PROBE_PLANE_PORT_BASE
+                ..PROBE_PLANE_PORT_BASE + PROBE_PLANE_MAX_NODES as u16)
+                .all(|p| p < THROUGHPUT_PORT_BASE),
+            "探测面端口不得落入吞吐段"
         );
     }
 
@@ -861,19 +865,9 @@ mod tests {
             segment_ceiling(PROBE_PLANE_PORT_BASE),
             THROUGHPUT_PORT_BASE as usize
         );
-        assert_eq!(
-            segment_ceiling(THROUGHPUT_PORT_BASE),
-            SINGLE_NODE_PORT_BASE as usize
-        );
-        assert!(
-            segment_ceiling(SINGLE_NODE_PORT_BASE) > u16::MAX as usize,
-            "单节点段是最末段，无上界"
-        );
-        // 自定义吞吐基址：天花板 = 由它派生的单节点段
-        assert_eq!(
-            segment_ceiling(45000),
-            single_node_port_base(45000) as usize
-        );
+        // 吞吐段（含自定义基址）上方已无其它住户，上界是端口空间末端
+        assert_eq!(segment_ceiling(THROUGHPUT_PORT_BASE), u16::MAX as usize + 1);
+        assert_eq!(segment_ceiling(45000), u16::MAX as usize + 1);
 
         // 现实规模下每段至少留一个候选（否则 spawn 必然失败），且候选不越段
         for count in [1usize, 389, TEST_CORE_BATCH_SIZE] {
@@ -1080,40 +1074,6 @@ mod tests {
         assert!(dns_rules
             .iter()
             .all(|r| r.get("action").and_then(|a| a.as_str()) != Some("evaluate")));
-    }
-
-    #[tokio::test]
-    async fn global_lock_helpers_contention_and_cancel_semantics() {
-        // 全局锁三个辅助函数的语义钉在一个顺序测试里：TEST_CORE_GLOBAL_LOCK
-        // 是进程级静态锁，拆成多个 #[tokio::test] 会互相干扰（并行执行时
-        // 别的测试持着锁，try/feedback 的断言随机失败）。
-        //
-        // 1. try 占用语义：持有时 try 失败——排队反馈循环的第一步判断依赖它
-        let held = acquire_global_lock().await;
-        assert!(
-            try_acquire_global_lock().is_none(),
-            "锁被持有时 try_acquire 必须失败"
-        );
-
-        // 2. 等锁期间取消必须立即返回 None（调用方按取消收尾），不能干等到
-        //    锁的主人跑完——2026-10-20 实录：解锁批等串行测速 20-40 分钟，
-        //    等锁期间点取消也不生效。排队前必须先发一次排队提示。
-        let mut queued_emitted = false;
-        let guard = acquire_global_lock_with_feedback(
-            || queued_emitted = true,
-            || true, // 取消标志恒真
-        )
-        .await;
-        assert!(guard.is_none(), "取消标志置位必须立即返回 None");
-        assert!(queued_emitted, "排队前必须先发一次排队提示");
-
-        // 3. 释放后带反馈获取应立即拿到且不发排队提示（无排队可言）
-        drop(held);
-        let mut queued_emitted = false;
-        let g = acquire_global_lock_with_feedback(|| queued_emitted = true, || false).await;
-        assert!(g.is_some(), "锁空闲必须立即拿到");
-        assert!(!queued_emitted, "无排队不应发排队提示");
-        drop(g);
     }
 
     #[test]
