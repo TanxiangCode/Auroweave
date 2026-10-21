@@ -836,4 +836,29 @@ mod tests {
         assert!(sel.is_pinned("proxy", "X", now).await);
     }
 
+    /// 挂起期间必须直接 Hold 且完全不碰内核
+    ///
+    /// 吞吐/解锁的 selector 轮换降级会临时改用户真实出口。这期间自动优选若照
+    /// 常决策会把正在测的节点切走（测的是别的节点的带宽）；守卫还会对临时选中
+    /// 的坏节点触发伪故障转移。批量测速与批量解锁的挂起开关都依赖这个行为。
+    #[tokio::test]
+    async fn suspended_selector_holds_and_touches_nothing() {
+        let table = Arc::new(RwLock::new(ProbeTable::new()));
+        let sel = AutoSelector::new(cfg(), table);
+        sel.set_suspended(true);
+        assert!(sel.is_suspended(), "set_suspended 必须可回读");
+        assert!(
+            matches!(sel.run_once().await, Decision::Hold),
+            "挂起期间不得做任何切换决策"
+        );
+        sel.set_suspended(false);
+        assert!(!sel.is_suspended());
+    }
+
+    #[test]
+    fn suspend_flag_defaults_off() {
+        let table = Arc::new(RwLock::new(ProbeTable::new()));
+        let sel = AutoSelector::new(cfg(), table);
+        assert!(!sel.is_suspended(), "默认不得挂起，否则自动优选静默失效");
+    }
 }

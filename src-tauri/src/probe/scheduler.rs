@@ -1017,6 +1017,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_epoch_retries_once_on_the_new_mapping() {
+        // 端口段漂移/订阅重建发生在测量期间时，失败必须被识别成「手上端口过期」
+        // 而不是节点故障：按新映射重试一次。漏掉这一步会把漂移归因到节点本身
+        // ——记失败 → 指数退避 → 候选池枯竭（2026-10-19 实录同源）。
+        let (live_port, _c, reqs) = spawn_counting_proxy().await;
+        // 黑洞端口：只保持监听、永不 accept，客户端连上后收不到响应 → 吃满超时。
+        // 这样测量一定跨过后面的映射重建，才谈得上「过期识别」。
+        let blackhole = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = blackhole.local_addr().unwrap().port();
+
+        let sch = Arc::new(ProbeScheduler::default());
+        sch.update_config(ProbeConfig {
+            url: "http://127.0.0.1:9/generate_204".to_string(),
+            timeout_ms: 1_200,
+            ..ProbeConfig::default()
+        })
+        .await;
+        let mut first = HashMap::new();
+        first.insert("节点A".to_string(), dead_port);
+        sch.plane.set_ports(first).await;
+
+        let (s, live) = (sch.clone(), live_port);
+        let flip = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let mut second = HashMap::new();
+            second.insert("节点A".to_string(), live);
+            s.plane.set_ports(second).await;
+        });
+
+        let outcome = sch.measure_node("节点A").await;
+        flip.await.unwrap();
+        drop(blackhole);
+
+        assert!(
+            matches!(outcome, Some(ProbeOutcome::Success(_))),
+            "漂移后的失败应按新映射重试成功，实际: {:?}",
+            outcome
+        );
+        assert_eq!(
+            reqs.load(Ordering::SeqCst),
+            2,
+            "重试应打到活端口（预热 + 被测各一个请求）"
+        );
+    }
+
+    #[tokio::test]
+    async fn failure_without_epoch_change_is_not_retried() {
+        // 另一半：节点真的死了（世代没动）不得反复重试，否则每轮白等两个超时
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead); // 立即释放 → 连接被拒
+
+        let sch = Arc::new(ProbeScheduler::default());
+        sch.update_config(ProbeConfig {
+            url: "http://127.0.0.1:9/generate_204".to_string(),
+            timeout_ms: 1_000,
+            ..ProbeConfig::default()
+        })
+        .await;
+        let mut ports = HashMap::new();
+        ports.insert("死节点".to_string(), dead_port);
+        sch.plane.set_ports(ports).await;
+
+        assert_eq!(
+            sch.measure_node("死节点").await,
+            Some(ProbeOutcome::Failure(FailureClass::Unreachable))
+        );
+    }
+
+    #[tokio::test]
     async fn concurrent_measure_node_coalesces_into_one_measurement() {
         // in-flight 合流：同节点的 N 个并发请求共享一次真实测量。
         // 后台探测与手动批共用 measure_node 才有意义——两者参数不同则永远合不上。
