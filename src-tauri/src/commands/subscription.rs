@@ -209,6 +209,66 @@ fn read_local_subscription_file(sub: &Subscription) -> Result<String, AppError> 
         .map_err(|e| AppError::Io(format!("读取本地订阅文件 {:?} 失败: {}", path_str, e)))
 }
 
+/// 提取客户端构造。`no_proxy=true` 时显式禁用一切代理
+/// （含 http_proxy 环境变量与 macOS 系统代理设置）。
+fn build_fetch_client(ua: &str, no_proxy: bool) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent(ua);
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder.build()
+}
+
+/// 展开错误的完整 source 链（reqwest 的 Display 会把 send 失败折叠成
+/// "error sending request"，真正的根因——Connection refused / No route
+/// to host / timeout——只在 source 链里）。
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut chain = format!("{}", e);
+    let mut src = e.source();
+    while let Some(s) = src {
+        chain.push_str(&format!(" ← {}", s));
+        src = s.source();
+    }
+    chain
+}
+
+/// 订阅 URL 是否为内网/本网段地址（回环 + RFC1918 + 链路本地 + ULA）。
+///
+/// 内网订阅源（NAS / 路由器 / 自建订阅管理器）必须跳过一切代理：
+/// 代理（系统代理/环境变量代理/机场节点）到不了用户局域网，而订阅源
+/// 本就在局域网内、直连可达。2026-10-21 实录：10.10.55.2:8299 的抓取
+/// 被代理以 502 "No route to host" 挡回，dev/shell 启动的应用继承
+/// http_proxy 环境变量后必现。
+///
+/// 只判 IP 字面量：域名是否指向内网 IP 无法在不解析的情况下可靠判断
+/// （解析本身可能被代理污染），保守放过走公网路径。
+fn is_private_network_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    // host_str 对 IPv6 字面量带方括号（如 [fd00::1]），剥离后再 parse
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let Ok(ip) = host.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 链路本地
+        }
+    }
+}
+
 /// 内部核心函数：拉取订阅 URL 内容并解析为 outbounds 与 userinfo
 async fn fetch_and_parse(
     url: &str,
@@ -223,36 +283,90 @@ async fn fetch_and_parse(
     AppError,
 > {
     let ua = custom_ua.unwrap_or(DEFAULT_SUBSCRIPTION_UA);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent(ua)
-        .build()
-        .map_err(|e| AppError::Network(format!("创建网络客户端失败: {}", e)))?;
 
-    // 2026-10-20 实录：抓取默认走应用自身 mixed 端口（127.0.0.1:8890）。
-    // 当节点全拨不通（机场域名解析分裂/域名轮换后死亡）时，抓取必败——
-    // 「节点全死 → 抓不了新订阅 → 永远全死」的死循环。订阅站点域名
-    // 直连通常可达（HTTPS 有证书校验，无中间人注入风险），失败即回退
-    // 直连重试一次。
-    let resp = match client.get(url).send().await {
-        Ok(r) => r,
-        Err(e) => {
-            log::warn!(
-                "[subscription] 经代理抓取失败（{}），回退直连重试: {}",
-                e,
-                sanitize_subscription_url(url)
-            );
-            let direct = reqwest::Client::builder()
-                .timeout(Duration::from_secs(15))
-                .user_agent(ua)
-                .no_proxy()
-                .build()
-                .map_err(|e2| AppError::Network(format!("创建网络客户端失败: {}", e2)))?;
-            direct.get(url).send().await.map_err(|e2| {
-                AppError::Network(format!("拉取订阅失败: {}（直连亦失败: {}）", e, e2))
-            })?
+    // 内网订阅源（NAS / 路由器 / 自建订阅管理器）跳过一切代理直连。
+    //
+    // 2026-10-21 实录：用户 LAN 订阅源 http://10.10.55.2:8299/... 刷新
+    // 全部失败，日志（修复前）零线索。补日志后复现：HTTP 502
+    // "upstream connect failed: No route to host"——请求被代理挡回。
+    // reqwest 默认客户端会读取 http_proxy 环境变量，dev/shell 启动的
+    // 应用（以及设了系统级代理的机器）会把本应直达局域网的请求送进
+    // 代理，而代理到不了用户内网。同机直连本就可达。
+    //
+    // 公网源保持原策略：先经系统/环境代理（应用自身接管系统代理后即
+    // 本机 mixed 端口；机场全死的场景下代理抓取必败，2026-10-20 实录）
+    // 失败回退直连一次。
+    let resp = if is_private_network_url(url) {
+        log::info!(
+            "[subscription] 内网订阅源，跳过代理直连抓取: {}",
+            sanitize_subscription_url(url)
+        );
+        let direct = build_fetch_client(ua, true)
+            .map_err(|e| AppError::Network(format!("创建网络客户端失败: {}", e)))?;
+        match direct.get(url).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let chain = error_chain(&e);
+                log::error!(
+                    "[subscription] 内网订阅源直连失败: {} ({})",
+                    chain,
+                    sanitize_subscription_url(url)
+                );
+                return Err(AppError::Network(format!("拉取订阅失败: {}", chain)));
+            }
+        }
+    } else {
+        let client = build_fetch_client(ua, false)
+            .map_err(|e| AppError::Network(format!("创建网络客户端失败: {}", e)))?;
+        match client.get(url).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let chain = error_chain(&e);
+                log::warn!(
+                    "[subscription] 经代理抓取失败（{}），回退直连重试: {}",
+                    chain,
+                    sanitize_subscription_url(url)
+                );
+                let direct = build_fetch_client(ua, true)
+                    .map_err(|e2| AppError::Network(format!("创建网络客户端失败: {}", e2)))?;
+                match direct.get(url).send().await {
+                    Ok(r) => r,
+                    Err(e2) => {
+                        let chain2 = error_chain(&e2);
+                        log::error!(
+                            "[subscription] 订阅拉取失败（经代理: {}；直连重试: {}）: {}",
+                            chain,
+                            chain2,
+                            sanitize_subscription_url(url)
+                        );
+                        return Err(AppError::Network(format!(
+                            "拉取订阅失败: {}（直连亦失败: {}）",
+                            chain, chain2
+                        )));
+                    }
+                }
+            }
         }
     };
+
+    // 非 2xx 响应：订阅源返回错误页（token 失效/路径变更/服务端异常）。
+    // 状态码与正文前缀必须落日志——HTML 错误页与「格式解析失败」在旧实现
+    // 里同形（都走进 parse 分支、都不打日志），是 10-21 排查卡死的直接原因。
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        let preview: String = body.chars().take(120).collect();
+        log::error!(
+            "[subscription] 订阅源返回非成功状态: HTTP {} ({})，正文前缀: {:?}",
+            status.as_u16(),
+            sanitize_subscription_url(url),
+            preview
+        );
+        return Err(AppError::Network(format!(
+            "订阅源返回 HTTP {}（非成功响应，已保留原配置）",
+            status.as_u16()
+        )));
+    }
 
     let user_info = resp
         .headers()
@@ -264,9 +378,34 @@ async fn fetch_and_parse(
     let content = resp
         .text()
         .await
-        .map_err(|e| AppError::Network(format!("读取订阅响应失败: {}", e)))?;
+        .map_err(|e| {
+            log::error!(
+                "[subscription] 读取订阅响应失败: {} ({})",
+                e,
+                sanitize_subscription_url(url)
+            );
+            AppError::Network(format!("读取订阅响应失败: {}", e))
+        })?;
 
-    let (format, outbounds) = parse_subscription_content(&content)?;
+    let (format, outbounds) = parse_subscription_content(&content).map_err(|e| {
+        // 解析失败同样落日志：字节数 + 内容前缀用于分辨「错误页」（HTML/JSON
+        // 报错）与「格式漂移」（订阅结构变更），前缀截断防日志刷屏
+        let preview: String = content.chars().take(80).collect();
+        log::error!(
+            "[subscription] 订阅内容解析失败: {}（{} 字节，前缀: {:?}）: {}",
+            e,
+            content.len(),
+            preview,
+            sanitize_subscription_url(url)
+        );
+        e
+    })?;
+    log::info!(
+        "[subscription] 抓取成功: {}（{} 字节，{} 节点）",
+        sanitize_subscription_url(url),
+        content.len(),
+        outbounds.len()
+    );
     Ok((format, outbounds, user_info, content))
 }
 
@@ -1776,6 +1915,69 @@ pub fn start_auto_update_scheduler(app_handle: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_network_url_detection_covers_lan_and_loopback() {
+        // 2026-10-21 实录的相关回归：内网订阅源必须被识别为私网、
+        // 跳过一切代理（实测被代理以 502 No route to host 挡回）。
+        // 私网：10/8、172.16/12、192.168/16、127/8、169.254/16、fc00::/7、fe80::/10
+        assert!(is_private_network_url("http://10.10.55.2:8299/api/file"));
+        assert!(is_private_network_url("http://192.168.1.1:8080/sub"));
+        assert!(is_private_network_url("http://172.16.0.9/sub"));
+        assert!(is_private_network_url("http://127.0.0.1:9090/sub"));
+        assert!(is_private_network_url("http://[fd00::1]:8080/sub"));
+        assert!(is_private_network_url("http://[fe80::1]/sub"));
+        // 公网 IP 与域名一律走公网路径（域名不解析，保守放过）
+        assert!(!is_private_network_url("https://sub.example.com/api"));
+        assert!(!is_private_network_url("https://8.8.8.8/sub"));
+        // 172.32.x 不在 172.16/12 内
+        assert!(!is_private_network_url("http://172.32.0.1/sub"));
+        // 非法 URL 不 panic
+        assert!(!is_private_network_url("not a url"));
+    }
+
+    /// 本地 HTTP 订阅源：对任意请求返回固定订阅内容（sing-box JSON 数组）
+    async fn spawn_local_sub_source(body: &'static str) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let _ = stream.read(&mut buf).await;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn fetch_and_parse_private_url_bypasses_proxy() {
+        // 2026-10-21 实录的端到端回归：内网订阅源（本地 HTTP 服务模拟）必须
+        // 跳过一切代理直连。本测试进程继承沙箱/CI 的 http_proxy 环境变量——
+        // 旧实现会把请求送进代理（实测 502 "No route to host" 挡回），
+        // 新实现（is_private_network_url → no_proxy 直连）成功。
+        const BODY: &str = r#"[{"type":"shadowsocks","tag":"e2e-lan-node-1","server":"10.1.1.1","server_port":8388,"method":"aes-128-gcm","password":"fixture"},{"type":"shadowsocks","tag":"e2e-lan-node-2","server":"10.1.1.2","server_port":8389,"method":"aes-128-gcm","password":"fixture"}]"#;
+        let port = spawn_local_sub_source(BODY).await;
+        let url = format!("http://127.0.0.1:{}/AJgmd8/api/file/singbox-1.14", port);
+
+        let (format, outbounds, _user_info, raw) = fetch_and_parse(&url, None)
+            .await
+            .expect("内网订阅源直连抓取必须成功（不应被代理挡回）");
+        assert_eq!(format, SubscriptionFormat::SingboxJson);
+        assert_eq!(outbounds.len(), 2, "应解析出 2 个节点");
+        assert_eq!(outbounds[0].tag, "e2e-lan-node-1");
+        assert_eq!(raw.len(), BODY.len(), "原文应完整回传");
+    }
 
     /// Base64 订阅的原始数据应解码为明文 URI 列表，并保留原始缓存供对照
     #[test]

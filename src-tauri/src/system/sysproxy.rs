@@ -816,6 +816,17 @@ mod mac_sysproxy {
         })
     }
 
+    /// shell 单引号安全包裹：值内 `'` 以 `'\''`（关闭-转义-重开）转义。
+    ///
+    /// 所有会拼进 `sh -c` 脚本（并经 osascript 提权执行）的 networksetup
+    /// 参数都必须过这里。绕过域 `<local>`（macOS 默认绕过列表自带）里的
+    /// `<` 是 sh 重定向符、`*.local` 是 glob、`$`/反引号是展开符——原样
+    /// 注入即整条脚本语法错误或语义漂移（2026-10-21 实录：还原命令两级
+    /// 执行全失败，系统代理字段残留指向本应用端点）。
+    fn shell_quote(value: &str) -> String {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+
     /// 生成"还原原配置字段"的命令
     ///
     /// 关键：`-setwebproxy` 等 setter 会**隐式开启**代理，所以写回原值之后
@@ -824,7 +835,7 @@ mod mac_sysproxy {
     pub(super) fn build_restore_commands(backup: &SysProxyBackup) -> Vec<String> {
         let mut commands: Vec<String> = Vec::new();
         for state in &backup.services {
-            let s = state.service.replace('\'', "'\\''");
+            let s = shell_quote(&state.service);
             let mut touched = false;
             for (kind, point) in [
                 ("web", &state.web),
@@ -838,28 +849,40 @@ mod mac_sysproxy {
                 if point.server.is_empty() || point.port == 0 {
                     // 原本就是空 → 显式清空。否则字段会永久残留 127.0.0.1，
                     // 用户日后手动打开系统代理就会指向无人监听的端口
-                    commands.push(format!("networksetup -set{}proxy '{}' '' 0", kind, s));
+                    commands.push(format!("networksetup -set{}proxy {} '' 0", kind, s));
                 } else {
                     commands.push(format!(
-                        "networksetup -set{}proxy '{}' {} {}",
-                        kind, s, point.server, point.port
+                        "networksetup -set{}proxy {} {} {}",
+                        kind,
+                        s,
+                        shell_quote(&point.server),
+                        point.port
                     ));
                 }
                 touched = true;
             }
             if let Some(bypass) = &state.bypass_domains {
                 // 空串 = 还原为"未设置绕过列表"（networksetup 支持空串清空）
+                // 逐个域单引号包裹：macOS 默认绕过列表自带 `<local>`，
+                // 原样拼进 sh 脚本时 `<` 被当成重定向符，整条脚本语法错误
+                // （2026-10-21 实录：字段还原 direct 与 osascript 提权两级
+                // 执行全部死于 `syntax error near unexpected token )`，
+                // 用户系统代理字段残留指向本应用端点）。
+                // `*.local` 一类的通配域同样会被 sh glob 展开，必须包裹。
+                let domains: Vec<String> =
+                    bypass.split_whitespace().map(shell_quote).collect();
                 commands.push(format!(
-                    "networksetup -setproxybypassdomains '{}' {}",
-                    s, bypass
+                    "networksetup -setproxybypassdomains {} {}",
+                    s,
+                    domains.join(" ")
                 ));
                 touched = true;
             }
             if touched {
-                commands.push(format!("networksetup -setwebproxystate '{}' off", s));
-                commands.push(format!("networksetup -setsecurewebproxystate '{}' off", s));
+                commands.push(format!("networksetup -setwebproxystate {} off", s));
+                commands.push(format!("networksetup -setsecurewebproxystate {} off", s));
                 commands.push(format!(
-                    "networksetup -setsocksfirewallproxystate '{}' off",
+                    "networksetup -setsocksfirewallproxystate {} off",
                     s
                 ));
             }
@@ -1166,10 +1189,10 @@ mod mac_sysproxy {
             let cmds = super::build_restore_commands(&backup);
             assert!(cmds
                 .iter()
-                .any(|c| c == "networksetup -setwebproxy 'Wi-Fi' proxy.corp.example.com 8080"));
+                .any(|c| c == "networksetup -setwebproxy 'Wi-Fi' 'proxy.corp.example.com' 8080"));
             assert!(cmds
                 .iter()
-                .any(|c| c == "networksetup -setproxybypassdomains 'Wi-Fi' *.corp.example.com"));
+                .any(|c| c == "networksetup -setproxybypassdomains 'Wi-Fi' '*.corp.example.com'"));
             for state in [
                 "-setwebproxystate",
                 "-setsecurewebproxystate",
@@ -1219,6 +1242,46 @@ mod mac_sysproxy {
                 windows: None,
             };
             assert!(super::build_restore_commands(&unreadable).is_empty());
+        }
+
+        #[test]
+        fn restore_commands_quote_shell_metacharacters_in_bypass_list() {
+            // 2026-10-21 实录：用户原始绕过列表含 `<local>`（macOS 默认绕过
+            // 列表自带）与 `*.local` 通配域，原样拼进 sh 脚本时 `<` 被当成
+            // 重定向符 → direct 与 osascript 提权两级执行全部死于
+            // `syntax error near unexpected token )`，系统代理字段还原失败、
+            // 残留指向本应用端点。每个绕过域必须单独单引号包裹。
+            let backup = SysProxyBackup {
+                services: vec![ServiceProxyState {
+                    service: "Wi-Fi".to_string(),
+                    web: ProxyPoint {
+                        read: true,
+                        server: "proxy.corp.example.com".to_string(),
+                        port: 8080,
+                        ..Default::default()
+                    },
+                    bypass_domains: Some(
+                        "127.0.0.1/8 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12 localhost *.local <local>"
+                            .to_string(),
+                    ),
+                    ..Default::default()
+                }],
+                windows: None,
+            };
+            let cmds = super::build_restore_commands(&backup);
+            let bypass_cmd = cmds
+                .iter()
+                .find(|c| c.contains("-setproxybypassdomains"))
+                .expect("应生成 bypass 还原命令");
+            assert_eq!(
+                bypass_cmd,
+                "networksetup -setproxybypassdomains 'Wi-Fi' '127.0.0.1/8' '192.168.0.0/16' \
+                 '10.0.0.0/8' '172.16.0.0/12' 'localhost' '*.local' '<local>'"
+            );
+            // server 同样必须包裹（备份值来自用户系统，内容不可控）
+            assert!(cmds
+                .iter()
+                .any(|c| c == "networksetup -setwebproxy 'Wi-Fi' 'proxy.corp.example.com' 8080"));
         }
 
         #[test]
