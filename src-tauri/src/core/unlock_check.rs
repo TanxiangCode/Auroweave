@@ -238,10 +238,21 @@ pub struct EgressInfo {
 
 /// ip-api 出口信息查询（经出口端口，与连通性检测同一数据源形态）。
 ///
-/// 免费限 45 req/min **按出口 IP 计数**——批量检测下每查询来自各节点自己的
-/// 出口，天然分散；唯一例外是机场同出口挂多节点（单 IP 累积）。触限（429）
-/// 时换 freeipapi 单发重试一次（60 req/min、含 isProxy；hosting 字段缺失置
-/// None——proxy 布尔可顶替机房启发式语义）。
+/// 免费限 45 req/min **按出口 IP 计数**。注意「每节点独立出口、批量天然分散」
+/// 这个假想并**不成立**：实测（2026-10-21，真实订阅 48 个可达节点）只落在
+/// **11 个去重出口 IP** 上，最热一个被 9 个节点共用——机场把多个名字挂在同
+/// 一台机器上很常见，所以限流计的是「共用这个出口的节点数之和」。
+///
+/// 但 45 是**每分钟**额度，批量耗时会把调用摊开：355 节点 / 并发 8 ≈ 3.7 分钟，
+/// 最热出口约 19 次/分，余量 2.4 倍。真正的边界是把
+/// `settings.unlock_test_concurrency` 拉到 clamp 上限 16 时约 37 次/分，
+/// 逼近额度；短时间内连点两批同理。
+///
+/// 因此**不做客户端节流**：调用前无从知道本节点的出口 IP，按 tag 限流也限不到
+/// 真正共用 IP 的那一组。触限（429）时换 freeipapi 单发重试一次
+/// （60 req/min、含 isProxy；`hosting` 字段缺失置 None——proxy 布尔可顶替
+/// 机房启发式语义）。若将来要把并发上限压到 8，需同时改这里与 settings clamp
+/// 的那处，别让两处不一致。
 pub async fn fetch_egress_info(client: &reqwest::Client) -> Result<EgressInfo, AppError> {
     let resp = client
         .get("http://ip-api.com/json?fields=query,countryCode,isp,proxy,hosting&lang=zh-CN")
