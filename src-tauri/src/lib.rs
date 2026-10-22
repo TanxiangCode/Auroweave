@@ -59,8 +59,8 @@ pub fn run() {
     let probe_scheduler = Arc::new(ProbeScheduler::new(ProbeConfig::default()));
     // 重平面：吞吐测量的常驻（空闲回收）专属内核。批量与单点共用同一实例，
     // 串行由 plane.acquire() 的时隙锁保证（取代原 TEST_CORE_GLOBAL_LOCK）。
-    // 空闲巡检在 setup 里起——此处还没有 tauri 的 async 运行时上下文，
-    // 提前 tokio::spawn 会 panic。
+    // 它的空闲巡检必须走 tauri::async_runtime::spawn（见 spawn_idle_reaper 注释），
+    // 否则在 AppKit 不可 unwind 的回调里 panic → 应用启动即崩。
     let throughput_plane = Arc::new(speedtest::plane::ThroughputPlane::new());
     let throughput_plane_for_exit = throughput_plane.clone();
     let throughput_plane_for_setup = throughput_plane.clone();
@@ -227,7 +227,8 @@ pub fn run() {
                 .expect("找不到主窗口，请检查 tauri.conf.json 中的窗口配置");
 
             // 重平面空闲巡检：一次点测速会装下全池入站，闲置 5 分钟后必须自己
-            // 释放端口段，不能等下一次测速才发现要重建
+            // 释放端口段，不能等下一次测速才发现要重建。放在 setup 内与其它
+            // 后台循环同处一处；用 async_runtime::spawn 才与位置无关
             throughput_plane_for_setup.spawn_idle_reaper();
 
             // 初始化系统托盘与右键快捷菜单

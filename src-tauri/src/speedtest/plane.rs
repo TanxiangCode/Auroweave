@@ -168,9 +168,20 @@ impl ThroughputPlane {
     }
 
     /// 起空闲巡检任务（一次性；回收后才不必等下一次测速才释放端口）
+    ///
+    /// 必须走 `tauri::async_runtime::spawn`，**不能用裸 `tokio::spawn`**：
+    /// tauri 的 `setup` 闭包本身不在 tokio 运行时上下文里，裸 spawn 会 panic
+    /// "there is no reactor running"，而它处在 AppKit 的不可 unwind 回调中，
+    /// 直接 abort —— 表现为应用启动即崩，且 `cargo check` 与 `--lib` 测试
+    /// 全都要不到（2026-10-22 实启动才抓到）。`async_runtime::spawn` 自带
+    /// 全局运行时，因此调用位置不再敏感。
+    ///
+    /// 注：`ProbeScheduler::ensure_loop` 里的裸 `tokio::spawn` 能工作，是因为
+    /// 它由 `setup` 内的 `tauri::async_runtime::spawn(...)` 包裹后在运行时里
+    /// 被执行——不要拿它当「裸 spawn 在 setup 里安全」的反例。
     pub fn spawn_idle_reaper(self: &Arc<Self>) {
         let plane = self.clone();
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(REAPER_TICK_SECS)).await;
                 plane.teardown_if_idle().await;
@@ -320,10 +331,6 @@ mod reaper_smoke {
     use super::*;
 
     /// 巡检任务必须能在运行时上下文里正常起、跑到一轮回收判定且不 panic
-    ///
-    /// 起不了的话会在 setup 里 panic（表现为应用启动即崩），而这类问题
-    /// `cargo check` 与不执行该路径的测试都发现不了——本用例是能在CI里跑到的
-    /// 最强覆盖（真正「setup 是否被执行」需要实启动，见 CHANGELOG 说明）。
     #[tokio::test]
     async fn idle_reaper_starts_and_completes_a_sweep() {
         let plane = Arc::new(ThroughputPlane::new());
@@ -331,6 +338,22 @@ mod reaper_smoke {
         // 从未拉起 → 每轮巡检都应是 no-op，且不得因找不到实例而报错
         assert!(!plane.teardown_if_idle().await);
         assert!(plane.resolve("任意节点").await.is_none());
+    }
+
+    /// 无运行时上下文也必须起得来——这才是抓到启动崩溃的那条
+    ///
+    /// `#[tokio::test]` 进去时当前线程已有 reactor，恰好是**掩盖**这个 bug 的
+    /// 条件；普通 `#[test]` 没有，与 tauri `setup` 闭包的上下文一致。裸
+    /// `tokio::spawn` 在这里 panic "there is no reactor running"，
+    /// `tauri::async_runtime::spawn` 自带全局运行时因此通过。
+    #[test]
+    fn idle_reaper_starts_without_a_current_runtime() {
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "前置：本用例必须在无运行时上下文里跑，否则与上一条重复"
+        );
+        let plane = Arc::new(ThroughputPlane::new());
+        plane.spawn_idle_reaper();
     }
 
     /// 拉平过再闲置：回收后端口映射与活跃时刻一并清空，且不会二次回收报错

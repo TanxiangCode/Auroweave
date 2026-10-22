@@ -45,7 +45,7 @@
                         │  子进程管理（sidecar）
                         ▼
 ┌──────────────────────────────────────────────────────────┐
-│              Sing-box 1.14.0 核心进程 (Go)               │
+│              Sing-box 核心进程 (Go, 随包 1.14.2)         │
 │  - 流量转发与 L7 嗅探                                     │
 │  - 二进制规则匹配 (.srs)                                  │
 │  - 内置独立 DNS 路由引擎                                  │
@@ -309,9 +309,13 @@ DashboardView 能量核 CSS 动画
 
 两者通过 `useReducedMotion()` Composable 统一判断，任一为真即降级。
 
-### 3. sing-box 版本锁定
+### 3. sing-box 内核版本：随包固定、运行时取最新
 
-锁定 **1.14.0**，原因：负载均衡出站 API 格式在不同版本间存在不兼容变更，锁定版本后 CI 回归测试有确定性基准。版本号写入 `constants.ts` 和 `sidecar.rs`，构建脚本从同一常量读取。
+随包内核是 **1.14.2**，唯一声明处为 `scripts/download-singbox.ts` 的 `VERSION` 常量（构建脚本下载并放入 `sidecar-bin/<platform>/`）。
+
+运行时**不做精确版本匹配**：`core_paths::resolve_core_binary` 在候选目录里收集所有 `sing-box*` 本体，按修改时间取最新。原因是应用内有内核在线升级与热替换（`commands/singbox_update.rs`），升级后的二进制落在数据目录 `bin/`，必须能覆盖随包版本；同时历史遗留命名（`sing-box`、`sing-box-1.13.x`）也要继续可用。
+
+真正的约束在**配置生成侧**：`config_builder.rs` 按 1.14 的 schema 生成 config（`route.default_domain_resolver` 缺失即拒载、`download_detour` 已弃用等），内核升级到更高大版本时新的弃用警告会实际影响启动，需实测而非假设版本锁定来兜底。
 
 ### 4. macOS 签名降级策略
 

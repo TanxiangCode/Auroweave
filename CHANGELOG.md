@@ -286,10 +286,26 @@
   测失败会触发伪故障转移，选点器也会把正在测的节点切走导致结果张冠李戴。
   现整批挂起并新增 `rotation_lock` 单许可，保证吞吐降级与解锁降级这两个
   都会改用户出口的轮换永不重叠
-- **修复重平面空闲巡检在启动期 panic**（`lib.rs`）：`spawn_idle_reaper()` 内部
-  是 `tokio::spawn`，原先挂在 `tauri::Builder::build()` 之前，那时 tauri 的
-  async 运行时尚未建立。表现为应用启动即崩，而 `cargo check` 与 `--lib` 测试
-  都不会执行到这段代码
+- **修复重平面空闲巡检在启动期 panic**（`speedtest::plane::spawn_idle_reaper`）：
+  它内部用裸 `tokio::spawn`，而 tauri 的 `setup` 闭包本身不在 tokio 运行时上下文
+  里，于是 panic `there is no reactor running`；又因它处在 AppKit 的不可 unwind
+  回调中，直接 abort —— 应用启动即崩。2026-10-21 曾把调用点挪进 `setup`
+  （commit 66afbe0）判定为已修，**实际未修**：崩的位置换了，原因没变。现改用
+  `tauri::async_runtime::spawn`（自带全局运行时，调用位置不再敏感）。
+  这条只有真实拉起应用才能抓到——`cargo check` 与 299 条 `--lib` 测试全绿
+- **更正 `docs/ARCHITECTURE.md` 的内核版本决策**：原文称「锁定 1.14.0，版本号
+  写入 `constants.ts` 和 `sidecar.rs`」，三项均与代码不符：随包内核是 **1.14.2**
+  （唯一声明处 `scripts/download-singbox.ts` 的 `VERSION`），`constants.ts` 与
+  `core/sidecar.rs` 里没有任何版本号，且运行时**故意不做精确版本匹配**——
+  `core_paths::resolve_core_binary` 按修改时间取最新，以支持应用内热升级
+  （`commands/singbox_update.rs`）。真正的约束在配置生成侧：`config_builder.rs`
+  按 1.14 的 schema 生成 config，内核升到更高大版本时新的弃用警告会实际影响启动
+- **新增无运行时上下文用例钉住启动崩溃**（`speedtest::plane::reaper_smoke`）：
+  原先的 `idle_reaper_starts_and_completes_a_sweep` 是 `#[tokio::test]`，进去时
+  当前线程已有 reactor——正是**掩盖**这个 bug 的条件。补的
+  `idle_reaper_starts_without_a_current_runtime` 用普通 `#[test]`（无 reactor，
+  与 `setup` 闭包上下文一致）；反向验证过：把 `async_runtime::spawn` 改回裸
+  `tokio::spawn` 后它以与线上完全相同的 panic 失败，而原 `#[tokio::test]` 仍通过
 
 ### Removed（设置项）
 
@@ -333,6 +349,10 @@
 
 ### Fixed（测试与文档）
 
+- **关闭 TD-12「`npm run lint` 是坏的」这条记录**：实测不成立。`eslint.config.js`
+  早在 commit `e10af72` 就已落地，仓库没有 `.eslintrc.*`；`npx eslint .` 返回
+  **0 error / 131 warning**（`vue/attributes-order` 一类风格项，118 条可 `--fix`）。
+  前端一直有 lint 覆盖，此前的结论来自未复验的旧记录
 - **修好 `src-tauri/tests/probe_plane_live.rs` 的既存编译失败**：该文件在本次
   改动之前就无法编译（`HealthGuardConfig` 已有 `root_group`/`window_*` 四个
   字段而构造处未给；且调用了不存在的 `AutoSelector::current_selection`），
