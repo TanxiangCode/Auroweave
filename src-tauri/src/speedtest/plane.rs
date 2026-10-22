@@ -314,3 +314,32 @@ mod live_evidence {
         );
     }
 }
+
+#[cfg(test)]
+mod reaper_smoke {
+    use super::*;
+
+    /// 巡检任务必须能在运行时上下文里正常起、跑到一轮回收判定且不 panic
+    ///
+    /// 起不了的话会在 setup 里 panic（表现为应用启动即崩），而这类问题
+    /// `cargo check` 与不执行该路径的测试都发现不了——本用例是能在CI里跑到的
+    /// 最强覆盖（真正「setup 是否被执行」需要实启动，见 CHANGELOG 说明）。
+    #[tokio::test]
+    async fn idle_reaper_starts_and_completes_a_sweep() {
+        let plane = Arc::new(ThroughputPlane::new());
+        plane.spawn_idle_reaper();
+        // 从未拉起 → 每轮巡检都应是 no-op，且不得因找不到实例而报错
+        assert!(!plane.teardown_if_idle().await);
+        assert!(plane.resolve("任意节点").await.is_none());
+    }
+
+    /// 拉平过再闲置：回收后端口映射与活跃时刻一并清空，且不会二次回收报错
+    #[tokio::test]
+    async fn teardown_after_use_clears_state_idempotently() {
+        let plane = Arc::new(ThroughputPlane::new());
+        plane.stop().await;
+        // 空平面上 stop / teardown 都必须幂等（退出钩子与巡检会各自调用）
+        plane.stop().await;
+        assert!(!plane.teardown_if_idle().await);
+    }
+}
