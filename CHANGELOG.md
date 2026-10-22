@@ -310,6 +310,20 @@
   `migrated_unified_delay_v1` 迁移块、`ClashApiClient::get_node_delay` 与
   `DelayTestError::to_app_error`
 
+### Fixed（自动切换与故障转移）
+
+- **批量解锁不再让故障转移停摆 2-3 分钟**（`probe::selector::Suspend`）：上一版
+  把「挂起」做成一个 bool，解锁批为挡住测量噪声污染选点输入，整个批量期间连
+  健康守卫一起停掉——但守卫走主实例测用户真实路径，对独立测试内核的噪声本就
+  免疫，停摆它等于让用户在这几分钟里失去故障转移。现拆为两级：`Switching` 只挡
+  自动优选切换（解锁/测速主路径），`Full` 连守卫一起挡（仅 selector 轮换降级
+  使用，那时用户出口被真实改动）。生效级别取所有在飞请求的**最大值**、句柄
+  drop 即自动解除，因此吞吐降级持有的 `Full` 不会被同时进行的解锁批降级成
+  `Switching`，反之解除一方也不会把另一方一起抹掉
+- **补上单点解锁 selector 轮换路径缺失的挂起**（`commands/unlock_check`）：该路径
+  此前完全不挂起，这期间守卫会对刚被临时选中的被测节点测失败并触发伪故障转移，
+  自动优选也会把正在测的节点切走
+
 ### Added（可观测性）
 
 - **解锁徽章 tooltip 增「检测于 X 前」**（`utils/format::formatTimeAgo`）：
