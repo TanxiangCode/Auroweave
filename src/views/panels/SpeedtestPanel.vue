@@ -12,7 +12,7 @@ import BaseIcon from "@/components/common/BaseIcon.vue";
 import { useSettingsStore } from "@/stores/settings.store";
 import { useToast } from "@/composables/useToast";
 import {
-  DEFAULT_LATENCY_TEST_INTERVAL_SEC,
+  DEFAULT_PROBE_STANDBY_INTERVAL_SEC,
   DEFAULT_SPEED_TEST_URLS,
   SPEED_TEST_PRESETS,
 } from "@/constants";
@@ -148,10 +148,10 @@ async function save() {
 
         <div class="setting-item">
           <div class="item-label">
-            <span>自动优选探测周期 (Interval) <span class="readonly-tag">只读</span></span>
-            <span class="sub-label">探测面调度间隔 (默认: {{ DEFAULT_LATENCY_TEST_INTERVAL_SEC }} 秒)。探测在独立进程进行，不与用户流量争抢连接；「容差」现由选点器的切换阈值承担</span>
+            <span>待机节点复探间隔 (Standby) <span class="readonly-tag">平面级</span></span>
+            <span class="sub-label">探测面按分层间隔复探：当前出口 60 秒、待机节点默认 {{ DEFAULT_PROBE_STANDBY_INTERVAL_SEC }} 秒、连续失败走指数退避。可在「分组测速设置」里为 auto 组指定 interval 覆盖默认值；「容差」现由选点器的切换增益阈值承担</span>
           </div>
-          <input type="text" :value="`${DEFAULT_LATENCY_TEST_INTERVAL_SEC}s`" class="text-input readonly" readonly tabindex="-1" />
+          <input type="text" :value="`${DEFAULT_PROBE_STANDBY_INTERVAL_SEC}s`" class="text-input readonly" readonly tabindex="-1" />
         </div>
 
         <div class="setting-item">

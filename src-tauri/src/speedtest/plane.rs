@@ -73,6 +73,12 @@ impl ThroughputPlane {
     /// 确保实例覆盖这批节点且端口映射与实际生效基址一致
     ///
     /// 指纹命中且进程存活时零重启（与探测面同一套 `ensure_running` 语义）。
+    ///
+    /// **必须持 `busy`**：本函数会 stop/spawn 内核，不持锁就能把另一条正在
+    /// `with_slot`/`measure_in_slot` 里打流量的测速的内核抽掉（吞吐侧没有世代
+    /// 重试兜底，直接落成失败/0 值）。与 `teardown_if_idle`、`stop` 同一条不变量。
+    /// 因此调用方不得在持有时隙期间调本函数（当前无此调用点；批与单点都是
+    /// 先 ensure 再取时隙）。
     pub async fn ensure_ready(
         &self,
         nodes: &[ParsedOutbound],
@@ -90,6 +96,7 @@ impl ThroughputPlane {
                 HEAVY_PLANE_MAX_NODES
             )));
         }
+        let _busy = self.busy.lock().await;
         let want = if port_base > 0 { port_base } else { THROUGHPUT_PORT_BASE };
         // 用户改了基址：既有实例是按旧基址起的，必须先停，否则 ensure_running
         // 会指纹命中直接复用，新设置静默失效
@@ -101,9 +108,12 @@ impl ThroughputPlane {
         }
         let base = self.core.ensure_running(nodes, want).await?;
         *self.active_base.lock().unwrap_or_else(|e| e.into_inner()) = Some(base);
-        if self.ports.rebuild_if_drifted(nodes, base).await {
+        // 映射是 (nodes, base) 的纯函数：每次成功 ensure 都同步，内容真变了才
+        // 推进世代。旧判据只看首节点端口，集合变化而首节点不变时会留下旧映射
+        // ——被删节点仍能解析出端口，而那端口现在属于另一个节点。
+        if self.ports.sync_from(nodes, base).await {
             log::warn!(
-                "[heavy-plane] 端口段基址 {}，已重建端口映射（{} 节点）",
+                "[heavy-plane] 端口段基址 {}，已同步端口映射（{} 节点）",
                 base,
                 nodes.len()
             );
@@ -111,6 +121,34 @@ impl ThroughputPlane {
         *self.last_nodes.write().await = nodes.to_vec();
         self.touch();
         Ok(())
+    }
+
+    /// 按 tag 取端口并在时隙内测量；期间平面重建过则按新映射重试一次
+    ///
+    /// 单点吞吐（主路径与 selector 降级路径）都走这里：resolve 必须在**拿到
+    /// 时隙之后**，否则排队等时隙的几秒里映射可能已经换过，打出去的就是旧端口。
+    /// 返回 `None` = 节点不在映射里（订阅刚刷新），调用方按「没测」处理。
+    pub async fn measure_in_slot<T, E, F, Fut>(&self, tag: &str, f: F) -> Option<Result<T, E>>
+    where
+        F: Fn(u16) -> Fut,
+        Fut: std::future::Future<Output = Result<T, E>>,
+    {
+        let _slot = self.acquire().await;
+        self.ports.with_fresh_port(tag, f).await
+    }
+
+    /// 时隙已由调用方持有时的端口新鲜度测量（批量按并发块持锁，块内多节点共用
+    /// 一个时隙，不能再各自 acquire——那会把用户显式设置的并发静默降成串行）
+    pub async fn measure_on_fresh_port<T, E, F, Fut>(
+        &self,
+        tag: &str,
+        f: F,
+    ) -> Option<Result<T, E>>
+    where
+        F: Fn(u16) -> Fut,
+        Fut: std::future::Future<Output = Result<T, E>>,
+    {
+        self.ports.with_fresh_port(tag, f).await
     }
 
     /// 解析节点 tag → (专属端口, 平面世代)；None = 节点不在本平面
@@ -210,7 +248,7 @@ pub struct TimeSlot<'a> {
 }
 
 #[cfg(test)]
-mod live_evidence {
+mod live {
     use super::*;
     use crate::speedtest::throughput::run_single_throughput_test_with_url;
 
@@ -340,7 +378,7 @@ mod live_evidence {
 }
 
 #[cfg(test)]
-mod slot_smoke {
+mod tests {
     use super::*;
 
     /// 两次测量不得重叠：第二个 `with_slot` 必须排队到第一个结束
@@ -407,11 +445,30 @@ mod slot_smoke {
         drop(slot);
         assert!(!plane.idle_beyond());
     }
-}
 
-#[cfg(test)]
-mod reaper_smoke {
-    use super::*;
+    /// 单点入口 `measure_in_slot`：排队 + 端口在时隙内解析 + 缺映射返回 None
+    ///
+    /// 三条性质合起来钉住 TD-08 与「resolve 早于排队」那个洞：时隙被占时后来者
+    /// 必须等；端口只能在拿到时隙之后解析出来（所以排队期间平面重建不会让
+    /// 测量打到旧端口）；节点不在映射时返回 None = 本轮没测，而不是失败。
+    #[tokio::test]
+    async fn measure_in_slot_queues_and_resolves_inside_the_slot() {
+        let plane = Arc::new(ThroughputPlane::new());
+        let held = plane.acquire().await;
+
+        let waiting = plane.clone();
+        let task = tokio::spawn(async move {
+            waiting
+                .measure_in_slot("任意节点", |port| async move { Ok::<u16, String>(port) })
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!task.is_finished(), "时隙被占用时单点测量必须排队");
+
+        drop(held);
+        let out = task.await.expect("任务应正常结束");
+        assert!(out.is_none(), "空平面上节点不在映射：返回 None（没测），不得当成节点失败");
+    }
 
     /// 巡检任务必须能在运行时上下文里正常起、跑到一轮回收判定且不 panic
     #[tokio::test]
@@ -449,3 +506,4 @@ mod reaper_smoke {
         assert!(!plane.teardown_if_idle().await);
     }
 }
+

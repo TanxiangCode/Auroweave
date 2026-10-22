@@ -171,6 +171,32 @@ impl ProbePlane {
         self.ports.resolve(tag).await
     }
 
+    /// 取该节点的专属端口跑一次「非延迟」测量（解锁检测走这里）
+    ///
+    /// 与 `measure_node` 的差别只有两点：不经过合流（解锁结果不是可复用的延迟
+    /// 样本）、测量逻辑由调用方自带。**世代判据是同一条**：失败且期间平面真的
+    /// 重建过才按新映射重试一次；世代没变的失败就是节点自己的失败，不重测。
+    ///
+    /// 返回 `None` = 节点不在映射里（订阅刚刷新），调用方应走降级而不是记失败。
+    pub async fn with_node_port<T, E, F, Fut>(&self, tag: &str, f: F) -> Option<Result<T, E>>
+    where
+        F: Fn(u16) -> Fut,
+        Fut: std::future::Future<Output = Result<T, E>>,
+    {
+        self.ports.with_fresh_port(tag, f).await
+    }
+
+    /// 取一个进程并发预算许可
+    ///
+    /// 探测面是单个 sing-box 进程扛全量入站，预算由平面统一持有的理由是
+    /// 「打这个进程的不止一类流量」：解锁原先自带信号量，于是后台 64 + 解锁 16
+    /// = 80 路并发挤在同一进程里，**其他节点**的延迟样本一起被抬高，而样本正是
+    /// 选点器的输入。解锁改为「先取自己的批内许可（尊重用户设的并发数），再取
+    /// 这里的进程许可」，两处顺序一致，不构成环形等待。
+    pub async fn acquire_budget(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.semaphore.clone().acquire_owned().await.ok()
+    }
+
     /// 测量一个节点的延迟，同节点的并发请求合流为一次真实测量
     ///
     /// 后台 `run_once` 与用户手动批共用这一个入口——这正是合流有意义的前提：
@@ -443,13 +469,6 @@ impl ProbeScheduler {
         }
     }
 
-    /// 挂起/恢复自动切换与守卫（批量测速 selector 轮换期间使用）
-    pub async fn set_suspended(&self, on: bool) {
-        if let Some(sel) = self.selector.lock().await.clone() {
-            sel.set_suspended(on);
-        }
-    }
-
     /// 分级挂起，句柄 drop 即解除（批量解锁期间只挡切换、不挡守卫）
     ///
     /// 选点器尚未挂载时返回一个空句柄——不挂起任何东西，drop 无副作用。
@@ -548,7 +567,9 @@ impl ProbeScheduler {
             .await?;
 
         // tag → 端口（与 build_test_config 的枚举顺序严格一致；基址以实际生效段为准）
-        self.plane.ports.rebuild(&nodes, base).await;
+        // 用 sync_from 而不是无条件重建：映射内容没变时不推进世代，避免每次刷新
+        // 都把在飞的延迟/解锁任务判成「端口过期」白重试一遍。
+        self.plane.ports.sync_from(&nodes, base).await;
 
         // 成功就绪后再持久化节点快照
         *self.last_nodes.write().await = Some(nodes.clone());
@@ -662,8 +683,8 @@ impl ProbeScheduler {
         match self.core.ensure_running(&nodes, PROBE_PLANE_PORT_BASE).await {
             Ok(base) => {
                 self.heal_gate.record_success().await;
-                // 首节点端口与实际基址不符（漂移或映射缺失）→ 按同序重建
-                if self.plane.ports.rebuild_if_drifted(&nodes, base).await {
+                // 端口与实际生效基址/节点序不符（重建、漂移、订阅变更）→ 同步映射
+                if self.plane.ports.sync_from(&nodes, base).await {
                     log::warn!(
                         "[probe] 常驻内核端口段基址 {}，已重建端口映射（{} 节点）",
                         base,
@@ -728,6 +749,12 @@ impl ProbeScheduler {
             )
         };
         let mut tasks = Vec::with_capacity(due.len());
+        // 没测成的节点（端口在测量期间消失、任务被取消/panic）：与上面「端口缺失」
+        // 同一类记账竞态，必须走 record_manual_failure（作废延迟但**不退避**）。
+        // 早先这里把它并进了 results 里当 Unreachable 失败处理，与上面刻意选
+        // record_manual_failure 的理由自相矛盾——一次映射重建就能把好节点的
+        // 退避时钟推起来，候选池跟着缩水。
+        let mut unmeasured: Vec<String> = Vec::new();
         for tag in due {
             if !ports.contains_key(&tag) {
                 // 端口缺失（订阅竞态）：作废延迟（不退避——refresh 失败的
@@ -740,13 +767,15 @@ impl ProbeScheduler {
             }
             let plane = self.plane.clone();
             let url = url.clone();
-            tasks.push(tokio::spawn(async move {
-                let out = plane
-                    .measure_node(&tag, &url, timeout, reuse)
-                    .await
-                    .unwrap_or(ProbeOutcome::Failure(FailureClass::Unreachable));
-                (tag, out)
-            }));
+            // tag 另留一份：spawn 失败（panic/cancel）时结果带不出来，
+            // 没有这份就只知道「少了一个」而不知道是哪个
+            let key = tag.clone();
+            tasks.push((
+                key,
+                tokio::spawn(async move {
+                    plane.measure_node(&tag, &url, timeout, reuse).await
+                }),
+            ));
         }
         drop(ports);
 
@@ -755,17 +784,25 @@ impl ProbeScheduler {
         // 的表访问全部排队——恰在「当前节点失效探测吃满超时」时锁被持最久，
         // 故障转移检测被拖慢。
         let mut results = Vec::with_capacity(tasks.len());
-        for j in tasks {
-            if let Ok(r) = j.await {
-                results.push(r);
+        for (tag, j) in tasks {
+            match j.await {
+                Ok(Some(out)) => results.push((tag, out)),
+                Ok(None) => unmeasured.push(tag),
+                Err(_) => unmeasured.push(tag),
             }
         }
 
-        let probed = results.len();
+        let probed = results.len() + unmeasured.len();
         let mut touched: Vec<String> = Vec::new();
-        if !results.is_empty() {
+        if !results.is_empty() || !unmeasured.is_empty() {
             let mut t = self.table.write().await;
-            for (tag, outcome) in results {
+            for tag in unmeasured.drain(..) {
+                if let Some(n) = t.get_mut(&tag) {
+                    n.record_manual_failure(now_ms());
+                }
+                touched.push(tag);
+            }
+            for (tag, outcome) in results.drain(..) {
                 let now = now_ms();
                 if let Some(n) = t.get_mut(&tag) {
                     match outcome {

@@ -65,8 +65,28 @@ npm run build:install  # 打包 release 并安装到当前系统（Win/macOS/Lin
 npm run version:check  # 校验版本号是否一致（发版前必跑）
 npm run lint           # ESLint 检查并自动修复
 npm run test:unit      # 运行前端单元测试（vitest）
-cargo test             # 运行 Rust 测试（在仓库根执行，覆盖整个 workspace）
+npm run test:rust      # 运行 Rust 测试（整个 workspace，含编译 src-tauri/tests/）
+npm run test:live      # 运行 #[ignore] 实机用例（见下：必须先关掉应用）
+cargo test             # 等价于 npm run test:rust
 ```
+
+### Rust 测试的两条轨道
+
+| 轨道 | 内容 | 怎么跑 | 在 CI 里 |
+|---|---|---|---|
+| 默认 | `mod tests` 里的单测 + `src-tauri/tests/` 的编译检查 | `npm run test:rust` | ✅ 发布流程会跑 |
+| 实机 | 带 `#[ignore]` 的用例：需要真 sing-box 二进制、已导入订阅、要网络 | `npm run test:live` | ❌ 不进 CI（无订阅、无稳定网络） |
+
+约定：**默认可跑的用例进 `mod tests`；需要真内核的进 `mod live`**（见
+`speedtest/plane.rs`）。历史教训是 `src-tauri/tests/probe_plane_live.rs` 曾经
+整文件编译不过而无人察觉——因为它既不在 CI 跑、也没人执行，只有全目标编译才
+暴露。所以实机用例的价值一半在"能被编译"，CI 因此跑的是完整 `cargo test`
+而不是只 `--lib`。
+
+`npm run test:live` 的**前置条件：应用必须没在运行**。这些用例会调
+`TestCoreManager::ensure_running`，它开头就按生产标记
+`<配置目录>/config_test_` 清理游离内核——登记表是**进程内**静态的，测试进程
+看不见应用实例的 pid，于是会把正在运行的应用的探测面/测速内核杀掉。
 
 ---
 

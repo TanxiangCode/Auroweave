@@ -34,6 +34,42 @@ fn default_core_settings() -> CoreSettings {
     }
 }
 
+/// 已退役的设置键
+///
+/// 读侧本来就被 serde 忽略（AppSettings 无 `deny_unknown_fields`），但保存路径
+/// 为了"缺失字段由默认值补齐"会把磁盘上的全部现有键并回去，于是这些键会一次
+/// 次原样写回、永久驻留。列在这里，下次保存即清除。
+/// `migrated_unified_delay_v1` 是当年的迁移标记，随该批设置一起退役。
+const RETIRED_SETTING_KEYS: [&str; 5] = [
+    "latency_unified_delay",
+    "latency_test_url",
+    "latency_test_timeout_ms",
+    "latency_test_concurrency",
+    "migrated_unified_delay_v1",
+];
+
+/// 把磁盘上的现有设置并回默认值之上
+///
+/// 合并方向是刻意的：`defaults` 打底、`existing` 覆盖，这样老文件里缺失的
+/// 字段由默认值补齐，已有的字段全部保留。唯一例外是 [`RETIRED_SETTING_KEYS`]
+/// ——不跳过它们的话，退役键会被"保留全部已有键"这条规则一直写回去，
+/// settings.json 里永远留着没人读的死数据。
+fn merge_existing_into_defaults(
+    defaults: serde_json::Value,
+    existing: &serde_json::Value,
+) -> serde_json::Value {
+    let mut merged = defaults;
+    if let (Some(m_obj), Some(e_obj)) = (merged.as_object_mut(), existing.as_object()) {
+        for (k, v) in e_obj {
+            if RETIRED_SETTING_KEYS.contains(&k.as_str()) {
+                continue;
+            }
+            m_obj.insert(k.clone(), v.clone());
+        }
+    }
+    merged
+}
+
 fn default_true() -> bool {
     true
 }
@@ -1051,16 +1087,9 @@ pub fn update_settings_internal(
             serde_json::json!({})
         };
 
-        // 合并方向修正：merged = defaults，然后以现有内容覆盖默认值，
-        // 这样单个缺失字段由默认值补齐，已有字段全部保留
         let defaults = serde_json::to_value(AppSettings::default())
             .map_err(|e| format!("序列化默认设置失败: {}", e))?;
-        let mut merged = defaults;
-        if let (Some(m_obj), Some(e_obj)) = (merged.as_object_mut(), existing.as_object()) {
-            for (k, v) in e_obj {
-                m_obj.insert(k.clone(), v.clone());
-            }
-        }
+        let mut merged = merge_existing_into_defaults(defaults, &existing);
 
         // 应用补丁
         if let Some(obj) = merged.as_object_mut() {
@@ -1702,6 +1731,31 @@ mod tests {
         assert!(
             !settings.latency_persistent_reuse,
             "迁移不得翻动已退役路径的残留开关"
+        );
+    }
+
+    #[test]
+    fn retired_keys_are_purged_but_unknown_future_keys_are_kept() {
+        // 保存路径会把磁盘内容并回默认值。退役键必须被剔除（否则 settings.json
+        // 里永远留着死数据）；其它未知键要原样保留——向前兼容靠的就是这条规则：
+        // 降级安装时不该把新版本写入的字段抹掉。
+        let existing = serde_json::json!({
+            "latency_test_concurrency": 20,
+            "latency_unified_delay": false,
+            "migrated_unified_delay_v1": true,
+            "some_future_setting": { "a": 1 },
+        });
+        let merged = merge_existing_into_defaults(
+            serde_json::to_value(AppSettings::default()).unwrap(),
+            &existing,
+        );
+        let obj = merged.as_object().unwrap();
+        assert!(!obj.contains_key("latency_test_concurrency"), "退役键应被清除");
+        assert!(!obj.contains_key("latency_unified_delay"));
+        assert!(!obj.contains_key("migrated_unified_delay_v1"), "迁移标记同样退役");
+        assert!(
+            obj.contains_key("some_future_setting"),
+            "未知键必须保留，否则降级安装会抹掉新版本写入的设置"
         );
     }
 

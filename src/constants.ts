@@ -31,10 +31,15 @@ export const SPEED_TEST_PRESETS = [
 export const DEFAULT_SPEED_TEST_URL = SPEED_TEST_PRESETS[0].url;
 export const DEFAULT_SPEED_TEST_URLS: string[] = SPEED_TEST_PRESETS.map((item) => item.url);
 
-/** 延迟测速 URL（urltest 出站使用） */
-export const DEFAULT_LATENCY_TEST_URL = "http://www.gstatic.com/generate_204";
-export const DEFAULT_LATENCY_TEST_INTERVAL_SEC = 180; // 3 分钟 (180 秒)
-export const DEFAULT_LATENCY_TEST_TOLERANCE_MS = 50;
+/**
+ * 探测面 Standby 层间隔的默认值（秒）
+ *
+ * 真源是后端 `ProbeConfig::default().standby_interval_ms`（120_000ms）；这里只是
+ * 设置页只读行的展示值。旧常量写作 180 秒，那是退役前「手动测延迟」时代的默认，
+ * 与探测面实际用的 120 秒不符。
+ * 用户可在「分组测速设置」里给 auto 组设 interval 覆盖它（上限 1 小时）。
+ */
+export const DEFAULT_PROBE_STANDBY_INTERVAL_SEC = 120;
 
 
 // ============================================================

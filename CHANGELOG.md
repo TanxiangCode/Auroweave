@@ -347,6 +347,88 @@
   检测结果。>30 天改给绝对日期（「50 天前」仍让人以为在近期）；未来时间戳
   与非法值返回空串由调用方省略，绝不输出「-3 分钟前」这类看起来像数据的垃圾
 
+### Fixed（代码评审修复）
+
+- **Rust 测试进入发布闸门**：`release.yml` 的构建作业原先只跑 `npm run test:unit`
+  （vitest），311 条 Rust 用例——双平面、端口世代、分级挂起、解锁这些判据的全部
+  覆盖——完全不在发布流程里。现新增 `npm run test:rust`（`cargo test --workspace`）
+  作为 CI 步骤；跑完整 workspace 而不是只 `--lib`，这样 `src-tauri/tests/` 里那些
+  实机用例至少被**编译**（`probe_plane_live.rs` 整文件编译不过而无人察觉就是先例）。
+  同轮补 `npm run test:live` 作为实机用例的唯一入口，并在 CONTRIBUTING 写明它的
+  前置条件：应用必须没在运行，否则这些用例的 `ensure_running` 会按生产标记把
+  正在运行的应用的测试内核清理掉
+- **合并出口还原判据**（`core/egress_rotation::restore_egress`）：吞吐批量降级、
+  吞吐单点降级、解锁降级三处各写了一遍「还原原选中节点」，而这里正是历史上
+  「用户被留在被测节点上」的缺陷点。**解锁那两处原本连重试都没有**——一次
+  PUT 失败就把用户留在被测节点上，现已共用同一判据（失败重试一次 + 两次失败
+  显式告警 + 空值不写）
+- **`speedtest/plane.rs` 的测试模块名收敛**：本轮重构里我自己造出
+  `live_evidence` / `slot_smoke` / `reaper_smoke` 三个名字，同类用例三种叫法；
+  现统一为 `tests`（默认可跑）+ `live`（`#[ignore]` 实机），约定写进 CONTRIBUTING
+- **修复 tag↔端口错位（两类，都不报错）**（`core/test_core.rs`）：端口是按
+  `nodes` **下标**分配的（`build_test_config` 的 `base + i`），而
+  ① `node_fingerprint` 原先排序后计算=**顺序无关**，订阅商重排节点时
+  `ensure_running` 判定"没变"而复用旧内核，刷新路径却按新序同步映射——分叉之后
+  每个换过位置的节点的延迟/解锁/吞吐数字都来自**另一个节点**，并直接驱动选点器
+  切错出口；② 漂移判据 `needs_rebuild` 只看**首节点**端口，集合变化而首节点
+  不变时（删掉靠后的节点、加新节点）映射完全不重建，被删节点仍能解析出端口
+  （那端口现在属于别人）。现指纹改顺序敏感，判据换成 `PlanePorts::sync_from`
+  的整表比对（内容真变了才推进世代，否则每秒一次的 ensure 会把在飞任务全部误判
+  过期），轻平面 refresh/ensure_plane 与重平面 ensure_ready 三处全部走它。
+  `fingerprint_is_order_independent_and_change_sensitive` 这条钉子**断言反了**，
+  已改名 `fingerprint_is_order_sensitive_and_change_sensitive` 并补上重排断言
+- **修复重平面 `ensure_ready` 不持时隙锁**（`speedtest/plane.rs`）：它会
+  stop/spawn 内核，却不持 `busy`——批量测速起始时能把另一条正在 `with_slot`
+  里打流量的单点测速的内核抽掉。与同文件 `teardown_if_idle`/`stop` 已经遵守的
+  不变量本是一致的，只有这条漏了
+- **世代过期重试补齐到全部四条链路**（`PlanePorts::with_fresh_port` 一处实现）：
+  此前只有轻平面延迟做了重试，**解锁批、单点解锁、批量吞吐、单点吞吐**四处都把
+  `_epoch` 丢弃——平面在测量期间重建，就被记成「三个服务全 Failed」或
+  「0 bps」并落库。单点吞吐还多一个洞：端口是在**取时隙之前**解析的，排队等
+  时隙的那几秒里映射可能已换过；现在 resolve 移到时隙内部（`measure_in_slot`），
+  批量块内用 `measure_on_fresh_port`（时隙由块持有，不能逐节点再取，否则用户
+  设的 2-4 路并发被静默降成串行）
+- **测速失败不再写成一条 0 bps 历史**（`speedtest/scheduler.rs`）：批量单节点结局
+  拆成 `Measured / Failed / Vanished` 三态。失败仍进内存缓存（前端的「测过但
+  失败」标记依赖 0 值），但不写 `stats_db`——历史库里一条 0 bps 会被当成该节点
+  真实的下行速率，污染吞吐曲线与「按速度」排序。降级路径的「还差谁」也改按
+  **本批**处理集合判定，不再用跨批次常驻的 `results_cache`（上一批测过的节点
+  这一批即使已从平面消失也会被当成"已测"而跳过降级）
+- **挂起接口只保留 RAII 一种**（`probe/selector.rs`、`probe/mod.rs`）：删除
+  `set_suspended(bool)` 与 `MANUAL_SLOT`。布尔语义要求每个提前 return 与 panic
+  路径都记得写回 false——吞吐降级路径上有两个 return，漏一次就是自动优选与
+  健康守卫**永久停摆**。现在两条降级路径（吞吐、解锁）共用
+  `probe::full_suspend(app)` 返回的句柄，函数签名本身就是提醒
+- **挂起完全解除后补一轮观察**（`probe/selector.rs::run_once`）：批量解锁/测速
+  期间探测仍在跑，同进程其他节点的延迟样本被一起抬高，而挂起只挡住「批内」的
+  切换——批一结束下一轮就会拿污染后的排名做不可逆动作。现在最后一个持有者
+  drop 时标记解除，下一次选点直接 Hold 并把驻留期（300s > 新鲜窗口 120s）重新
+  上弦，等全池用干净数据重探一轮；故障转移不受影响（`decide` 里 emergency 先返回）
+- **后台探测把「没测到」与「节点失败」分开**（`probe/scheduler.rs::run_once`）：
+  `measure_node` 返回 None（节点已从映射消失）原先统一压成
+  `Failure(Unreachable)` 记进表，触发指数退避——与同一函数里 20 行之前刻意用
+  `record_manual_failure`（不退避）的理由直接矛盾，一次重建就能把好节点的退避
+  时钟推起来。现在 None 与任务 panic/取消都走不退避的分支，并且不再因为
+  JoinError 丢失 tag 而无法记账
+- **解锁并发不再叠加在探测预算之上**（`commands/unlock_check.rs`）：每个任务先取
+  批内许可（尊重用户设置的 `unlock_test_concurrency`，clamp 2-16），再取探测面的
+  **进程预算**。此前是后台 64 路 + 解锁 16 路挤同一个 sing-box 进程，而延迟样本
+  是选点器的输入——计划里「解锁压到 2-8」那条护栏在实施时被砍，这里以另一种
+  方式补回，且不动用户的设置值
+- **前端三处**：① 解锁徽章 tooltip 改显示**绝对时刻**并删除 `formatTimeAgo`——
+  它在 computed 里取 `Date.now()`，而依赖只有 `unlockMap`，没有时钟源，
+  「检测于 5 分钟前」会一直冻结到该节点下次被检测，恰好是这项提示要消除的歧义；
+  ② 测速面板的只读行不再谎报默认值（写的是退役时代的 180 秒，探测面 Standby
+  实际 120 秒），常量改名 `DEFAULT_PROBE_STANDBY_INTERVAL_SEC` 并注明真源，
+  同时删除零消费者的 `DEFAULT_LATENCY_TEST_URL` / `DEFAULT_LATENCY_TEST_TOLERANCE_MS`；
+  ③ 保存设置时剔除已退役的 4 个延迟设置与 `migrated_unified_delay_v1`——原先
+  "保留磁盘上全部已有键"的合并规则会让它们永久驻留在 settings.json 里
+- **删除 `lib.rs` 里从未 `.manage`、也没有生产者的 `TestCoreManager` 实例**：
+  退出钩子对它的 `stop()` 是对空实例的 no-op，注释却宣称"清理短命测试内核"。
+  测试内核现在只有两个平面各持一份，退出清理已由那两个 shutdown 覆盖；
+  同时更正 `test_core.rs` 里「调用方按 base + index 映射端口」与
+  `TEST_CORE_BATCH_SIZE` 两处已失真语义
+
 ### Fixed（测试与文档）
 
 - **三条「只能实机验」的技术债落成可跑用例**（TD-06/07/08）：

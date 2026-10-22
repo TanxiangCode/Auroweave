@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
 use tokio::sync::mpsc;
-use log::{error, info, warn};
+use log::{info, warn};
 
 pub struct SpeedTestScheduler {
     cancel_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
@@ -66,6 +66,11 @@ impl SpeedTestScheduler {
             let total = node_tags.len();
             let mut cancelled = false;
             let mut done_index: usize = 0;
+            // 本批真正处理过的节点。降级路径的「还差谁」必须按这个集合算，不能按
+            // `results_cache` 的键——那是跨批次常驻的，上一批测过的节点这一批即使
+            // 已从平面消失，也会被当成"已测"而跳过降级（用户看到的就是上批的旧数）。
+            let mut batch_done: std::collections::HashSet<String> =
+                std::collections::HashSet::with_capacity(total);
 
             // ---- 主路径：重平面（N 入站/N 出站逐条钉死，按 tag 查端口）----
             //
@@ -100,29 +105,77 @@ impl SpeedTestScheduler {
                         let plane = plane.clone();
                         let test_url = test_url.clone();
                         join_set.spawn(async move {
-                            // 不在平面映射里（订阅刚刷新、节点已消失）：交给降级
-                            let Some((port, _epoch)) = plane.resolve(&tag).await else {
-                                warn!("[speedtest] 节点 [{}] 不在重平面端口映射（刷新后消失）", tag);
-                                return (tag, None);
-                            };
-                            let res = run_single_throughput_test_with_url(
-                                &tag,
-                                3,
-                                port,
-                                &test_url,
-                                parallel_updown,
-                            )
-                            .await
-                            .unwrap_or_else(|_| zero_result());
-                            (tag, Some(res))
+                            // 端口在测量期间因平面重建而失效时，由
+                            // measure_on_fresh_port 按新映射重试一次（世代没变
+                            // 的失败不重试——那是节点自己的失败）
+                            let t2 = tag.clone();
+                            let u2 = test_url.clone();
+                            let r = plane
+                                .measure_on_fresh_port(&tag, move |port| {
+                                    let t = t2.clone();
+                                    let u = u2.clone();
+                                    async move {
+                                        run_single_throughput_test_with_url(
+                                            &t,
+                                            3,
+                                            port,
+                                            &u,
+                                            parallel_updown,
+                                        )
+                                        .await
+                                    }
+                                })
+                                .await;
+                            match r {
+                                None => {
+                                    // 不在平面映射里（订阅刚刷新、节点已消失）：交给降级
+                                    warn!("[speedtest] 节点 [{}] 不在重平面端口映射（刷新后消失）", tag);
+                                    (tag, NodeOutcome::Vanished)
+                                }
+                                Some(Ok(res)) => (tag, NodeOutcome::Measured(res)),
+                                Some(Err(e)) => {
+                                    warn!("[speedtest] 节点 [{}] 测速失败: {}", tag, e);
+                                    (tag, NodeOutcome::Failed)
+                                }
+                            }
                         });
                     }
                     while let Some(joined) = join_set.join_next().await {
                         if rx.try_recv().is_ok() {
                             cancelled = true;
                         }
-                        if let Ok((tag, Some(res))) = joined {
-                            done_index += 1;
+                        if let Ok((tag, outcome)) = joined {
+                            let res = match outcome {
+                                NodeOutcome::Measured(res) => {
+                                    done_index += 1;
+                                    batch_done.insert(tag.clone());
+                                    cache
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(tag.clone(), res.clone());
+                                    let _ = app.emit(
+                                        "speedtest-progress",
+                                        BatchProgress {
+                                            current_index: done_index.min(total),
+                                            total,
+                                            current_node: tag.clone(),
+                                            result: Some(res.clone()),
+                                        },
+                                    );
+                                    persist_one((tag, res));
+                                    continue;
+                                }
+                                // 失败：缓存里仍以 0 值充当「测过但失败」标记（前端
+                                // 排序依赖它），但**不写历史库**——历史库里一条
+                                // 0 bps 会被当成该节点真实的下行速率，污染吞吐曲线
+                                // 与「按速度」排序，而它其实是"没测出来"
+                                NodeOutcome::Failed => {
+                                    done_index += 1;
+                                    batch_done.insert(tag.clone());
+                                    zero_result()
+                                }
+                                NodeOutcome::Vanished => continue,
+                            };
                             cache
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -133,10 +186,9 @@ impl SpeedTestScheduler {
                                     current_index: done_index.min(total),
                                     total,
                                     current_node: tag.clone(),
-                                    result: Some(res.clone()),
+                                    result: Some(res),
                                 },
                             );
-                            persist_one((tag, res));
                         }
                     }
                     // _slot 随本轮迭代结束 drop → 放行排队的单点测速
@@ -148,15 +200,9 @@ impl SpeedTestScheduler {
 
             // ---- 降级/收尾：未完成节点走 selector 轮换（v1 语义） ----
             if !cancelled {
-                let tested: std::collections::HashSet<String> = cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .keys()
-                    .cloned()
-                    .collect();
                 let remaining: Vec<String> = node_tags
                     .iter()
-                    .filter(|t| !tested.contains(*t))
+                    .filter(|t| !batch_done.contains(*t))
                     .cloned()
                     .collect();
                 if !remaining.is_empty() {
@@ -216,6 +262,16 @@ fn zero_result() -> ThroughputResult {
     }
 }
 
+/// 批量测速里单个节点的结局（三态，不能压成两态）
+enum NodeOutcome {
+    /// 测到了（含"确实 0 带宽"这种真读数）→ 进缓存、进历史库
+    Measured(ThroughputResult),
+    /// 测不出来 → 进缓存（0 值是前端的「测过但失败」标记），**不进历史库**
+    Failed,
+    /// 节点已不在平面映射里，本轮压根没测 → 交给 selector 轮换降级
+    Vanished,
+}
+
 /// 单条测速记录落库（spawn_blocking 避免 std Mutex + fsync 阻塞 async worker）
 fn persist_one(rec: (String, ThroughputResult)) {
     let (tag, res) = rec;
@@ -249,12 +305,9 @@ async fn run_selector_loop(
     let _rotation = crate::core::egress_rotation::rotation_lock().lock().await;
 
     // 挂起自动切换与守卫（测速结束/取消后必须恢复）
-    if let Some(sch) = app
-        .try_state::<std::sync::Arc<crate::probe::scheduler::ProbeScheduler>>()
-        .map(|s| s.inner().clone())
-    {
-        sch.set_suspended(true).await;
-    }
+    // Full 挂起句柄：随本函数作用域 drop 自动解除（布尔接口需要每个 return 路径
+    // 都记得写回 false，这里没有那种路径）
+    let _suspend = crate::probe::full_suspend(app).await;
     let original_now: Option<String> = clash_client.get_proxies().await.ok()
         .and_then(|json| json.get("proxies")?.get(&group_tag)?.get("now")?.as_str().map(|s| s.to_string()));
     let original_now = original_now.filter(|s| !s.is_empty());
@@ -310,22 +363,18 @@ async fn run_selector_loop(
         );
     }
 
-    // 还原用户原选中节点（失败重试一次；还原失败会让用户停留在最后被测节点）
-    if let Some(orig) = original_now {
-        if let Err(e) = clash_client.select_node(group_tag, &orig).await {
-            warn!("批量测速后还原节点选择失败（重试一次）: {}", e);
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            if let Err(e2) = clash_client.select_node(group_tag, &orig).await {
-                error!("批量测速后还原节点选择两次失败，用户可能停留在最后被测节点: {}", e2);
-            }
-        }
+    // 还原用户原选中节点（重试一次 + 两次失败显式告警，判据见 egress_rotation：
+    // 这条曾在吞吐/解锁三处各写一遍，修一处漏两处）
+    if let Some(orig) = &original_now {
+        crate::core::egress_rotation::restore_egress(
+            clash_client,
+            group_tag,
+            orig,
+            "批量测速",
+        )
+        .await;
     }
-    if let Some(sch) = app
-        .try_state::<std::sync::Arc<crate::probe::scheduler::ProbeScheduler>>()
-        .map(|s| s.inner().clone())
-    {
-        sch.set_suspended(false).await;
-    }
+    // _suspend 与 _rotation 在此随作用域 drop：优选与守卫同时复位
 }
 
 impl Default for SpeedTestScheduler {

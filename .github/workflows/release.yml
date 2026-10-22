@@ -117,6 +117,15 @@ jobs:
       - name: 单元测试
         run: npm run test:unit
 
+      - name: Rust 测试
+        # 双平面、端口世代、分级挂起、解锁这些判据全在 Rust 侧，而发布流程此前
+        # 只跑 vitest——311 条用例完全不在闸门里，全靠开发者自觉。反例已经兑现过：
+        # src-tauri/tests/probe_plane_live.rs 整文件编译不过而无人察觉。
+        # 跑完整 workspace（不是只 --lib）：这样 src-tauri/tests/ 里的实机用例
+        # 至少被编译，腐坏当场暴露；它们带 #[ignore]，CI 上不会被执行。
+        run: npm run test:rust
+        timeout-minutes: 25
+
       - name: 构建并签名
         env:
           # 从 Secret 读取私钥；此处不 echo，避免泄露到日志

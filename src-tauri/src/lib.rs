@@ -65,10 +65,6 @@ pub fn run() {
     let throughput_plane_for_exit = throughput_plane.clone();
     let throughput_plane_for_setup = throughput_plane.clone();
     let probe_scheduler_for_exit = probe_scheduler.clone();
-    // test-core 管理器：Exit 钩子持有（退出清理短命测试内核）；
-    // setup 与 run 两个 move 闭包各自捕获一个克隆
-    let test_core_manager = Arc::new(core::test_core::TestCoreManager::new());
-    let test_core_manager_for_exit = test_core_manager.clone();
 
     tauri::Builder::default()
         .manage(sidecar_manager.clone())
@@ -309,14 +305,10 @@ pub fn run() {
                 log::info!("[app] 程序正在退出，清理网络代理...");
                 // 静默关闭 + 静默还原原配置字段（不弹 macOS 密码框，避免阻塞退出）
                 system::sysproxy::cleanup_system_proxy_on_exit(app_handle);
-                // test-core 短命测试内核：退出时必须清理（与运行模式无关，
-                // 服务模式下它同样可能因批量检测而存活）
-                {
-                    let core = test_core_manager_for_exit.clone();
-                    tauri::async_runtime::block_on(async move {
-                        core.stop().await;
-                    });
-                }
+                // 测试内核只剩两个平面各持一份（探测面 / 重平面），下面两个
+                // shutdown 就是全部退出清理；曾在此额外 stop 一个游离的
+                // TestCoreManager 实例，它从未 .manage、也没有生产者，是对空
+                // 实例的 no-op，注释却宣称"清理短命测试内核"（已删）
                 // 探测面是常驻进程（非短命），退出时必须显式回收，
                 // 否则会残留一个持有 40040+ 端口段的 sing-box
                 {

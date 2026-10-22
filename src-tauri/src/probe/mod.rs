@@ -26,7 +26,7 @@
 /// | 层 | 定义 | 间隔 |
 /// |---|---|---|
 /// | Active | 当前选中 / pinned / top-N | 60s |
-/// | Standby | 健康备用 | 5min |
+/// | Standby | 健康备用 | 120s（`standby_interval_ms`，auto 组 interval 可覆盖）|
 /// | Cooling | 连续失败 | 30s→5m→30m→1h |
 ///
 /// 370 节点全部按 180s 探测 = 每小时 7400 次测量，来服务「用户每小时 1 次
@@ -55,6 +55,24 @@ pub struct GuardSlot(pub std::sync::Mutex<Option<std::sync::Arc<ActiveHealthGuar
 /// 负载均衡管理器句柄槽（managed state）：配置热更新、Exit 停止
 #[derive(Default)]
 pub struct LbSlot(pub std::sync::Mutex<Option<std::sync::Arc<LoadBalanceManager>>>);
+
+/// selector 轮换期间的 **Full** 挂起句柄（吞吐降级测速 / 解锁降级共用）
+///
+/// 轮换改的是用户真实出口，必须连健康守卫一起挡：守卫每秒测当前选择，对它
+/// 刚被临时选中的坏节点测失败会触发伪故障转移；自动优选也会把正在测的节点
+/// 切走，结果张冠李戴。
+///
+/// 返回的是 RAII 句柄，**不提供布尔版**：布尔接口需要调用方自己保证每个提前
+/// return / panic 路径都写回 false，漏一次就等于优选与守卫永久停摆。句柄 drop
+/// 即解除，函数签名本身就是提醒。探测管线未建时返回空句柄（无对象可挂起）。
+pub async fn full_suspend(app: &tauri::AppHandle) -> scheduler::SuspendHandle {
+    match app.try_state::<std::sync::Arc<ProbeScheduler>>() {
+        Some(sch) => sch
+            .acquire_suspend(selector::Suspend::Full)
+            .await,
+        None => scheduler::SuspendHandle::unheld(),
+    }
+}
 
 /// 从「分组测速设置」推导探测调度与选点参数
 ///

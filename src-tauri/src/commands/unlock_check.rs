@@ -76,8 +76,10 @@ impl UnlockCheckScheduler {
 
         let settings = crate::commands::settings::settings_get_internal(&app);
         let params = UnlockCheckParams::from_settings(&settings);
-        // 并发上限留在命令层：解锁只有命令层一个消费者（UnlockCheckScheduler 无
-        // 定时器，不存在后台解锁），塞进平面反而要运行期改信号量容量。
+        // 并发上限留在命令层（批内许可，尊重用户设置的 unlock_test_concurrency），
+        // 但每个任务还要再取一道**探测面的进程预算**（见 unlock_one）：探测面是
+        // 单个 sing-box 扛全量入站，后台 64 路之上再叠 16 路解锁，其他节点的延迟
+        // 样本会一起被抬高。两级都要，顺序固定为批内 → 进程，不构成环形等待。
         let concurrency = (settings.unlock_test_concurrency as usize).clamp(2, 16);
         let services: Vec<UnlockService> = if services.is_empty() {
             vec![UnlockService::Gemini, UnlockService::Claude, UnlockService::Chatgpt]
@@ -265,23 +267,6 @@ fn failed_result(tag: &str, services: &[UnlockService]) -> UnlockCheckResult {
     }
 }
 
-/// selector 轮换降级期间的 Full 挂起句柄
-///
-/// 轮换改的是**用户真实出口**，所以必须连健康守卫一起挡：守卫每秒测一次当前
-/// 选择，对它刚被临时选中的坏节点测失败会触发伪故障转移。主路径不需要这一级
-/// （见 run_batch 的 Switching 句柄）。
-async fn full_suspend_for_rotation(
-    app: &tauri::AppHandle,
-) -> crate::probe::scheduler::SuspendHandle {
-    let sch = app
-        .try_state::<std::sync::Arc<crate::probe::scheduler::ProbeScheduler>>()
-        .map(|s| s.inner().clone());
-    match sch {
-        Some(s) => s.acquire_suspend(crate::probe::selector::Suspend::Full).await,
-        None => crate::probe::scheduler::SuspendHandle::unheld(),
-    }
-}
-
 /// 单节点解锁检测（轻平面主路径的一轮任务）
 ///
 /// 取并发许可 → 解析专属端口 → 检测。许可与解析同序，拿到的端口就是测量开始
@@ -301,21 +286,39 @@ async fn unlock_one(
     if cancelled.load(Ordering::Relaxed) {
         return (tag, None);
     }
-    let Ok(_permit) = semaphore.acquire_owned().await else {
+    // 两级许可，顺序固定：**批内并发**（尊重用户设的 unlock_test_concurrency）
+    // → **进程预算**（探测面是单个 sing-box 扛全量入站）。少了后一级，解锁的
+    // 16 路会叠在后台探测的 64 路之上一起挤同一进程，其他节点的延迟样本被
+    // 抬高——而样本是选点器的输入。两处都只按此顺序取，不构成环形等待。
+    let Ok(_batch_permit) = semaphore.acquire_owned().await else {
         return (tag, None);
     };
     if cancelled.load(Ordering::Relaxed) {
         return (tag, None);
     }
-    let Some((port, _epoch)) = plane.resolve_port(&tag).await else {
+    let Some(_budget) = plane.acquire_budget().await else {
         return (tag, None);
     };
-    match check_current_exit(port, &services, with_ip, &params).await {
-        Ok(mut r) => {
+    // 端口由平面按世代判据给出：检测失败且期间平面真重建过才按新映射重试一次。
+    // 此前这里丢弃 epoch，订阅刷新/自愈重启落在某次检测中间，就会把好节点
+    // 记成「三个服务全 Failed」并落库（红徽章挂在没问题的节点上）。
+    let svc = services.clone();
+    let prm = params.clone();
+    let res = plane
+        .with_node_port(&tag, move |port| {
+            let svc = svc.clone();
+            let prm = prm.clone();
+            async move { check_current_exit(port, &svc, with_ip, &prm).await }
+        })
+        .await;
+    match res {
+        // 节点已不在映射里（订阅池外）：本轮没测，交给 selector 轮换降级
+        None => (tag, None),
+        Some(Ok(mut r)) => {
             r.node_tag = tag.clone();
             (tag, Some(r))
         }
-        Err(e) => {
+        Some(Err(e)) => {
             warn!("[unlock] 轻平面节点 [{}] 检测失败: {}", tag, e);
             let failed = failed_result(&tag, &services);
             (tag, Some(failed))
@@ -341,7 +344,7 @@ async fn run_selector_loop(
 ) -> bool {
     let _rotation = rotation_lock().lock().await;
     // 轮换改用户真实出口 → 连守卫一起挡（句柄 drop 即解除）
-    let _full_suspend = full_suspend_for_rotation(app).await;
+    let _full_suspend = crate::probe::full_suspend(app).await;
     let original_now: Option<String> = clash_client
         .get_proxies()
         .await
@@ -405,9 +408,13 @@ async fn run_selector_loop(
     }
 
     if let Some(orig) = &original_now {
-        if let Err(e) = clash_client.select_node(group_tag, orig).await {
-            warn!("[unlock] 降级路径还原节点选择失败: {}", e);
-        }
+        crate::core::egress_rotation::restore_egress(
+            clash_client,
+            group_tag,
+            orig,
+            "批量解锁降级",
+        )
+        .await;
     }
     false
 }
@@ -539,7 +546,7 @@ async fn check_single_via_selector(
     let _rotation = rotation_lock().lock().await;
     // 同 run_selector_loop：轮换期间连守卫一起挡。此处此前完全没有挂起——
     // 守卫会在被测节点上触发伪故障转移、选点器也会把被测节点切走。
-    let _full_suspend = full_suspend_for_rotation(app_handle).await;
+    let _full_suspend = crate::probe::full_suspend(app_handle).await;
     let clash_client = ClashApiClient::default();
     let mixed_port = crate::speedtest::get_mixed_port(app_handle);
 
@@ -573,11 +580,13 @@ async fn check_single_via_selector(
         Ok(r) => r,
         Err(e) => {
             if let Some((g_tag, original_now)) = restored {
-                if !original_now.is_empty() {
-                    if let Err(re) = clash_client.select_node(&g_tag, &original_now).await {
-                        warn!("[unlock] 检测失败后还原节点选择失败: {}", re);
-                    }
-                }
+                crate::core::egress_rotation::restore_egress(
+                    &clash_client,
+                    &g_tag,
+                    &original_now,
+                    "单点解锁（检测失败分支）",
+                )
+                .await;
             }
             return Err(e);
         }
@@ -590,13 +599,14 @@ async fn check_single_via_selector(
         crate::core::stats_db::add_unlock_record(&rec);
     });
 
-    // 还原
     if let Some((g_tag, original_now)) = restored {
-        if !original_now.is_empty() {
-            if let Err(e) = clash_client.select_node(&g_tag, &original_now).await {
-                warn!("[unlock] 还原节点选择失败: {}", e);
-            }
-        }
+        crate::core::egress_rotation::restore_egress(
+            &clash_client,
+            &g_tag,
+            &original_now,
+            "单点解锁",
+        )
+        .await;
     }
 
     info!("[unlock] 单节点检测完成（selector 路径）: [{}]", node_tag);

@@ -42,7 +42,12 @@ pub const THROUGHPUT_PORT_BASE: u16 = 41040;
 ///
 /// 启动开销对节点数近线性且常数极小，远小于「每 32 个重启一次进程」的代价
 /// ——370 节点在旧配置下要拉起 12 次进程、经历 12 轮「最多 3s 就绪」上限。
-/// 现默认一次装下全部节点（受段容量 2000 约束，见上）。
+///
+/// **语义已变**：双平面之后没有任何调用方再按它分批（一个实例装下全池），
+/// 现在它只剩一个用途——端口候选段的步进下限（`step = max(本值, count)`，
+/// 见 `spawn` 内的候选段扫描），保证候选段之间不重叠。
+/// 单实例容量另有护栏：`PROBE_PLANE_MAX_NODES`（轻平面 1000）与
+/// `HEAVY_PLANE_MAX_NODES`（重平面 2000）。
 pub const TEST_CORE_BATCH_SIZE: usize = 480;
 
 /// 默认端口基址（settings.test_core_port_base 可覆盖；作用于吞吐测速段）
@@ -110,42 +115,83 @@ impl PlanePorts {
         Some((port, self.epoch()))
     }
 
-    /// 首节点端口是否仍等于实际生效基址——不等即说明段漂移或映射缺失，需重建
-    pub async fn needs_rebuild(
+    /// 端口映射与实际拉起用的节点集对齐；**内容变了才推进世代**
+    ///
+    /// 这是「测量打到哪个节点」的唯一真源判定：`build_test_config` 按
+    /// `nodes` 的下标分配 `base + i`，映射也必须按同一份 `nodes` 的同一顺序
+    /// 生成，否则 tag→端口会错位——错位不报错、不失败，只是每个节点的数字
+    /// 都来自另一个节点，而它正是选点器的输入。
+    ///
+    /// 旧实现只比首节点端口（`needs_rebuild`），于是两种情况会漏：
+    /// ① 集合变了但首节点没变（删了靠后的节点/加了新节点）→ 内核已按新配置
+    /// 重启，映射仍是旧的：被删节点仍能解析出端口（现指向别的节点）；
+    /// ② 顺序变了（订阅商重排）→ 指纹顺序无关时内核不重启，此时若按新序
+    /// 重建成真反而错位。故 `node_fingerprint` 必须**顺序敏感**。
+    ///
+    /// 每次成功 ensure 都调用它（调度器每秒一次），因此比对必须便宜且不
+    /// 制造无谓的世代推进：内容相同直接返回 false，世代不变，在飞任务不会
+    /// 被误判为「映射过期」而白重试一次。
+    pub async fn sync_from(
         &self,
         nodes: &[crate::core::parser::ParsedOutbound],
         base: u16,
     ) -> bool {
-        match nodes.first() {
-            Some(n) => self.resolve(&n.tag).await.map(|(p, _)| p) != Some(base),
-            None => false,
+        let mut want = std::collections::HashMap::with_capacity(nodes.len());
+        for (i, n) in nodes.iter().enumerate() {
+            want.insert(n.tag.clone(), base + i as u16);
         }
+        // 持写锁直接比对：省掉「读快照 → 再拿写锁」两趟与一次整表 clone
+        let mut cur = self.port_of.write().await;
+        if *cur == want {
+            return false;
+        }
+        *cur = want;
+        drop(cur);
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        true
+    }
+
+    /// 按当前映射测量，失败且期间平面重建过 → 按新映射重试一次
+    ///
+    /// 判据与轻平面 `measure_once` 同一条：**只在世代真的变过**才重试，
+    /// 世代未变的失败是节点自己的失败，重测第二遍只会加倍延迟。
+    /// 端口在测量期间消失（节点被删）返回 `None`，由调用方决定降级或跳过，
+    /// **不得**当成节点失败。
+    ///
+    /// `f` 必须是返回「自持数据」future 的 `Fn`（闭包内 clone 好 tag/url），
+    /// 同一个 future 类型要被调用两次。
+    pub async fn with_fresh_port<T, E, F, Fut>(
+        &self,
+        tag: &str,
+        f: F,
+    ) -> Option<Result<T, E>>
+    where
+        F: Fn(u16) -> Fut,
+        Fut: std::future::Future<Output = Result<T, E>>,
+    {
+        let (port, epoch) = self.resolve(tag).await?;
+        let first = f(port).await;
+        if first.is_err() && self.epoch() != epoch {
+            return match self.resolve(tag).await {
+                Some((fresh, _)) => Some(f(fresh).await),
+                // 重试时节点已从映射消失：本轮压根没测到，返回 None 让调用方
+                // 走降级。把它当成 Some(Err) 会把记账竞态写成「节点坏了」
+                None => None,
+            };
+        }
+        Some(first)
     }
 
     /// 按 build_test_config 的枚举顺序重建映射（i ↔ 端口严格一致）
+    ///
+    /// 仅供测试与「明确知道内容会变」的路径使用；生产 ensure 请走
+    /// [`Self::sync_from`]（它会比对内容，避免无谓推进世代）。
     pub async fn rebuild(&self, nodes: &[crate::core::parser::ParsedOutbound], base: u16) {
         let mut ports = std::collections::HashMap::with_capacity(nodes.len());
         for (i, n) in nodes.iter().enumerate() {
             ports.insert(n.tag.clone(), base + i as u16);
         }
         self.set_ports(ports).await;
-    }
-
-    /// 首节点端口与实际生效基址不符（段漂移或映射缺失）→ 按同序重建，返回是否重建
-    ///
-    /// 轻/重两个平面共用：漏掉这一步会让测量打到漂移前的死端口，而失败被归因到
-    /// 节点本身（记失败 → 退避 → 候选池枯竭），2026-10-19 就是这么坏的。
-    pub async fn rebuild_if_drifted(
-        &self,
-        nodes: &[crate::core::parser::ParsedOutbound],
-        base: u16,
-    ) -> bool {
-        if self.needs_rebuild(nodes, base).await {
-            self.rebuild(nodes, base).await;
-            true
-        } else {
-            false
-        }
     }
 }
 
@@ -192,10 +238,19 @@ fn fnv(h: &mut u64, bytes: &[u8]) {
     }
 }
 
-/// 节点集合指纹（FNV-1a 64，(tag, 连接参数) 排序后计算）
+/// 节点集合指纹（FNV-1a 64，按 (tag, 连接参数) **枚举顺序**计算）
 ///
 /// 用于探测面判断「常驻实例是否已覆盖当前节点集」：订阅未变时直接复用常驻
-/// 进程（零重启），变了才重建。顺序无关——传入顺序不同但集合相同则指纹相同。
+/// 进程（零重启），变了才重建。
+///
+/// **必须顺序敏感**
+///
+/// 端口是按 `nodes` 下标分配的（`build_test_config` 里 `base + i`），所以
+/// 「同样的集合换个顺序」对内核意味着**完全不同的 tag↔端口对应关系**。若指纹
+/// 顺序无关，`ensure_running` 会判定"没变"而复用旧内核，而刷新路径随后按新顺序
+/// 同步映射——两者一旦分叉，测量数字会静默地来自别的节点（不报错、不失败），
+/// 并直接驱动选点器切错出口。顺序敏感则任何重排都触发一次重启，重启后内核与
+/// 映射同源同序。代价：纯重排多付一次冷启动（实测 355 节点池 148~176ms）。
 ///
 /// **连接参数必须入指纹**：只算 tag 时，订阅商原地改服务器地址/端口/密码而
 /// tag 不变，探测面会继续用旧 `raw_json` 快照跑——测的是一个已不存在的服务器。
@@ -206,16 +261,11 @@ fn fnv(h: &mut u64, bytes: &[u8]) {
 /// `Value::Object` 是 BTreeMap，键序恒为字典序。若将来启用该特性，
 /// `fingerprint_is_stable_across_raw_json_key_order` 会先失败。
 pub fn node_fingerprint(nodes: &[crate::core::parser::ParsedOutbound]) -> u64 {
-    let mut items: Vec<(&str, String)> = nodes
-        .iter()
-        .map(|n| (n.tag.as_str(), n.raw_json.to_string()))
-        .collect();
-    items.sort_unstable();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for (tag, raw) in items {
-        fnv(&mut h, tag.as_bytes());
+    for n in nodes {
+        fnv(&mut h, n.tag.as_bytes());
         fnv(&mut h, &[0x1f]); // tag / 参数 分隔
-        fnv(&mut h, raw.as_bytes());
+        fnv(&mut h, n.raw_json.to_string().as_bytes());
         fnv(&mut h, &[0xff]); // 条目分隔，避免 "ab"+"c" 与 "a"+"bc" 同指纹
     }
     h
@@ -641,7 +691,11 @@ impl TestCoreManager {
     /// 时节点集指纹不变 → 直接返回既有基址，**零进程重启**（这是常驻架构相对
     /// 「每批重启」的核心收益：370 节点原本每轮要拉起 12 次进程）。
     ///
-    /// 返回实际使用的端口基址；调用方按 `base + index` 映射节点端口。
+    /// 返回实际使用的端口基址。调用方**必须**用返回的这个基址调
+    /// `PlanePorts::sync_from(nodes, base)` 建映射——端口按 `nodes` 下标分配，
+    /// 映射必须由同一份 `nodes` 的同一顺序推导，否则 tag↔端口错位。
+    /// （旧注释写的"调用方按 base + index 映射"就是这个意思，但没说明顺序
+    /// 必须与建配置时同源，正是错位事故的口径漏洞。）
     pub async fn ensure_running(
         &self,
         nodes: &[crate::core::parser::ParsedOutbound],
@@ -782,15 +836,25 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_is_order_independent_and_change_sensitive() {
+    fn fingerprint_is_order_sensitive_and_change_sensitive() {
         let a = mock_node("HK-01", "a.example.com");
         let b = mock_node("JP-01", "b.example.com");
         let c = mock_node("US-01", "c.example.com");
 
-        // 顺序无关：ensure_running 据此复用常驻进程
+        // **顺序敏感**（此前的断言是 assert_eq，理由是「复用常驻进程」，方向反了）：
+        // 端口按 nodes 下标分配（build_test_config 的 base + i），所以同样的集合
+        // 换个顺序 = 完全不同的 tag↔端口对应关系。若指纹顺序无关，ensure_running
+        // 判定"没变"而复用旧内核，刷新路径却按新序同步映射——一旦分叉，测量数字
+        // 静默地来自别的节点，并驱动选点器切错出口。
+        assert_ne!(
+            node_fingerprint(&[a.clone(), b.clone(), c.clone()]),
+            node_fingerprint(&[c.clone(), a.clone(), b.clone()]),
+            "同一集合换序必须视为变化，否则内核入站顺序与端口映射会错位"
+        );
+        // 同序同内容必须完全一致（否则每轮 ensure 都会白白重启）
         assert_eq!(
             node_fingerprint(&[a.clone(), b.clone(), c.clone()]),
-            node_fingerprint(&[c.clone(), a.clone(), b.clone()])
+            node_fingerprint(&[a.clone(), b.clone(), c.clone()])
         );
         // 集合变化 → 指纹变化（订阅刷新后必须重建）
         assert_ne!(
@@ -1194,5 +1258,112 @@ mod tests {
         unregister_live_pid(Some(spared_pid));
         assert!(!is_live_managed_pid(spared_pid), "注销后不应再被识别为在册");
         let _ = spared.kill().await;
+    }
+
+    /// 映射必须与「内核实际按哪份顺序拉起」严格同序
+    ///
+    /// 钉住两条旧判据（只看首节点端口）漏掉的分叉：顺序变化、集合变化而首节点
+    /// 不变。错位不报错，只是数字来自别的节点。
+    #[tokio::test]
+    async fn sync_from_follows_reorder_membership_and_base_drift() {
+        let a = mock_node("HK-01", "a.example.com");
+        let b = mock_node("JP-01", "b.example.com");
+        let c = mock_node("US-01", "c.example.com");
+        let ports = PlanePorts::default();
+
+        assert!(
+            ports.sync_from(&[a.clone(), b.clone(), c.clone()], 40040).await,
+            "首次建表必须写入"
+        );
+        let epoch = ports.epoch();
+        assert!(
+            !ports.sync_from(&[a.clone(), b.clone(), c.clone()], 40040).await,
+            "同序同内容不得推进世代——否则每秒一次的 ensure 会让在飞任务全部误判过期"
+        );
+        assert_eq!(ports.epoch(), epoch);
+
+        // 换序 → 对应关系变了
+        assert!(ports.sync_from(&[c.clone(), a.clone(), b.clone()], 40040).await);
+        assert_eq!(ports.resolve("US-01").await.map(|(p, _)| p), Some(40040));
+        assert_eq!(ports.resolve("HK-01").await.map(|(p, _)| p), Some(40041));
+
+        // 集合变了但首节点没变：旧 needs_rebuild 判不出（首节点端口仍是 base）
+        assert!(
+            ports.sync_from(&[c.clone(), a.clone()], 40040).await,
+            "删掉末尾节点必须重建"
+        );
+        assert!(
+            ports.resolve("JP-01").await.is_none(),
+            "被删节点不得仍能解析出端口（那端口现在属于别人）"
+        );
+
+        // 基址漂移 → 全表重建
+        assert!(ports.sync_from(&[c.clone(), a.clone()], 41040).await);
+        assert_eq!(ports.resolve("US-01").await.map(|(p, _)| p), Some(41040));
+    }
+
+    /// 世代过期只重试一次；未过期不得重试；节点消失要返回 None 而非"失败"
+    #[tokio::test]
+    async fn with_fresh_port_retries_only_on_epoch_change() {
+        use std::sync::atomic::Ordering;
+        let a = mock_node("HK-01", "a.example.com");
+        let ports = PlanePorts::default();
+        ports.sync_from(&[a.clone()], 40040).await;
+
+        // ① 世代未变的失败 = 节点自己的失败，只测一次
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c1 = calls.clone();
+        let r: Result<(), &str> = ports
+            .with_fresh_port("HK-01", move |_p| {
+                let calls = c1.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err("节点不可达")
+                }
+            })
+            .await
+            .expect("节点在册");
+        assert!(r.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "世代没变不该重测第二遍");
+
+        // ② 测量期间平面重建 → 按新映射重试一次，且第二遍用的是新端口
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<u16>>> = std::sync::Arc::default();
+        let p2 = ports.clone();
+        let s2 = seen.clone();
+        let node = a.clone();
+        let out: Result<(), &str> = ports
+            .with_fresh_port("HK-01", move |port| {
+                let p2 = p2.clone();
+                let seen = s2.clone();
+                let node = node.clone();
+                async move {
+                    seen.lock().unwrap().push(port);
+                    if port == 40040 {
+                        // 模拟重建：新基址、新世代
+                        p2.sync_from(&[node], 40100).await;
+                        return Err("打到旧端口");
+                    }
+                    Ok(())
+                }
+            })
+            .await
+            .expect("重试时节点仍在映射里");
+        assert!(out.is_ok(), "过期后按新映射重试应成功");
+        assert_eq!(*seen.lock().unwrap(), vec![40040, 40100]);
+
+        // ③ 重试时节点已被删除 → None，由调用方按「没测」处理，不得记成节点失败
+        let empty = PlanePorts::default();
+        empty.sync_from(&[a.clone()], 40040).await;
+        let p3 = empty.clone();
+        let res: Option<Result<(), &str>> = empty
+            .with_fresh_port("HK-01", move |_port| {
+                let p3 = p3.clone();
+                async move {
+                    p3.set_ports(Default::default()).await; // 清空 → 世代推进、节点消失
+                    Err::<(), &str>("stale")
+                }
+            })
+            .await;
+        assert!(res.is_none(), "节点已从映射消失必须返回 None");
     }
 }

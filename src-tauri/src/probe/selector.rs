@@ -202,12 +202,14 @@ struct SuspendState {
     /// (请求 id, 级别)。id 让 Drop 能精确摘除自己那一份
     active: std::sync::Mutex<Vec<(u64, Suspend)>>,
     next_id: std::sync::atomic::AtomicU64,
+    /// 刚刚「从挂起状态完全解除」的标记，由下一次 `run_once` 消费
+    just_released: std::sync::atomic::AtomicBool,
 }
 
-/// 长期持有的手动槽位：兼容既有 `set_suspended(bool)` 布尔接口
-const MANUAL_SLOT: u64 = u64::MAX;
-
-/// 挂起句柄。drop 即解除——早退、panic、`?` 都不会漏放
+/// 挂起句柄。drop 即解除——早退、panic、`?` 都不会漏放。
+///
+/// **没有布尔版接口**：布尔语义要求每个提前 return 与 panic 路径都记得写回
+/// false，漏一次就是优选与健康守卫永久停摆；句柄把这件事交给作用域。
 #[must_use = "句柄一 drop 就解除挂起，立刻丢弃等于没有挂起"]
 pub struct SuspendGuard {
     state: Arc<SuspendState>,
@@ -216,8 +218,18 @@ pub struct SuspendGuard {
 
 impl Drop for SuspendGuard {
     fn drop(&mut self) {
-        if let Ok(mut g) = self.state.active.lock() {
+        let emptied = {
+            let Ok(mut g) = self.state.active.lock() else {
+                return;
+            };
             g.retain(|(id, _)| *id != self.id);
+            g.is_empty()
+        };
+        // 最后一个持有者解除 → 标记，交给下一次 run_once 消费（见其内注释）
+        if emptied {
+            self.state
+                .just_released
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -362,13 +374,17 @@ impl AutoSelector {
         self.user_pins.write().await.remove(group_tag);
     }
 
-    /// 挂起/恢复自动切换与守卫（批量测速 selector 轮换期间使用）
     /// 申请一次挂起；返回句柄，drop 时解除
     pub fn acquire_suspend(&self, level: Suspend) -> SuspendGuard {
         let id = self.suspend.next_id.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut g) = self.suspend.active.lock() {
             g.push((id, level));
         }
+        // 新请求进来就把「刚解除」标记清掉：解除事件只对紧接着的那一次选点有意
+        // 义，被新一轮挂起盖过去之后它该在下一次解除时重新产生
+        self.suspend
+            .just_released
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         SuspendGuard { state: self.suspend.clone(), id }
     }
 
@@ -379,19 +395,6 @@ impl AutoSelector {
             .lock()
             .map(|g| g.iter().map(|(_, l)| *l).max().unwrap_or(Suspend::Off))
             .unwrap_or(Suspend::Off)
-    }
-
-    /// 兼容既有布尔接口：true = Full（selector 轮换语义），false = 释放手动槽位。
-    ///
-    /// 走独立预留槽位，因此既不会覆盖别人的分级挂起，也不会被别人的
-    /// 较低级别「降级」。
-    pub fn set_suspended(&self, on: bool) {
-        if let Ok(mut g) = self.suspend.active.lock() {
-            g.retain(|(id, _)| *id != MANUAL_SLOT);
-            if on {
-                g.push((MANUAL_SLOT, Suspend::Full));
-            }
-        }
     }
 
     /// 是否应挡自动优选切换（Switching 及以上）
@@ -409,12 +412,35 @@ impl AutoSelector {
         self.last_current.read().await.clone()
     }
 
+    #[cfg(test)]
+    pub async fn last_switch_for_test(&self) -> Option<i64> {
+        *self.last_switch_at.read().await
+    }
+
     /// 执行一轮选点：读表 → 决策 → 下发
     ///
     /// 全程持 [`Self::switch_lock`]：probe 调度 tick 与健康守卫的 emergency
     /// 切换可能并发进入，串行化保证「读-决策-写」原子，杜绝双重 PUT 连切。
     pub async fn run_once(&self) -> Decision {
         if self.is_suspended() {
+            return Decision::Hold;
+        }
+        // 挂起刚解除的那一轮不选点，并顺手把驻留期重新上弦。
+        //
+        // 为什么必须这样：批量解锁/测速期间探测仍在跑，同进程里的其他节点样本
+        // 被一起抬高（抢的是同一个 sing-box 的 CPU 与事件循环），而这些样本正是
+        // best_of 的输入。挂起只挡住了「批内」的切换——批一结束，下一轮就会拿
+        // 批内污染的排名做不可逆动作。这里补上被砍掉的那层护栏：解除后先让驻留
+        // 期（5min）挡住常规优选，而全池在 fresh 窗口（2min）内已被重探过一轮，
+        // 到那时排名用的是干净数据。故障转移不受影响（decide 里 emergency 先返回）。
+        if self
+            .suspend
+            .just_released
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            let now = now_ms();
+            *self.last_switch_at.write().await = Some(now);
+            log::debug!("[selector] 挂起刚解除：本轮不选点并重新上弦驻留期，等干净样本");
             return Decision::Hold;
         }
         let _switch_guard = self.switch_lock.lock().await;
@@ -923,14 +949,14 @@ mod tests {
     async fn suspended_selector_holds_and_touches_nothing() {
         let table = Arc::new(RwLock::new(ProbeTable::new()));
         let sel = AutoSelector::new(cfg(), table);
-        sel.set_suspended(true);
-        assert!(sel.is_suspended(), "set_suspended 必须可回读");
+        let held = sel.acquire_suspend(Suspend::Full);
+        assert!(sel.is_suspended(), "申请后必须可回读");
         assert!(
             matches!(sel.run_once().await, Decision::Hold),
             "挂起期间不得做任何切换决策"
         );
-        sel.set_suspended(false);
-        assert!(!sel.is_suspended());
+        drop(held);
+        assert!(!sel.is_suspended(), "句柄 drop 即解除");
     }
 
     #[test]
@@ -971,31 +997,34 @@ mod tests {
         assert_eq!(sel.suspend_level(), Suspend::Off);
     }
 
-    /// 既有布尔接口走独立预留槽位，不得覆盖或被覆盖
+    /// 两条不同来源的挂起同时在飞：互不覆盖，各自释放各自的
     ///
-    /// 吞吐批量用 set_suspended(true/false)（语义 = Full），解锁用分级句柄。
-    /// 两者可能同时在飞（吞吐降级持 Full 时解锁主路径持 Switching）。
+    /// 吞吐降级（Full）与解锁主路径（Switching）可能同时在飞。拆两级时最容易
+    /// 写成的错是「单个布尔值」：解锁后设的 Switching 会把吞吐的 Full 降级
+    /// （守卫被错误恢复），或先设的后设互相抹掉。现在两条都是句柄，语义同构。
     #[tokio::test]
-    async fn manual_bool_slot_is_independent_of_levellled_requests() {
+    async fn two_sources_of_suspend_do_not_downgrade_each_other() {
         let table = Arc::new(RwLock::new(ProbeTable::new()));
         let sel = AutoSelector::new(cfg(), table);
 
         let unlock_low = sel.acquire_suspend(Suspend::Switching);
-        sel.set_suspended(true); // 吞吐降级：Full
+        let heavy_high = sel.acquire_suspend(Suspend::Full); // 吞吐降级
         assert_eq!(sel.suspend_level(), Suspend::Full);
 
-        // 解锁先释放自己的那份，不能把吞吐的 Full 一起带走
+        // 解锁先释放自己那份，不得把吞吐的 Full 一起带走
         drop(unlock_low);
         assert_eq!(
             sel.suspend_level(),
             Suspend::Full,
-            "释放低级别请求不得降级吞吐持有的手动槽位"
+            "释放低级别请求不得降级吞吐正在持有的 Full"
         );
+        assert!(sel.is_guard_suspended());
 
-        // 手动槽位释放后，若还有其它请求则回落到它
+        // Full 释放后若还有其它请求，回落到它而不是清零
         let another = sel.acquire_suspend(Suspend::Switching);
-        sel.set_suspended(false);
+        drop(heavy_high);
         assert_eq!(sel.suspend_level(), Suspend::Switching);
+        assert!(!sel.is_guard_suspended(), "只剩 Switching 时守卫必须恢复");
         drop(another);
         assert_eq!(sel.suspend_level(), Suspend::Off);
     }
@@ -1020,8 +1049,51 @@ mod tests {
         );
         drop(guard);
 
-        sel.set_suspended(true);
+        let _rotate = sel.acquire_suspend(Suspend::Full);
         assert!(sel.is_guard_suspended(), "Full（轮换）期间守卫必须停摆");
+    }
+
+    /// 挂起**完全**解除后：下一轮不选点、并把驻留期重新上弦
+    ///
+    /// 钉的是 R1 护栏被砍之后剩下的那个洞：批内挡切换有效，但批一结束，
+    /// best_of 立刻会拿批内被抬高的样本排名。解除时上弦驻留期（5min > 新鲜
+    /// 窗口 2min），等全池用干净数据重探一轮再允许常规优选；故障转移仍然
+    /// 立即放行（decide 里 emergency 先返回）。
+    #[tokio::test]
+    async fn full_release_arms_dwell_and_skips_exactly_one_round() {
+        let table = Arc::new(RwLock::new(ProbeTable::new()));
+        let sel = AutoSelector::new(cfg(), table);
+        assert!(
+            sel.last_switch_for_test().await.is_none(),
+            "前置：从未切换、驻留期未上弦"
+        );
+
+        let a = sel.acquire_suspend(Suspend::Switching);
+        let b = sel.acquire_suspend(Suspend::Full);
+        drop(b);
+        // 还剩一个持有者 → 没解除，run_once 只会因为挂起而 Hold，不得上弦
+        assert!(sel.is_suspended(), "尚有持有者时不得提前解除");
+        assert!(matches!(sel.run_once().await, Decision::Hold));
+        assert!(
+            sel.last_switch_for_test().await.is_none(),
+            "未完全解除不得视为「批结束」"
+        );
+
+        drop(a);
+        assert!(!sel.is_suspended());
+        assert!(matches!(sel.run_once().await, Decision::Hold));
+        assert!(
+            sel.last_switch_for_test().await.is_some(),
+            "解除后的第一轮必须上弦驻留期，让排名改用干净样本"
+        );
+
+        // 只补一次：第二轮不得再刷新驻留期起点（否则优选永远出不去）
+        let armed = sel.last_switch_for_test().await;
+        let _ = sel.run_once().await;
+        assert_eq!(
+            sel.last_switch_for_test().await, armed,
+            "解除事件只能被消费一次"
+        );
     }
 
 }

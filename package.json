@@ -16,6 +16,8 @@
     "version:set": "tsx scripts/version-sync.ts",
     "lint": "eslint . --fix",
     "test:unit": "vitest run",
+    "test:rust": "cargo test --workspace",
+    "test:live": "cargo test -p auroweave -- --ignored --nocapture",
     "download:sing-box": "tsx scripts/download-singbox.ts",
     "update:sing-box_docs": "npx degit SagerNet/sing-box/docs/configuration#testing docs/sing-box_docs --force"
   },

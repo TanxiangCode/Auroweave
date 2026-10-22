@@ -184,6 +184,10 @@
 | TD-11 | **`docs/ARCHITECTURE.md` 模块树长期失真**（本次已修）：曾列出 8 个不存在的路径且完全未提 `probe/` 子系统。文档无构建期校验，同类失真会再次累积——**预言当轮即兑现**：本次新写的「决策 #3 sing-box 版本锁定」也是错的（称锁定 1.14.0 且版本号写入 `constants.ts`/`sidecar.rs`，实际随包 1.14.2、两处都没有版本号、运行时按 mtime 取最新以配合应用内热升级），已按代码实况重写。根因是文档内容没有可执行的校验，凭印象写就失真 | I | 低 |
 | TD-12 | **已失效（2026-10-22 实测推翻）**：`npm run lint` 从来没坏——`eslint.config.js` 早在 commit `e10af72` 落地，仓库里不存在 `.eslintrc.*`。实测 `npx eslint .` = **0 error / 131 warning**（全是 `vue/attributes-order` 一类风格项，118 条可 `--fix`）。此前的「坏了」记录来自未复验的旧结论，已据此关闭 | I | 关闭 |
 | TD-13 | **裸 `tokio::spawn` 在 tauri `setup` 同步段会 abort 整个应用**（2026-10-22 实启动抓到）：`speedtest/plane.rs` 的空闲巡检已修并有用例钉住（普通 `#[test]` 里无 reactor，与 setup 上下文一致；反向验证过裸 spawn 必 panic）。残余：仓库另有 20+ 处裸 `tokio::spawn`（`sidecar.rs`、`startup.rs`、`throughput.rs`、`subscription.rs` 等），它们安全的前提是**调用链已在运行时内**，这一点没有编译期或测试期保证；将来任何一处被同步入口直接调用就会复现同类启动崩溃。约定：同步入口（setup / 生命周期回调 / 非 async 命令壳）起后台任务一律 `tauri::async_runtime::spawn` | E | 中 |
+| TD-14 | **批量测速的派发窗口仍无直测**（2026-10-22 评审）：`speedtest/scheduler.rs` 335 行、0 条用例——有界派发、取消优先于补位、按并发块持放时隙这三条判据写在 `#[tauri::command]` 需要的 `AppHandle` 里，单测要伪造整个 Tauri 状态。互斥与"resolve 必须在时隙内"这两条已改由 `plane.rs` 的 `with_slot`/`measure_in_slot` 用例覆盖（不需要二进制），剩下的窗口逻辑没覆盖 | E | 中 |
+| TD-15 | **`rotate → measure → restore` 只合并了还原那半**（2026-10-22 评审）：三处降级路径的"还原并重试一次"合成为 `egress_rotation::restore_egress`（顺带补上解锁降级缺的那次重试——原先一次 PUT 失败就把用户留在被测节点上）。「切过去」那半仍三份各写：批量路径的 `original_now` 是整批级、单点路径要先"找出包含该节点的 selector 组"，合进一个函数要把进度事件与取消语义一起搬进去，收益不抵风险 | E/B | 低 |
+| TD-16 | **测试模块命名只统一了本轮造出的那一处**（2026-10-22 评审）：`speedtest/plane.rs` 原有 `live_evidence`/`slot_smoke`/`reaper_smoke` 三个自造名字，已收敛成 `tests` + `live`。约定写进 CONTRIBUTING（默认可跑→`mod tests`，需真内核→`mod live`），但 `throughput.rs`、`commands/singbox_update.rs`、`probe/scheduler.rs` 的实机用例仍混在 `mod tests` 里——搬动是纯机械 churn，且 `#[ignore]` 标记本身已经能被 `npm run test:live` 全量捞到 | I | 低 |
+| TD-17 | **Rust 侧一条既存 unused import 告警**（`system/sysproxy.rs:1009` 的 `parse_autoproxy_state`）：非本轮引入，但 CI 现在跑 `cargo test --workspace`，日志里会稳定出现。清它需要确认那个测试模块确实不引用 | I | 低 |
 
 ---
 
