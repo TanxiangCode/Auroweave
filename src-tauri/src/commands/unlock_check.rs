@@ -19,9 +19,10 @@
 /// 降级路径所有节点共用**用户当前出口 IP**，45/min 会变成硬瓶颈。429 时单发换
 /// freeipapi 容错。
 ///
-/// 整批期间挂起自动切换与健康守卫（`set_probe_suspended`）：降级路径要临时改
-/// 用户真实出口，主路径的解锁流量又会抬高同进程其他节点的延迟样本，而
-/// `best_of` 据此切换出口是不可逆动作。
+/// 挂起分两级（见 `probe::selector::Suspend`）：主路径只挡自动优选切换——
+/// 用户出口没变，但解锁流量会抬高同进程其他节点的延迟样本，而 `best_of` 据此
+/// 切换出口是不可逆动作；一旦进入 selector 轮换降级则升级为连健康守卫一起挡
+/// （临时改了指向，守卫测的不再是用户真实路径）。主路径期间**故障转移照常工作**。
 use crate::core::clash_api::ClashApiClient;
 use crate::core::egress_rotation::rotation_lock;
 use crate::probe::scheduler::{ProbePlane, ProbeScheduler};
@@ -118,6 +119,13 @@ impl UnlockCheckScheduler {
             // 无调度器（探测管线未建）：空映射平面，全部节点自然落到 selector 降级
             None => (crate::probe::scheduler::ProbePlane::default(), false),
         };
+        // 主路径只挡切换（守卫继续工作）；句柄 drop 即解除，早退/panic 都不漏放
+        let switching_suspend = match &scheduler {
+            Some(sch) => sch
+                .acquire_suspend(crate::probe::selector::Suspend::Switching)
+                .await,
+            None => crate::probe::scheduler::SuspendHandle::unheld(),
+        };
         drop(scheduler);
 
         tokio::spawn(async move {
@@ -127,17 +135,13 @@ impl UnlockCheckScheduler {
 
             // 整批挂起自动切换与健康守卫，收尾时恢复（单一入口单一出口，
             // 主路径 / 降级路径 / 取消 / 空批全部覆盖）。两个理由：
-            //
-            // 1. 降级路径会临时切用户真实出口，期间自动优选可能把正在测的节点
-            //    切走，守卫还会对临时选中的坏节点触发伪故障转移（吞吐批早已这么
-            //    做；解锁轮换路径此前漏调，是缺陷）。
-            // 2. 主路径的解锁流量灌在探测面进程里，会抬高**同进程其他节点**的
-            //    延迟样本（抢的是这个 sing-box 的 CPU 与事件循环，不限于同节点），
-            //    而 best_of 据此切换用户出口——那是不可逆动作。守卫本身走主实例、
-            //    不受平面噪声影响，但挂起标志是 selector 级、二者共用。
-            //
-            // 代价：解锁批期间（389 节点 / 并发 8 ≈ 2-3 分钟）没有自动故障转移。
-            crate::commands::speedtest::set_probe_suspended(&app, true).await;
+            // 挂起两级：主路径由 run_batch 的 `switching_suspend`（只挡自动优选）
+            // 负责，健康守卫继续工作——它测主实例真实路径，对平面噪声本就免疫，
+            // 停摆它等于让故障转移消失 2-3 分钟。只有 selector 轮换降级才升级为
+            // 连守卫一起挡（见 `run_selector_loop` 自己持有的 Full 句柄）。
+            // 为什么主路径仍需挡切换：解锁流量灌在探测面进程里，会抬高**同进程
+            // 其他节点**的延迟样本（抢的是这个 sing-box 的 CPU 与事件循环，不限于
+            // 同节点），而 best_of 据此切换用户出口是不可逆动作。
 
             if plane_ready && total > 0 {
                 let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
@@ -226,7 +230,7 @@ impl UnlockCheckScheduler {
                 }
             }
 
-            crate::commands::speedtest::set_probe_suspended(&app, false).await;
+            drop(switching_suspend);
             finish_batch(&app, persist_batch, total, cancelled).await;
         });
     }
@@ -258,6 +262,23 @@ fn failed_result(tag: &str, services: &[UnlockService]) -> UnlockCheckResult {
         proxy_flag: None,
         isp: None,
         tested_at: chrono::Utc::now().timestamp_millis(),
+    }
+}
+
+/// selector 轮换降级期间的 Full 挂起句柄
+///
+/// 轮换改的是**用户真实出口**，所以必须连健康守卫一起挡：守卫每秒测一次当前
+/// 选择，对它刚被临时选中的坏节点测失败会触发伪故障转移。主路径不需要这一级
+/// （见 run_batch 的 Switching 句柄）。
+async fn full_suspend_for_rotation(
+    app: &tauri::AppHandle,
+) -> crate::probe::scheduler::SuspendHandle {
+    let sch = app
+        .try_state::<std::sync::Arc<crate::probe::scheduler::ProbeScheduler>>()
+        .map(|s| s.inner().clone());
+    match sch {
+        Some(s) => s.acquire_suspend(crate::probe::selector::Suspend::Full).await,
+        None => crate::probe::scheduler::SuspendHandle::unheld(),
     }
 }
 
@@ -319,6 +340,8 @@ async fn run_selector_loop(
     persist_batch: &mut Vec<UnlockCheckResult>,
 ) -> bool {
     let _rotation = rotation_lock().lock().await;
+    // 轮换改用户真实出口 → 连守卫一起挡（句柄 drop 即解除）
+    let _full_suspend = full_suspend_for_rotation(app).await;
     let original_now: Option<String> = clash_client
         .get_proxies()
         .await
@@ -514,6 +537,9 @@ async fn check_single_via_selector(
     params: &UnlockCheckParams,
 ) -> Result<ApiResponse<UnlockCheckResult>, AppError> {
     let _rotation = rotation_lock().lock().await;
+    // 同 run_selector_loop：轮换期间连守卫一起挡。此处此前完全没有挂起——
+    // 守卫会在被测节点上触发伪故障转移、选点器也会把被测节点切走。
+    let _full_suspend = full_suspend_for_rotation(app_handle).await;
     let clash_client = ClashApiClient::default();
     let mixed_port = crate::speedtest::get_mixed_port(app_handle);
 

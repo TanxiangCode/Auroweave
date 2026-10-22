@@ -18,6 +18,26 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OnceCell, RwLock};
 
+/// 分级挂起的持有句柄（选点器可能尚未挂载，故内部是可选的）
+#[must_use = "句柄一 drop 就解除挂起，立刻丢弃等于没有挂起"]
+pub struct SuspendHandle {
+    inner: Option<super::selector::SuspendGuard>,
+}
+
+impl SuspendHandle {
+    fn held(g: super::selector::SuspendGuard) -> Self {
+        Self { inner: Some(g) }
+    }
+    fn none() -> Self {
+        Self { inner: None }
+    }
+
+    /// 空句柄：不挂起任何东西，drop 无副作用（选点器未挂载时使用）
+    pub fn unheld() -> Self {
+        Self { inner: None }
+    }
+}
+
 /// 探测结果分类
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ProbeOutcome {
@@ -383,6 +403,19 @@ impl ProbeScheduler {
     pub async fn set_suspended(&self, on: bool) {
         if let Some(sel) = self.selector.lock().await.clone() {
             sel.set_suspended(on);
+        }
+    }
+
+    /// 分级挂起，句柄 drop 即解除（批量解锁期间只挡切换、不挡守卫）
+    ///
+    /// 选点器尚未挂载时返回一个空句柄——不挂起任何东西，drop 无副作用。
+    pub async fn acquire_suspend(
+        &self,
+        level: super::selector::Suspend,
+    ) -> SuspendHandle {
+        match self.selector.lock().await.clone() {
+            Some(sel) => SuspendHandle::held(sel.acquire_suspend(level)),
+            None => SuspendHandle::none(),
         }
     }
 

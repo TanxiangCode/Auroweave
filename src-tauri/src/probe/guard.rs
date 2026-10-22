@@ -344,9 +344,15 @@ impl ActiveHealthGuard {
     /// 流程：解析用户**真实生效出口**（root 组 → 组链 → 叶子）→ 经主实例
     /// 实测该叶子 → 双判据（连续失败 or 窗口失败率）→ 路径感知故障转移。
     pub async fn run_once(&self) -> GuardOutcome {
-        // 批量测速 selector 轮换期间挂起：轮换中的临时选择不代表用户真实出口，
-        // 对它做健康检查会把坏节点记进表、甚至触发伪故障转移
-        if self.selector.is_suspended() {
+        // selector 被**临时改指向别的节点**时才挂起（Suspend::Full）：轮换中的
+        // 临时选择不代表用户真实出口，对它做健康检查会把坏节点记进表、甚至
+        // 触发伪故障转移。
+        //
+        // 只看 Full 而不是看「有任何挂起」（Suspend::Switching），是因为
+        // Switching 用于「用户出口没变、只是独立测试内核的测量流量会污染选点
+        // 输入」的场景（批量解锁/测速）。守卫走主实例实测真实路径，对那种噪声
+        // 本就免疫，停摆它反而会让用户在这几分钟里失去故障转移。
+        if self.selector.is_guard_suspended() {
             return GuardOutcome::Skipped;
         }
         // 1. 问内核：用户流量此刻真正经过哪个节点
