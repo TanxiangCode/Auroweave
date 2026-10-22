@@ -2,6 +2,13 @@
 
 > 状态：✅ 已完成（2026-09-07，N-1~N-5 全部交付；实测含 dns.servers 修正） | 优先级：🔴 高（体验级架构改造） | 前置：解锁检测 v1/v2（已交付，selector 轮换版）
 >
+> ⚠️ **部分模型已被 [plan-R2](plan-R2-dual-plane-test-architecture.md) 取代（2026-10-21）**：
+> 本文的 `TEST_CORE_GLOBAL_LOCK`、42040 单节点端口段、「按 `TEST_CORE_BATCH_SIZE` 分批
+> 拉短命实例」已全部删除；解锁与延迟改走常驻探测面（轻平面），吞吐改走常驻重平面。
+> **仍然有效**：`build_test_config` 的 N 入站/N 出站/inbound 规则钉死路由、按段分文件
+> 的 `config_test_{base}.json`、端口预检与漂移机制、游离内核 reaper 与存活 pid 登记表。
+> 本文保留作该路由设计的原始出处，不再更新。
+>
 > 拟定日期：2026-09-07 | 预估工作量：1.5-2 天
 
 ---

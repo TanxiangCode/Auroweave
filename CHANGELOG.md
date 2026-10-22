@@ -214,6 +214,120 @@
   build:install 不拷贝」）。现按构建起始时间甄别产物新旧，只要本次构建已
   产出可安装产物即告警继续；仅有上次残留时照旧报错
 
+### Changed（测量架构 · 双平面）
+
+- **六条测试链路收编为两个平面，「批量测速挡住宿主功能」的 20-40 分钟排队消失**
+  （`speedtest::plane`、`probe::scheduler`、`commands/unlock_check`，
+  详见 plans/plan-R2-dual-plane-test-architecture.md）：吞吐是带宽密集、必须独占
+  进程串行跑；延迟与解锁是连接密集（每服务一次跟随重定向的 HTTPS GET + 一次
+  ip-api），与后台探测同属常驻探测面职责。吞吐独占**重平面**（41040 段、常驻、
+  空闲 300s 自动回收、按 tag 查专属端口），延迟与解锁走**轻平面**（40040 段）。
+  实测验收（`tests/dual_plane_acceptance.rs`）：重平面时隙被一次 5 秒吞吐测量
+  占用期间，轻平面延迟 Success(2050ms) 与解锁检测在 5.91s 内完成，**此时吞吐
+  仍在运行**；两平面端口实测不重叠（轻 40050..40051 / 重 41040..41041）。
+  吞吐下载数值只打印不断言——某节点机房 IP 能否从测速源下载到东西是环境属性
+  （实测一节点延迟 217ms 可达而下载为 0），非零吞吐另有专测覆盖
+- **删除 `TEST_CORE_GLOBAL_LOCK` 及三个 `acquire_global_lock*` 辅助函数**
+  （`core/test_core.rs`）：锁的本意只是防并发 spawn 抢同一片端口（临界区应为
+  spawn/stop，最长 3s），但三个批量调度器都把它扩成整批生命周期，
+  于是「3 秒临界区」被放大成「节点数 × 单节点耗时」。吞吐是**唯一**残留的
+  重段住户，锁失去意义。删锁后的端口安全改由四条不变量共同保证：段漂移天花板
+  不越界、每段仅一个管理器实例（`lifecycle_lock` 串行 spawn/stop）、pid 在
+  就绪等待**之前**登记、订阅参数变更进指纹
+- **42040 单节点端口段退役、`single_node_port_base()` 删除**：单点吞吐的
+  「躲开批量实例」职责已由共用常驻实例承担。吞吐段上方不再有本应用住户，
+  漂移天花板改为端口空间末端；探测面仍封顶在 41040
+- **吞吐串行改为「按并发块获取/释放时隙」**：批量每测完 `concurrency` 个节点
+  即放手，后来的单点测速最多等一个块而非整批。刻意不按节点取放——那会把用户
+  显式设置的 `speedtest_test_concurrency` 2-4 路并发静默降级成串行
+- **延迟测量统一为一种口径**（`probe::scheduler::measure_latency`）：此前后台
+  探测走单次冷连接 GET、手动批走「预热 + 第二次 RTT」、ClashAPI 又是内核侧
+  第三种，三者是不可比较的测量。合并后 in-flight 合流才第一次真正生效
+  （实测 8 个并发请求 → 底层恰好 2 个 HTTP 请求 = 1 次测量），UI 显示的延迟
+  排名与选点器使用的排名首次成为同一个排名。合流窗口只覆盖测量期间，
+  **不是缓存**——第二次点击照旧重新测量，有专测钉住
+
+### Fixed（测量架构）
+
+- **修复探测面把 502 死节点记成健康延迟，并喂进自动优选候选池**
+  （`probe::scheduler::classify_status`）：`probe_one` 沿用「只判能否拿到响应、
+  不比对状态码」，其理由针对的是 3xx 重定向，推广到一律不判就把 5xx 整类
+  网关级失败一并放过——而 502 正是 sing-box mixed 入站**建不起出站会话**时的
+  应答，本地到节点这一跳根本没通。实测 120 节点抽样里 12 个（10%）稳定返回
+  502，却被记 `record_success` 并报出 126~5413ms 延迟，`best_of` 据此可能把
+  用户出口切到对任何 HTTP 请求都回 502 的节点上。现判据为**只把 5xx 当失败**
+  （归类 `Unreachable`，快速退避、不立即重试），2xx/3xx/4xx 仍算可达
+  （4xx 说明请求确实送到了源站）。预热就 5xx 时不再测第二次。
+  详见 docs/rootcause-probe-502-counted-healthy-2026-10-21.md
+- **修复端口段漂移后跨段抢占**（`core/test_core.rs::segment_ceiling`）：原实现
+  只有探测面有上界保护，吞吐段步长 1000 使候选基址 41040 → **42040** 正好压
+  在单节点段上，此前只有全局锁在挡这个碰撞。步长统一为 `max(480, count)`
+  使候选段按本批宽度排布、天然不重叠
+- **修复启动窗口内的测试内核误杀**：`register_live_pid` 原先在最长 3s 的就绪
+  等待**之后**才执行，这期间另一段的 spawn 会按 `config_test_` 前缀回收游离
+  内核，把**正在启动**的实例当成上个应用留下的孤儿杀掉。2026-10-17 的误杀
+  事故修的是稳态（已就绪的常驻内核），没修启动窗口；而探测面自愈调用
+  `ensure_running` 时不持全局锁，与批量测速并发即触发
+  （正面回答了 docs/code-review-inquiry-2026-10-17.md:68 提出的问题）
+- **修复订阅原地改参数时探测面继续测旧服务器**（`node_fingerprint`）：指纹只
+  算 tag，订阅商改了服务器地址/端口/密码而 tag 不变时探测面不重启，继续用旧
+  `raw_json` 快照。此前只影响后台探测；用户手动延迟/解锁搬上这个平面之后，
+  数字会来自一个已不存在的服务器。旧注释把这种情况推给「刷新路径显式 stop
+  的职责」，但 `refresh` 从未 stop
+- **修复 `PROBE_PLANE_MAX_NODES` 跨段多算一倍**（2000 → 1000）：容量按
+  `SINGLE_NODE_PORT_BASE - PROBE_PLANE_PORT_BASE` 计算，跨过吞吐段多算一倍，
+  1000+ 节点的订阅会通过 `refresh` 容量校验却让探测面静默占住吞吐段端口
+- **修复单点解锁/测速的 selector 降级失败后不回滚用户出口**
+  （`commands/unlock_check`）：原先对检测结果用 `?` 直接上抛，`restored` 随
+  作用域析构，**用户被留在被测节点上**。吞吐单点路径早有处理，解锁漏了
+- **修复解锁降级轮换期间不挂起自动切换与守卫**（`commands/unlock_check`）：
+  `run_selector_loop` 与单点轮换路径原先一次都没调 `set_probe_suspended`
+  （吞吐路径有调）——轮换会临时改用户真实出口，这期间守卫对临时选中的坏节点
+  测失败会触发伪故障转移，选点器也会把正在测的节点切走导致结果张冠李戴。
+  现整批挂起并新增 `rotation_lock` 单许可，保证吞吐降级与解锁降级这两个
+  都会改用户出口的轮换永不重叠
+- **修复重平面空闲巡检在启动期 panic**（`lib.rs`）：`spawn_idle_reaper()` 内部
+  是 `tokio::spawn`，原先挂在 `tauri::Builder::build()` 之前，那时 tauri 的
+  async 运行时尚未建立。表现为应用启动即崩，而 `cargo check` 与 `--lib` 测试
+  都不会执行到这段代码
+
+### Removed（设置项）
+
+- **退役 4 个延迟测量设置**：`latency_unified_delay`、`latency_test_url`、
+  `latency_test_timeout_ms`、`latency_test_concurrency`。单一口径要求 URL /
+  超时 / 并发都必须是平面级参数——只要手动批能自带这三项，它与后台探测就仍是
+  两种测量，合流照样命中不了。三条支撑判断：① 探测 URL 并未失去入口，
+  `group_configs["auto"].url` 一直喂 `ProbeConfig.url`，而面板那一项的副标题
+  声称「与探测面健康检测的探测端点」其实一直是错的（它只作用于手动批）；
+  ② 超时默认 5000 与探测面按实测调优的 8000 冲突，本轮 120 节点实测
+  p90=3461ms / max=6749ms，保留 5000 这个旋钮等于保留一个把两成健康节点
+  测死的入口；③ 并发默认 20 若接进平面会把后台既有 64 降级、全量扫描慢 3 倍。
+  保留 `latency_persistent_reuse` 并升级为平面级开关（同时作用于后台探测与
+  手动批）。`AppSettings` 未标 `deny_unknown_fields`，存量 settings.json 里的
+  这些键被静默忽略，有钉子测试钉住
+- **删除随之失效的旧实现**：整条 ClashAPI 延迟批路径、`run_unified_latency_test`、
+  `measure_unified_probe_delay`、`is_transient_delay_error`、
+  `migrated_unified_delay_v1` 迁移块、`ClashApiClient::get_node_delay` 与
+  `DelayTestError::to_app_error`
+
+### Added（可观测性）
+
+- **解锁徽章 tooltip 增「检测于 X 前」**（`utils/format::formatTimeAgo`）：
+  G/C/O 三枚胶囊的颜色本身不带时间信息，用户无法区分 5 分钟前与 3 周前的
+  检测结果。>30 天改给绝对日期（「50 天前」仍让人以为在近期）；未来时间戳
+  与非法值返回空串由调用方省略，绝不输出「-3 分钟前」这类看起来像数据的垃圾
+
+### Fixed（测试与文档）
+
+- **修好 `src-tauri/tests/probe_plane_live.rs` 的既存编译失败**：该文件在本次
+  改动之前就无法编译（`HealthGuardConfig` 已有 `root_group`/`window_*` 四个
+  字段而构造处未给；且调用了不存在的 `AutoSelector::current_selection`），
+  因此 `cargo test` 全目标一直是红的、只能跑 `--lib`——也正因从未被执行，
+  它的腐坏无人察觉。修后 3 条实机用例全部真跑通：357 节点常驻探测面
+  179ms 就绪、节点集未变时重复 refresh 10.4ms 零重启、357/357 端口可连、
+  守卫 DEAD→GOOD 故障转移 223ms 且向内核核对已切换
+
+
 ## [0.9.4] — 2026-10-20
 
 > **修复节点域名解析分裂导致的全局断网**：机场节点域名只被运营商递归收录、
