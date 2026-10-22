@@ -1120,4 +1120,79 @@ mod tests {
         drop(held);
         assert!(port_conflict(port, 1).is_none(), "释放后应立即可用");
     }
+
+    /// 游离清理必须跳过**在册 pid**——这是启动窗口误杀（TD-06）的判据
+    ///
+    /// 2026-10-17 事故：探测面自愈与批量测速并发时，一方的 `spawn()` 开头的
+    /// 游离清理把另一方**正在启动**（pid 尚未登记）的实例当孤儿杀掉。修法是把
+    /// 登记挪到就绪等待之前，但拿真实内核验证会杀掉本机正在运行的应用实例。
+    ///
+    /// 这里改用假进程：`exec -a` 把 argv[0] 伪装成含 `sing-box` 与
+    /// `<配置目录>/config_test_<唯一标记>` 的命令行，于是 `pgrep -f sing-box`
+    /// 与 `cmd_match` 两级判据全程为真，而被杀对象只是我们自己造的进程。
+    /// 标记带唯一后缀，真实测试内核（命令行是 `config_test_<端口>.json`）
+    /// 永远不命中，不会被误伤。
+    ///
+    /// 正对照（未登记 → 确实被杀）先行：若标记根本匹配不上，用例会空跑通过。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn foreign_core_reaper_spares_registered_pids_only() {
+        use std::time::Duration;
+
+        let prefix = format!("{}/config_test_", crate::get_config_dir().to_string_lossy());
+        let uniq = std::process::id();
+
+        // 假内核：sleep 300 伪装成引用测试配置的内核进程
+        async fn spawn_fake(prefix: &str, tag: &str) -> tokio::process::Child {
+            let argv0 = format!("sing-box-{}{}", prefix, tag);
+            let child = tokio::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!("exec -a '{}' /bin/sleep 300", argv0))
+                .spawn()
+                .expect("假内核拉起失败");
+            // argv[0] 改写后 pgrep 需要一点时间才看得到
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            child
+        }
+
+        // ---- 正对照：未登记 → 被清理 ----
+        let mut doomed = spawn_fake(&prefix, &format!("DOOMED-{}", uniq)).await;
+        let n = crate::core::sidecar::reap_foreign_cores(
+            &format!("{}DOOMED-{}", prefix, uniq),
+            None,
+        )
+        .await;
+        assert_eq!(n, 1, "未登记且命令行命中假标记的进程必须被清理，否则本用例什么都没验证");
+        tokio::time::timeout(Duration::from_secs(4), doomed.wait())
+            .await
+            .expect("正对照：进程应已被终止")
+            .expect("等待子进程退出失败");
+
+        // ---- 反例：已登记 → 跳过（等同启动窗口内那个还没走完就绪等待的实例）----
+        let mut spared = spawn_fake(&prefix, &format!("SPARED-{}", uniq)).await;
+        let spared_pid = spared.id().expect("假内核应有 pid");
+        // 走真实入口：模拟 spawn() 里「pid 登记早于就绪等待」这一步
+        register_live_pid(Some(spared_pid));
+        assert!(is_live_managed_pid(spared_pid), "登记后应被识别为本进程在册内核");
+
+        let n = crate::core::sidecar::reap_foreign_cores(
+            &format!("{}SPARED-{}", prefix, uniq),
+            None,
+        )
+        .await;
+        assert_eq!(n, 0, "在册 pid 不得被游离清理杀掉");
+        // 再确认它真的还活着（不是只数了返回值）
+        let alive = tokio::process::Command::new("kill")
+            .args(["-0", &spared_pid.to_string()])
+            .output()
+            .await
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        assert!(alive, "被跳过的进程应仍在运行");
+
+        // 收尾：注销并亲自终止，不给本机留孤儿
+        unregister_live_pid(Some(spared_pid));
+        assert!(!is_live_managed_pid(spared_pid), "注销后不应再被识别为在册");
+        let _ = spared.kill().await;
+    }
 }

@@ -375,6 +375,11 @@ pub async fn speedtest_run_single(
     // 旧路径每次单点测速都要拉一个 test-core、持全局锁、错开 +1000 端口段——
     // 用户点一下可能要先等批量测速让锁（最长 20-40 分钟）。现在实例常驻，取
     // 端口即测；互斥只占一个时隙，排队上限是一个并发块的测速时间。
+    //
+    // 单点也装**全池**（不是只装被测那一个）：实例常驻且与批量共用同一份端口
+    // 映射，改成按需小子集只会让单点↔批量交替时指纹反复变化、每次重启。实测
+    // 355 节点池冷启动：装全池 148~176ms、装 1 节点 123~236ms——耗时由就绪探测
+    // 轮询主导，与入站数量无关，改了不省时间（TD-10 取证 2026-10-22）。
     let plane: Arc<ThroughputPlane> = app_handle
         .state::<Arc<ThroughputPlane>>()
         .inner()
@@ -394,17 +399,17 @@ pub async fn speedtest_run_single(
         {
             if let Some((port, _epoch)) = plane.resolve(&node_tag).await {
                 // 单点用 5 秒探测时长（批量 3 秒）：单点更看重读数稳定而非总耗时
-                let result = {
-                    let _slot = plane.acquire().await;
-                    run_single_throughput_test_with_url(
-                        &node_tag,
-                        5,
-                        port,
-                        &test_url,
-                        parallel_updown,
-                    )
-                    .await
-                };
+                let result = plane
+                    .with_slot(|| {
+                        run_single_throughput_test_with_url(
+                            &node_tag,
+                            5,
+                            port,
+                            &test_url,
+                            parallel_updown,
+                        )
+                    })
+                    .await;
                 match result {
                     Ok(res) => {
                         crate::core::stats_db::add_speedtest_record(
@@ -459,10 +464,13 @@ pub async fn speedtest_run_single(
         }
     }
 
-    let result = {
-        let _slot = plane.acquire().await;
-        run_single_throughput_test_with_url(&node_tag, 5, mixed_port, &test_url, parallel_updown).await
-    };
+    // 降级测的是用户真实出口，同样必须占重平面时隙（经 with_slot，漏一行
+    // 编译器不会报）；批量测速在飞时这里就排队。
+    let result = plane
+        .with_slot(|| {
+            run_single_throughput_test_with_url(&node_tag, 5, mixed_port, &test_url, parallel_updown)
+        })
+        .await;
 
     // 持久化单节点测速历史
     if let Ok(ref res) = result {

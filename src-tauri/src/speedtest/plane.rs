@@ -121,10 +121,24 @@ impl ThroughputPlane {
     /// 取得一个测量时隙：持重测量互斥 + 刷新活跃时刻
     ///
     /// 调用方按「并发块」持有它（见模块头），块内节点测完立即 drop。
+    /// 单点测量请走 `with_slot`，别手搓 `acquire()`——漏掉那一行就等于两份重流量
+    /// 同时压出口，且只有真测速才会暴露（数字一起失真），编译器管不了。
     pub async fn acquire(&self) -> TimeSlot<'_> {
         let guard = self.busy.lock().await;
         self.touch();
         TimeSlot { _guard: guard }
+    }
+
+    /// 在持有时隙期间跑完一次重流量测量
+    ///
+    /// `task` 是返回 future 的闭包（不是 async 闭包），因此 `acquire()` 一定先
+    /// 完成才轮到测量开始——时隙与测量之间没有可被插队的空档。
+    pub async fn with_slot<T, F: std::future::Future<Output = T>>(
+        &self,
+        task: impl FnOnce() -> F,
+    ) -> T {
+        let _slot = self.acquire().await;
+        task().await
     }
 
     fn touch(&self) {
@@ -220,8 +234,7 @@ mod live_evidence {
         plane
             .ensure_ready(&targets, 0)
             .await
-            .expect("重平面拉起失败");
-        println!(
+            .expect("重平面拉起失败");        println!(
             "\n重平面就绪：{} 节点 / 全池 {} 节点",
             targets.len(),
             all.len()
@@ -323,6 +336,76 @@ mod live_evidence {
             !plane.teardown_if_idle().await,
             "从未拉起的平面不该被判为空闲回收"
         );
+    }
+}
+
+#[cfg(test)]
+mod slot_smoke {
+    use super::*;
+
+    /// 两次测量不得重叠：第二个 `with_slot` 必须排队到第一个结束
+    ///
+    /// 这条取代原先只能在 `#[ignore]` 实机用例里顺带验证的排队（那需要真二进制
+    /// 与订阅）。这里量的是「时隙」本身，与测的是什么无关，所以能在 CI 跑到。
+    #[tokio::test]
+    async fn with_slot_does_not_let_two_measurements_overlap() {
+        let plane = Arc::new(ThroughputPlane::new());
+        let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let a_plane = plane.clone();
+        let a_log = log.clone();
+        let a = tokio::spawn(async move {
+            a_plane
+                .with_slot(|| {
+                    let log = a_log.clone();
+                    async move {
+                        log.lock().unwrap().push("a:start");
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        log.lock().unwrap().push("a:end");
+                    }
+                })
+                .await;
+        });
+
+        // 等 a 真的进入时隙再放 b 进来：否则两个任务可能纯顺序跑，
+        // 测不出「排队」而误判为通过
+        let mut entered = false;
+        for _ in 0..100 {
+            if log.lock().unwrap().contains(&"a:start") {
+                entered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(entered, "第一个测量没进入时隙，本用例没有验证到排队");
+
+        let b_plane = plane.clone();
+        let b_log = log.clone();
+        let b = tokio::spawn(async move {
+            b_plane
+                .with_slot(|| async move {
+                    b_log.lock().unwrap().push("b:start");
+                })
+                .await;
+        });
+
+        a.await.unwrap();
+        b.await.unwrap();
+        assert_eq!(
+            log.lock().unwrap().as_slice(),
+            &["a:start", "a:end", "b:start"],
+            "b 必须在 a 释放时隙之后才开始"
+        );
+    }
+
+    /// 时隙持有期间活跃时刻已刷新：巡检不得在测量中途把平面关掉
+    #[tokio::test]
+    async fn acquiring_a_slot_marks_the_plane_active() {
+        let plane = Arc::new(ThroughputPlane::new());
+        assert!(!plane.idle_beyond(), "从未使用过的平面不该被判闲置");
+        let slot = plane.acquire().await;
+        drop(slot);
+        assert!(!plane.idle_beyond());
     }
 }
 

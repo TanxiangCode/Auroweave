@@ -21,6 +21,8 @@ use tokio::sync::{Mutex, OnceCell, RwLock};
 /// 分级挂起的持有句柄（选点器可能尚未挂载，故内部是可选的）
 #[must_use = "句柄一 drop 就解除挂起，立刻丢弃等于没有挂起"]
 pub struct SuspendHandle {
+    /// 只写不读：它的存在就是为了 drop 时解除挂起
+    #[allow(dead_code)]
     inner: Option<super::selector::SuspendGuard>,
 }
 
@@ -321,6 +323,49 @@ fn build_probe_client(port: u16, timeout: Duration) -> Option<reqwest::Client> {
         .ok()
 }
 
+/// 自愈重启的失败冷却门
+///
+/// `ensure_running` 的失败路径最长 3s+，而调度 tick 与用户手动批会并发进来，
+/// 全部堆在 `lifecycle_lock` 上各等一次超时。冷却期内的重试直接返回。
+///
+/// 冷却时长做成字段而非 `const`：单测要用毫秒级把这段时间真的走完，否则
+/// 「冷却中拒绝、冷却完放行」在测试里无法区分。
+#[derive(Clone)]
+struct HealGate {
+    last_failure: Arc<Mutex<Option<Instant>>>,
+    cooldown: Duration,
+}
+
+impl HealGate {
+    fn new() -> Self {
+        Self {
+            last_failure: Arc::new(Mutex::new(None)),
+            cooldown: Duration::from_secs(1),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_cooldown(cooldown: Duration) -> Self {
+        Self { last_failure: Arc::new(Mutex::new(None)), cooldown }
+    }
+
+    /// 冷却中 = true，调用方本轮放弃重启
+    async fn is_cooling(&self) -> bool {
+        match *self.last_failure.lock().await {
+            Some(at) => at.elapsed() < self.cooldown,
+            None => false,
+        }
+    }
+
+    async fn record_failure(&self) {
+        *self.last_failure.lock().await = Some(Instant::now());
+    }
+
+    async fn record_success(&self) {
+        *self.last_failure.lock().await = None;
+    }
+}
+
 /// 探测调度器
 pub struct ProbeScheduler {
     config: RwLock<ProbeConfig>,
@@ -330,9 +375,8 @@ pub struct ProbeScheduler {
     core: Arc<TestCoreManager>,
     /// 端口映射 + in-flight 合流（手动批与后台探测共用）
     plane: ProbePlane,
-    /// 上次自愈重启失败时刻：冷却期内的重试直接返回，避免 N 个并发调用者
-    /// （调度 tick + 手动批）在 `lifecycle_lock` 上排队各等一次 3s 超时
-    last_heal_failure: Mutex<Option<Instant>>,
+    /// 自愈重启的失败冷却门（见 `HealGate`）
+    heal_gate: HealGate,
     /// 最近一次 refresh 的节点集（自愈重启时重建常驻内核用）
     last_nodes: Arc<RwLock<Option<Vec<ParsedOutbound>>>>,
     /// 选点器：`auto` 改 selector 后的决策方（可为空——内核不可用时跳过）
@@ -354,7 +398,7 @@ impl ProbeScheduler {
             table: Arc::new(RwLock::new(ProbeTable::new())),
             core: Arc::new(TestCoreManager::new()),
             plane: ProbePlane::with_concurrency(concurrency),
-            last_heal_failure: Mutex::new(None),
+            heal_gate: HealGate::new(),
             last_nodes: Arc::new(RwLock::new(None)),
             selector: Arc::new(tokio::sync::Mutex::new(None)),
             prev_pinned: tokio::sync::Mutex::new(None),
@@ -603,25 +647,21 @@ impl ProbeScheduler {
     /// PROBE_PLANE_PORT_BASE 不同时必须按同序重建映射，否则测量打到漂移前的
     /// 死端口（端口缺失 → 手动失败 → 候选池枯竭）。
     ///
-    /// 失败冷却：`ensure_running` 失败路径最长 3s+，而调度 tick 与手动批会并发
-    /// 进来，全部堆在 `lifecycle_lock` 上各等一次超时。冷却期内的重试直接返回。
+    /// 失败冷却：见 `HealGate`。
     pub async fn ensure_plane(&self) -> Result<u16, crate::error::AppError> {
-        const HEAL_COOLDOWN: Duration = Duration::from_secs(1);
         let Some(nodes) = self.last_nodes.read().await.clone() else {
             return Err(crate::error::AppError::Validation(
                 "探测面尚未就绪（无订阅节点快照）".to_string(),
             ));
         };
-        if let Some(at) = *self.last_heal_failure.lock().await {
-            if at.elapsed() < HEAL_COOLDOWN {
-                return Err(crate::error::AppError::Sidecar(
-                    "探测面上次拉起失败，冷却中".to_string(),
-                ));
-            }
+        if self.heal_gate.is_cooling().await {
+            return Err(crate::error::AppError::Sidecar(
+                "探测面上次拉起失败，冷却中".to_string(),
+            ));
         }
         match self.core.ensure_running(&nodes, PROBE_PLANE_PORT_BASE).await {
             Ok(base) => {
-                *self.last_heal_failure.lock().await = None;
+                self.heal_gate.record_success().await;
                 // 首节点端口与实际基址不符（漂移或映射缺失）→ 按同序重建
                 if self.plane.ports.rebuild_if_drifted(&nodes, base).await {
                     log::warn!(
@@ -633,7 +673,7 @@ impl ProbeScheduler {
                 Ok(base)
             }
             Err(e) => {
-                *self.last_heal_failure.lock().await = Some(Instant::now());
+                self.heal_gate.record_failure().await;
                 log::warn!("[probe] 常驻内核自愈重启失败（本轮探测照旧，下轮重试）: {}", e);
                 Err(e)
             }
@@ -1256,5 +1296,47 @@ mod tests {
         plane.set_ports(HashMap::new()).await;
         assert_eq!(plane.epoch(), 3);
         assert_eq!(plane.resolve_port("A").await, None);
+    }
+
+    /// 冷却期内拒绝重启、冷却期满放行（TD-07）
+    ///
+    /// 真实失败分支本身在单测里走不到：`TestCoreManager::ensure_running` 一进来
+    /// 就按生产标记做游离清理，测试进程会杀掉**正在运行的应用**的测试内核。
+    /// 因此这里验的是从 `ensure_plane` 里抽出来的门——判据与调用点一致。
+    #[tokio::test]
+    async fn heal_gate_blocks_within_cooldown_then_releases() {
+        let gate = HealGate::with_cooldown(Duration::from_millis(120));
+        assert!(!gate.is_cooling().await, "从未失败不该冷却");
+        gate.record_failure().await;
+        assert!(gate.is_cooling().await, "刚失败应拒绝再次重启");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!gate.is_cooling().await, "冷却期满必须放行，否则平面永久自愈不了");
+    }
+
+    /// 重启成功要立刻清掉冷却：不能让下一次真死亡也被挡 1s
+    #[tokio::test]
+    async fn heal_gate_success_clears_the_cooldown() {
+        let gate = HealGate::with_cooldown(Duration::from_secs(60));
+        gate.record_failure().await;
+        assert!(gate.is_cooling().await);
+        gate.record_success().await;
+        assert!(!gate.is_cooling().await, "成功后仍冷却会把可用平面挡在门外");
+    }
+
+    /// 并发失败只记录最近一次，不会把门永久卡住
+    #[tokio::test]
+    async fn heal_gate_concurrent_failures_still_expire() {
+        let gate = HealGate::with_cooldown(Duration::from_millis(80));
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let g = gate.clone();
+            tasks.push(tokio::spawn(async move { g.record_failure().await }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert!(gate.is_cooling().await);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!gate.is_cooling().await, "重复失败不得累积成永久冷却");
     }
 }
