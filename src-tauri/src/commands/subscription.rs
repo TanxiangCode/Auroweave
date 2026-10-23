@@ -234,13 +234,30 @@ fn error_chain(e: &dyn std::error::Error) -> String {
     chain
 }
 
+/// 内网订阅源报 "No route to host" 时给出可执行的下一步。
+///
+/// macOS 的「本地网络」隐私门在拒绝 App 访问局域网时，把 connect()
+/// 合成为 EHOSTUNREACH（os error 65），措辞像在说路由不通，会把人支去
+/// 排查路由器/订阅服务器。判据：同机 shell 的 curl 能拿到 200，只有
+/// App 进程稳定 65。
+fn lan_denied_hint(chain: &str) -> Option<&'static str> {
+    chain.contains("No route to host").then(|| {
+        "系统拒绝本应用访问局域网（并非路由不通）。macOS 请在「系统设置 → 隐私与 \
+         安全性 → 本地网络」中允许 Auroweave；若开关已打开仍失败，是授权绑不上当前 \
+         二进制——adhoc 签名每次构建换 cdhash，需用稳定签名身份重新构建"
+    })
+}
+
 /// 订阅 URL 是否为内网/本网段地址（回环 + RFC1918 + 链路本地 + ULA）。
 ///
 /// 内网订阅源（NAS / 路由器 / 自建订阅管理器）必须跳过一切代理：
-/// 代理（系统代理/环境变量代理/机场节点）到不了用户局域网，而订阅源
-/// 本就在局域网内、直连可达。2026-10-21 实录：10.10.55.2:8299 的抓取
-/// 被代理以 502 "No route to host" 挡回，dev/shell 启动的应用继承
-/// http_proxy 环境变量后必现。
+/// 代理（系统代理/环境变量代理/机场节点）到不了用户局域网。2026-10-21
+/// 实录：10.10.55.2:8299 的抓取被代理以 502 "No route to host" 挡回，
+/// dev/shell 启动的应用继承 http_proxy 环境变量后必现。
+///
+/// 跳代理只是必要条件，不是充分条件：macOS 15+ 另有一道「本地网络」
+/// 隐私门，被拒时 connect() 直接返回 EHOSTUNREACH，而同机 curl 照常
+/// 200。识别与提示见 [`lan_denied_hint`]。
 ///
 /// 只判 IP 字面量：域名是否指向内网 IP 无法在不解析的情况下可靠判断
 /// （解析本身可能被代理污染），保守放过走公网路径。
@@ -291,7 +308,8 @@ async fn fetch_and_parse(
     // "upstream connect failed: No route to host"——请求被代理挡回。
     // reqwest 默认客户端会读取 http_proxy 环境变量，dev/shell 启动的
     // 应用（以及设了系统级代理的机器）会把本应直达局域网的请求送进
-    // 代理，而代理到不了用户内网。同机直连本就可达。
+    // 代理，而代理到不了用户内网。同机直连是否可达还要过 macOS「本地网络」
+    // 隐私门这一关，见下方 lan_denied_hint。
     //
     // 公网源保持原策略：先经系统/环境代理（应用自身接管系统代理后即
     // 本机 mixed 端口；机场全死的场景下代理抓取必败，2026-10-20 实录）
@@ -312,7 +330,13 @@ async fn fetch_and_parse(
                     chain,
                     sanitize_subscription_url(url)
                 );
-                return Err(AppError::Network(format!("拉取订阅失败: {}", chain)));
+                let hint = lan_denied_hint(&chain)
+                    .map(|h| format!(" —— {}", h))
+                    .unwrap_or_default();
+                return Err(AppError::Network(format!(
+                    "拉取订阅失败: {}{}",
+                    chain, hint
+                )));
             }
         }
     } else {

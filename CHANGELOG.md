@@ -140,6 +140,21 @@
   高于全局 `.modal-backdrop`（99999）与 CommandPalette（10000）——此前与订阅
   弹窗同为 9999，弹窗 Teleport 到 body 后 DOM 顺序靠后而遮盖失败提示
 
+- **修复局域网订阅源永远刷不动（macOS 本地网络门 + adhoc 签名）**
+  （`subscription::fetch_and_parse` / `scripts/build-install`）：内网源
+  `http://10.10.55.2:8299/...` 自 2026-10-21 起每次刷新必败
+  `No route to host (os error 65)`，而同机 `curl` 打同一 URL 稳定 200——
+  差异只在发起进程。macOS 15+ 的「本地网络」隐私门拒绝 App 访问局域网时，
+  把 `connect()` 合成为 EHOSTUNREACH，措辞像在说路由不通，会把人支去排查
+  路由器。此前 2026-10-21 加的跳代理（`no_proxy`）是必要条件但不充分：
+  设置里开关显示「已允许」仍照拒，因为产物是 adhoc/linker-signed、身份为
+  每次构建换一次的 `auroweave-<hash>`，内核 AMFI 报 `has no CMS blob`，
+  TCC 无法把授权绑到当前二进制上。现本机 `build:install` 自动从钥匙串取
+  `Apple Development` 身份注入 `APPLE_SIGNING_IDENTITY`（CI 不注入，发版
+  产物维持原样），补 `src-tauri/Info.plist` 的 `NSLocalNetworkUsageDescription`
+  让弹窗有准确文案；新增 `lan_denied_hint`：私网源命中该错误时直接给出
+  「去系统设置允许 / 用稳定身份重新构建」的可执行提示
+
 ### Added（优选管线）
 
 - **「节点聚合」（balance）负载均衡**：sing-box 无原生 LB 出站（官方文档

@@ -179,9 +179,46 @@ function ensureSigningKey(): void {
   );
 }
 
+/**
+ * 本机代码签名身份（仅 macOS 安装链路）。
+ *
+ * 不配置时 tauri 产出的是 adhoc/linker-signed 包，身份是 `auroweave-<hash>`
+ * 这种每次构建换一次的临时值，内核校验签名不过（AMFI: "has no CMS blob"）、
+ * `TeamIdentifier=not set`。macOS 15+ 的「本地网络」隐私门对这种身份**连询问
+ * 都不发起**：App 访问局域网被合成为 EHOSTUNREACH(os error 65)，设置里的开关
+ * 显示「已允许」也照拒。2026-10-23 实测——`tccutil reset All` 清空全部授权后
+ * 用 adhoc 产物重试，无弹窗、仍 65；换用带 TeamID 的真实身份重新构建后，同一次
+ * 刷新即抓取成功。局域网订阅源（NAS / 自建订阅管理器）只有签名后才可用。
+ *
+ * 只在本机安装时注入：CI（.github/workflows/release.yml）不设该变量，
+ * 产物保持原样，避免在 GitHub runner 上因找不到证书而构建失败。
+ *
+ * 身份必须用 SHA-1 而非名称传给 codesign：本机证书 CN 含中文
+ * （`Apple Development: 翔 谭 (UD7G23QPMB)`），按名查找会让 codesign 报
+ * `unknown exception` 且不带任何原因（2026-10-23 实测：同一身份 `-s <SHA-1>`
+ * exit 0、`-s "<CN>"` exit 1），Tauri 只透传名称，故在此完成名→SHA-1 的转换。
+ */
+function ensureCodesignIdentity(): void {
+  if (process.platform !== "darwin" || process.env.APPLE_SIGNING_IDENTITY) return;
+  const found = spawnSync("security", ["find-identity", "-v", "-p", "codesigning"], {
+    encoding: "utf8",
+  });
+  const m = found.stdout?.match(/^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"(Apple Development[^"]*)"/m);
+  if (!m) {
+    log(
+      "⚠ 钥匙串里没有可用的 Apple Development 证书，产物保持 adhoc 签名：" +
+        "局域网订阅源会被 macOS 本地网络门拒绝（errno 65）"
+    );
+    return;
+  }
+  process.env.APPLE_SIGNING_IDENTITY = m[1];
+  log(`代码签名身份：${m[2]}  (${m[1]})`);
+}
+
 function buildApp() {
   log("开始 tauri build（release）…");
   ensureSigningKey();
+  ensureCodesignIdentity();
   const npm = process.platform === "win32" ? "npm.cmd" : "npm";
   buildStartedAt = Date.now();
   const res = spawnSync(npm, ["run", "build:installer"], { stdio: "inherit" });
