@@ -74,6 +74,71 @@ pub async fn full_suspend(app: &tauri::AppHandle) -> scheduler::SuspendHandle {
     }
 }
 
+/// 投递一次探测面刷新（fire-and-forget；`ensure_pipeline` 幂等且有入口锁）
+///
+/// 订阅切换/内核拉起等「节点集或配置刚变化」的路径统一调这里。探测面（轻平面）
+/// 是独立 test-core 进程，主内核停着也能刷新；任何一路漏投递，平面就会留旧快照，
+/// 与内核 tag 零交集后批量测延迟/解锁整批秒败（2026-10-23 17:47 实录）。
+pub fn spawn_pipeline_refresh(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = ensure_pipeline(&handle, false).await {
+            log::warn!("[probe] 探测面刷新失败（不影响代理可用性）: {}", e);
+        }
+    });
+}
+
+/// 端口覆盖缺口计数：请求 tag 里有多少不在平面映射中（批量入口预检的判据）
+pub fn count_uncovered(
+    ports: &std::collections::HashMap<String, u16>,
+    tags: &[String],
+) -> usize {
+    tags.iter().filter(|t| !ports.contains_key(*t)).count()
+}
+
+/// 批量入口自愈：确保平面就绪**且端口映射覆盖请求的 tag 集**
+///
+/// `ensure_plane` 的「就绪」只代表进程活着 + 内存里有快照，快照可能停在旧订阅
+/// 上（排他切换时内核未运行、刷新投递失败等）。这里做一层兜底：请求 tag 有
+/// 缺口 → 重读订阅刷新探测管线（`ensure_pipeline` 幂等，指纹变了才会重启
+/// test-core，约 3s）→ 再确认一次。刷新后仍缺的 tag 属订阅池外/已下线，
+/// 由调用方按各自语义处理（延迟批记失败、解锁批走 selector 降级）。
+///
+/// 返回 Err = 平面始终拉不起来（含刷新失败），调用方走整批降级/报错路径。
+pub async fn ensure_plane_covering(
+    app: &tauri::AppHandle,
+    tags: &[String],
+) -> Result<scheduler::ProbePlane, crate::error::AppError> {
+    let Some(sch) = app
+        .try_state::<std::sync::Arc<ProbeScheduler>>()
+        .map(|s| s.inner().clone())
+    else {
+        return Err(crate::error::AppError::Sidecar(
+            "探测管线未初始化（无调度器状态）".to_string(),
+        ));
+    };
+    sch.ensure_plane().await?;
+    let missing = count_uncovered(&sch.plane().ports_snapshot().await, tags);
+    if missing == 0 {
+        return Ok(sch.plane());
+    }
+    log::warn!(
+        "[probe] 平面快照疑似过期：{} 个请求 tag 不在端口映射（共 {} 个），刷新探测管线后重试",
+        missing,
+        tags.len()
+    );
+    ensure_pipeline(app, false).await?;
+    sch.ensure_plane().await?;
+    let missing = count_uncovered(&sch.plane().ports_snapshot().await, tags);
+    if missing > 0 {
+        log::warn!(
+            "[probe] 刷新后仍有 {} 个 tag 无专属端口（订阅池外/已下线，走各自失败或降级路径）",
+            missing
+        );
+    }
+    Ok(sch.plane())
+}
+
 /// 从「分组测速设置」推导探测调度与选点参数
 ///
 /// `ConfigBuilder::probe_config()` 曾是死代码——GroupEditModal 保存的
@@ -231,6 +296,26 @@ mod pipeline_config_tests {
     use super::SelectorConfig;
     use crate::probe::scheduler::ProbeConfig;
     use crate::commands::settings::{AppSettings, GroupTestConfig};
+
+    #[test]
+    fn count_uncovered_on_empty_map_reports_all() {
+        let ports = std::collections::HashMap::new();
+        let tags = vec!["A".to_string(), "B".to_string()];
+        assert_eq!(super::count_uncovered(&ports, &tags), 2);
+        assert_eq!(super::count_uncovered(&ports, &[]), 0);
+    }
+
+    #[test]
+    fn count_uncovered_ignores_covered_tags() {
+        let mut ports = std::collections::HashMap::new();
+        ports.insert("A".to_string(), 40040u16);
+        ports.insert("B".to_string(), 40041u16);
+        let tags = vec!["A".to_string(), "B".to_string(), "C".to_string()];
+        // 平面只认识 A/B：缺口 1（C 属订阅池外/已下线）
+        assert_eq!(super::count_uncovered(&ports, &tags), 1);
+        // 全覆盖 → 0（无需刷新）
+        assert_eq!(super::count_uncovered(&ports, &["A".to_string()]), 0);
+    }
 
     fn auto_group(
         interval: Option<u64>,

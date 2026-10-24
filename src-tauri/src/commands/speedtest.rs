@@ -97,14 +97,19 @@ pub async fn speedtest_run_latency(
     // 命令里调用会占住一个 tokio worker。await 保住「刷新先于探测发出」的顺序。
     let _ = tokio::task::spawn_blocking(crate::system::sysproxy::flush_system_dns_cache).await;
 
-    // 平面必须就绪：否则整批节点都拿不到端口，全部记失败
-    if let Err(e) = probe.ensure_plane().await {
-        emit_latency_terminal(&app_handle, node_tags.len());
-        return Ok(ApiResponse::err(
-            AppError::Sidecar(format!("探测面未就绪，无法测延迟: {}", e)),
-            503,
-        ));
-    }
+    // 平面必须就绪且覆盖本批 tag：否则整批节点都拿不到端口，全部记失败。
+    // 「就绪」只看进程活着，快照可能停在旧订阅（排他切换时内核未运行），
+    // ensure_plane_covering 会在零交集时自动刷新探测管线重试一次。
+    let plane = match crate::probe::ensure_plane_covering(&app_handle, &node_tags).await {
+        Ok(p) => p,
+        Err(e) => {
+            emit_latency_terminal(&app_handle, node_tags.len());
+            return Ok(ApiResponse::err(
+                AppError::Sidecar(format!("探测面未就绪，无法测延迟: {}", e)),
+                503,
+            ));
+        }
+    };
 
     let total = node_tags.len();
     let (url, timeout, reuse, concurrency) = {
@@ -116,7 +121,6 @@ pub async fn speedtest_run_latency(
             c.concurrency.max(1),
         )
     };
-    let plane = probe.plane();
 
     // **有界派发**，不是一次性 spawn 全部节点。
     //

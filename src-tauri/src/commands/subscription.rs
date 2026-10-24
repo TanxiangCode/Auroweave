@@ -803,6 +803,11 @@ async fn build_and_apply_config(
             "[subscription] 内核未运行，新配置已写入 config.json（{} 个节点），将在内核下次启动时生效",
             node_count
         );
+        // 探测面（轻平面）独立于主内核：自有 test-core 进程，内核停着也要刷新。
+        // 此前这里早退不投递 ensure_pipeline，订阅切换后平面留旧快照，内核下次
+        // 拉起即 tag 零交集——批量测延迟/解锁整批秒败（2026-10-23 17:47 实录：
+        // 排他切换 367→82，三次批量 0/82，解锁批降级串行 5.5 分钟）。
+        crate::probe::spawn_pipeline_refresh(app_handle);
         return Ok(node_count);
     }
 
@@ -847,17 +852,11 @@ async fn build_and_apply_config(
     // 现在改为：ensure_pipeline（幂等）——refresh 补表 + 按需补建选点器/
     // 调度循环/健康守卫。启动时探测面 refresh 失败的场景由这里兜底补齐，
     // 自动切换不再整场静默失效。
-    if api_ready {
-        // 订阅刷新是同步语义，但重建常驻内核需 await；
-        // 此处只投递刷新意图，实际重建在探测循环内完成
-        let handle = app_handle.clone();
-        tauri::async_runtime::spawn(async move {
-            if let Err(e) = crate::probe::ensure_pipeline(&handle, false).await {
-                log::warn!("[subscription] 探测面刷新失败（不影响代理可用性）: {}", e);
-            }
-        });
-        log::info!("[subscription] 已将节点集交由探测面，延迟测量不再阻塞刷新");
-    }
+    //
+    // 投递不依赖 api_ready：ClashAPI 3 秒未就绪只说明内核慢，平面与主内核
+    // 相互独立，旧快照的零交集代价与 API 就绪与否无关（第二泄漏窗口）。
+    crate::probe::spawn_pipeline_refresh(app_handle);
+    log::info!("[subscription] 已将节点集交由探测面，延迟测量不再阻塞刷新");
 
     // 系统代理同步由 apply_core_mode_with_fallback 按当前模式统一处理
     // （走到这里的内核必然在运行），不再在此重复 networksetup 往返
