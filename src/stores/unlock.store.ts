@@ -29,6 +29,7 @@ export const UNLOCK_SERVICE_META: Record<
   netflix: { badge: "N", label: "Netflix" },
   disney: { badge: "D", label: "Disney+" },
   youtube: { badge: "Y", label: "YouTube" },
+  copilot: { badge: "P", label: "Copilot" },
 };
 
 /** 服务状态 → 徽章颜色 token */

@@ -52,6 +52,7 @@ pub enum UnlockService {
     Netflix,
     Disney,
     Youtube,
+    Copilot,
 }
 
 impl UnlockService {
@@ -63,6 +64,7 @@ impl UnlockService {
             UnlockService::Netflix => "netflix",
             UnlockService::Disney => "disney",
             UnlockService::Youtube => "youtube",
+            UnlockService::Copilot => "copilot",
         }
     }
 
@@ -75,6 +77,7 @@ impl UnlockService {
             UnlockService::Netflix => "N",
             UnlockService::Disney => "D",
             UnlockService::Youtube => "Y",
+            UnlockService::Copilot => "P",
         }
     }
 
@@ -86,19 +89,21 @@ impl UnlockService {
             "netflix" => Some(UnlockService::Netflix),
             "disney" => Some(UnlockService::Disney),
             "youtube" => Some(UnlockService::Youtube),
+            "copilot" => Some(UnlockService::Copilot),
             _ => None,
         }
     }
 }
 
 /// 全部可检测服务（settings 启用集的候选全集）
-pub const ALL_SERVICES: [UnlockService; 6] = [
+pub const ALL_SERVICES: [UnlockService; 7] = [
     UnlockService::Gemini,
     UnlockService::Claude,
     UnlockService::Chatgpt,
     UnlockService::Netflix,
     UnlockService::Disney,
     UnlockService::Youtube,
+    UnlockService::Copilot,
 ];
 
 /// settings 启用集 → 待测服务列表
@@ -228,6 +233,8 @@ const DISNEY_DEVICES_URL: &str = "https://disney.api.edge.bamgrid.com/devices";
 const DISNEY_TOKEN_URL: &str = "https://disney.api.edge.bamgrid.com/token";
 const DISNEY_GRAPHQL_URL: &str = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql";
 const YOUTUBE_PREMIUM_URL: &str = "https://www.youtube.com/premium?hl=en";
+const COPILOT_HOME_URL: &str = "https://copilot.microsoft.com/";
+const COPILOT_API_URL: &str = "https://copilot.microsoft.com/c/api/user";
 /// Gemini 地区回退源：policies.google.com 无 Cookie、不触发 bot 检测
 /// （主页面无三字码时的第二数据源，subs-check-pro google_loc.go 同款）
 const GOOGLE_POLICIES_URL: &str = "https://policies.google.com/terms?hl=en-US";
@@ -529,6 +536,7 @@ pub fn service_url(service: UnlockService) -> &'static str {
         UnlockService::Netflix => NETFLIX_CDN_URL,
         UnlockService::Disney => DISNEY_DEVICES_URL,
         UnlockService::Youtube => YOUTUBE_PREMIUM_URL,
+        UnlockService::Copilot => COPILOT_HOME_URL,
     }
 }
 
@@ -573,6 +581,31 @@ async fn fetch_service_response_with(
         final_url,
         body: body.chars().take(512 * 1024).collect(),
     })
+}
+
+/// Copilot 主页可达性（纯函数）：状态 4xx+ 或重定向落 cn.bing/blocked/sorry
+/// = 区域不可用（subs-check-pro 同款判据）
+fn copilot_home_ok(home: &ServiceResponse) -> bool {
+    let lower = home.final_url.to_lowercase();
+    if lower.contains("cn.bing") || lower.contains("blocked") || lower.contains("sorry") {
+        return false;
+    }
+    (200..300).contains(&home.status)
+}
+
+/// Copilot App 侧可用性（纯函数）：/c/api/user 200/401=可用（401 只是未登录，
+/// 服务本身可达）；403=API 拒绝（仅 Web 可用）；探测未完成不连坐成不可用。
+fn classify_copilot_api(api: Option<&ServiceResponse>) -> UnlockStatus {
+    match api {
+        Some(a) => match a.status {
+            200 | 401 => UnlockStatus::Yes,
+            403 => UnlockStatus::Risky,
+            s if (200..300).contains(&s) => UnlockStatus::Yes,
+            _ => UnlockStatus::Risky,
+        },
+        // 主页已确认可达但 API 探测未完成（网络失败）：部分可达
+        None => UnlockStatus::Risky,
+    }
 }
 
 /// 单服务探测分发：AI 服务走「单 GET + 纯分类器」；
@@ -652,6 +685,24 @@ async fn probe_service(
                 }
                 other => other,
             }
+        }
+        UnlockService::Copilot => {
+            // 两步（subs-check-pro 同款）：主页重定向判可达 → /c/api/user 判 App 侧
+            let home = match fetch_service_response(client, COPILOT_HOME_URL).await {
+                Ok(r) => r,
+                Err(_) => return UnlockStatus::Failed,
+            };
+            if !copilot_home_ok(&home) {
+                return UnlockStatus::No;
+            }
+            let api = fetch_service_response_with(
+                client,
+                COPILOT_API_URL,
+                &[("accept", "application/json")],
+            )
+            .await
+            .ok();
+            classify_copilot_api(api.as_ref())
         }
         UnlockService::Netflix => probe_netflix(client).await,
         UnlockService::Disney => probe_disney(client).await,
@@ -1383,6 +1434,56 @@ mod tests {
         assert_eq!(classify_youtube(&resp), UnlockStatus::Failed);
     }
 
+    // ---- Copilot ----
+
+    #[test]
+    fn copilot_home_redirect_to_cn_bing_is_no() {
+        let home = test_response(200, "https://cn.bing.com/chat", "");
+        assert!(!copilot_home_ok(&home));
+        let home = test_response(200, "https://copilot.microsoft.com/blocked", "");
+        assert!(!copilot_home_ok(&home));
+    }
+
+    #[test]
+    fn copilot_home_http_error_is_no() {
+        let home = test_response(503, "https://copilot.microsoft.com/", "");
+        assert!(!copilot_home_ok(&home));
+    }
+
+    #[test]
+    fn copilot_home_ok_passes() {
+        let home = test_response(200, "https://copilot.microsoft.com/", "");
+        assert!(copilot_home_ok(&home));
+    }
+
+    #[test]
+    fn copilot_api_ok_or_unauthorized_means_available() {
+        // 401 = 未登录但服务可达,与 200 同判可用
+        assert_eq!(
+            classify_copilot_api(Some(&test_response(200, COPILOT_API_URL, "{}"))),
+            UnlockStatus::Yes
+        );
+        assert_eq!(
+            classify_copilot_api(Some(&test_response(401, COPILOT_API_URL, ""))),
+            UnlockStatus::Yes
+        );
+    }
+
+    #[test]
+    fn copilot_api_403_is_web_only_risky() {
+        assert_eq!(
+            classify_copilot_api(Some(&test_response(403, COPILOT_API_URL, ""))),
+            UnlockStatus::Risky,
+            "API 拒绝 = 仅 Web 可用"
+        );
+    }
+
+    #[test]
+    fn copilot_api_unprobed_is_partial_risky() {
+        // 主页可达但 API 探测网络失败:不连坐成 No
+        assert_eq!(classify_copilot_api(None), UnlockStatus::Risky);
+    }
+
     // ---- 通用 ----
 
     #[test]
@@ -1397,7 +1498,7 @@ mod tests {
     fn services_from_settings_respects_enabled_set() {
         let mut s = crate::commands::settings::AppSettings::default();
         // 空 = 全部启用
-        assert_eq!(services_from_settings(&s).len(), 6);
+        assert_eq!(services_from_settings(&s).len(), 7);
         s.unlock_services_enabled = vec!["gemini".to_string(), "youtube".to_string()];
         let got = services_from_settings(&s);
         assert_eq!(got.len(), 2);
