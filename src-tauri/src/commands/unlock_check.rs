@@ -81,8 +81,9 @@ impl UnlockCheckScheduler {
         // 单个 sing-box 扛全量入站，后台 64 路之上再叠 16 路解锁，其他节点的延迟
         // 样本会一起被抬高。两级都要，顺序固定为批内 → 进程，不构成环形等待。
         let concurrency = (settings.unlock_test_concurrency as usize).clamp(2, 16);
+        // services 为空 = 按设置的启用站点集测（默认全部六项）
         let services: Vec<UnlockService> = if services.is_empty() {
-            vec![UnlockService::Gemini, UnlockService::Claude, UnlockService::Chatgpt]
+            crate::core::unlock_check::services_from_settings(&settings)
         } else {
             services
         };
@@ -116,10 +117,15 @@ impl UnlockCheckScheduler {
         let scheduler = app
             .try_state::<std::sync::Arc<crate::probe::scheduler::ProbeScheduler>>()
             .map(|s| s.inner().clone());
-        let (plane, plane_ready) = match &scheduler {
-            Some(sch) => (sch.plane(), sch.ensure_plane().await.is_ok()),
-            // 无调度器（探测管线未建）：空映射平面，全部节点自然落到 selector 降级
-            None => (crate::probe::scheduler::ProbePlane::default(), false),
+        // 平面覆盖自愈：快照停在旧订阅时（排他切换等路径），先刷新再开批，
+        // 避免整批零交集 → 全部降级 selector 串行（2026-10-23 实录 5.5 分钟）
+        let (plane, plane_ready) = match crate::probe::ensure_plane_covering(&app, &node_tags).await
+        {
+            Ok(p) => (p, true),
+            Err(e) => {
+                warn!("[unlock] 探测面不可用（整批降级 selector 轮换）: {}", e);
+                (crate::probe::scheduler::ProbePlane::default(), false)
+            }
         };
         // 主路径只挡切换（守卫继续工作）；句柄 drop 即解除，早退/panic 都不漏放
         let switching_suspend = match &scheduler {
@@ -481,15 +487,16 @@ pub async fn unlock_check_single(
         ));
     }
     let services = parse_services(services.unwrap_or_default())?;
+    let settings = crate::commands::settings::settings_get_internal(&app_handle);
+    let params = UnlockCheckParams::from_settings(&settings);
     let services: Vec<UnlockService> = if services.is_empty() {
-        vec![UnlockService::Gemini, UnlockService::Claude, UnlockService::Chatgpt]
+        // 按设置的启用站点集测（默认全部六项）
+        crate::core::unlock_check::services_from_settings(&settings)
     } else {
         services
     };
     let with_ip = with_ip.unwrap_or(true);
 
-    let settings = crate::commands::settings::settings_get_internal(&app_handle);
-    let params = UnlockCheckParams::from_settings(&settings);
     // ---- 主路径：轻平面（常驻探测面）专属端口 ----
     //
     // 旧路径每次单点检测都要拉一个 test-core、持全局锁、错开 +1000 端口段——

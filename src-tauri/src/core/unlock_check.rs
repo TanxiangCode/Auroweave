@@ -1,28 +1,57 @@
-/// AI 服务解锁检测引擎（Gemini / Claude / ChatGPT 地区封锁 + IP 风控近似判断）
+/// 流媒体 + AI 服务解锁检测引擎
+/// （Gemini / Claude / ChatGPT / Netflix / Disney+ / YouTube）
 /// 作者: TanXiang
 ///
-/// 判据来源：lmc999/RegionRestrictionCheck（2026-09-06 实测复核）：
-/// - Gemini：gemini.google.com 正文含 `45631641,null,true` = 可用（混淆 ID 会轮换，已 settings 化）
-/// - Claude：claude.ai/ 重定向落 app-unavailable-in-region = 封锁；可用地区现在 302 到
-///   claude.ai/login（原脚本"最终 URL 必须等于 claude.ai/"判据已过时，见实测修正）
-/// - ChatGPT：api.openai.com/compliance/cookie_requirements 含 unsupported_country = 封锁
+/// 判据来源（2026-10-24 抓取核对，beck-8/subs-check master `check/platform/*.go`；
+/// v1 三服务判据源自 lmc999/RegionRestrictionCheck 2026-09-06 实测复核）：
+/// - Gemini：**主判据已切换**为正文 `,2,1,200,"XXX"` 提取地区三字码 + 封禁列表
+///   {CHN,RUS,BLR,CUB,IRN,PRK,SYR,HKG,MAC}。旧 marker `45631641,null,true` 是
+///   Google 混淆 ID，2026-10 初轮换后全量误报「未解锁」（本地库 10-10 起 yes
+///   归零、10-19 当天 213 个 no），上游同期已移除该魔法串。marker 保留为
+///   无三字码时的回退自救通道（settings 可更新）。
+/// - Claude：主判据 `claude.ai/cdn-cgi/trace` 提取 `loc=XX` + 封禁列表
+///   {AF,BY,CN,CU,HK,IR,KP,MO,RU,SY}（不依赖重定向行为）；trace 无结论时回退
+///   旧重定向判据（302 落 app-unavailable-in-region），final_url 同时接受
+///   claude.ai / claude.com（Anthropic 域名迁移，2026-10-24 本机 curl 实锤
+///   claude.ai 已 302 迁往 claude.com）。
+/// - ChatGPT：`api.openai.com/compliance/cookie_requirements` 含
+///   unsupported_country = 封锁（补 platform.openai.com origin/referer 头对齐
+///   lmc999 侧现行实现，降低 Cloudflare 异常流量误报；beck-8 侧无此头，属
+///   低风险增强）；另增 `ios.chat.openai.com` 客户端探测——Web 通过但客户端
+///   被挡（unsupported_country / vpn / disallowed isp / blocked）= 仅 Web
+///   可用，归 Risky 档。
+/// - Netflix：fast.com CDN API（403=封禁；200 取 targets[0].location.country）
+///   → title 81280792（非自制/地区限制内容）+ 70143836（自制剧）双探：
+///   403=封禁 No；非自制 2xx/301=全解锁 Yes；非自制 404 且自制 2xx/301=仅自制
+///   剧 Risky。
+/// - Disney+：devices → token → graphql 三步（上游同款 assertion/授权头）；
+///   403/forbidden-location=封禁 No；JP 特判可解锁；inSupportedLocation=true=Yes、
+///   false=No（即将上线）。
+/// - YouTube：`youtube.com/premium?hl=en` 单页——正文含 google.cn 判送中 No；
+///   无 premium 正向关键词不算解锁；正向关键词（youtube premium / ad-free /
+///   "browseid":"spunlimited"）齐全 = Yes。
 ///
-/// 检测必须走机制 B（selector 临时切换 + 经 mixed 端口的 reqwest）拿真实状态码/正文：
-/// Gemini 封锁页是 HTTP 200、Claude 封锁是 302 落 200，机制 A（ClashAPI delay，
-/// 非 2xx 才算失败）会把两者误报为可用。
+/// 状态映射：全解锁/Unlocked→Yes；仅自制剧（部分可用）→Risky；封禁/封禁区/
+/// 无服务→No；网络层失败/超时→Failed。
+///
+/// 检测必须拿到真实状态码/正文：Gemini 封锁页是 HTTP 200、Claude 封锁是 302
+/// 落 200，ClashAPI delay（非 2xx 才算失败）会把两者误报为可用。
 use crate::error::AppError;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 pub const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
 
-/// 检测目标服务（新增服务 = 扩这个枚举 + 分类器 + 前端徽章映射）
+/// 检测目标服务（新增服务 = 扩这个枚举 + 探测分发 + 前端徽章映射）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UnlockService {
     Gemini,
     Claude,
     Chatgpt,
+    Netflix,
+    Disney,
+    Youtube,
 }
 
 impl UnlockService {
@@ -31,6 +60,9 @@ impl UnlockService {
             UnlockService::Gemini => "gemini",
             UnlockService::Claude => "claude",
             UnlockService::Chatgpt => "chatgpt",
+            UnlockService::Netflix => "netflix",
+            UnlockService::Disney => "disney",
+            UnlockService::Youtube => "youtube",
         }
     }
 
@@ -40,6 +72,9 @@ impl UnlockService {
             UnlockService::Gemini => "G",
             UnlockService::Claude => "C",
             UnlockService::Chatgpt => "O",
+            UnlockService::Netflix => "N",
+            UnlockService::Disney => "D",
+            UnlockService::Youtube => "Y",
         }
     }
 
@@ -48,9 +83,39 @@ impl UnlockService {
             "gemini" => Some(UnlockService::Gemini),
             "claude" => Some(UnlockService::Claude),
             "chatgpt" => Some(UnlockService::Chatgpt),
+            "netflix" => Some(UnlockService::Netflix),
+            "disney" => Some(UnlockService::Disney),
+            "youtube" => Some(UnlockService::Youtube),
             _ => None,
         }
     }
+}
+
+/// 全部可检测服务（settings 启用集的候选全集）
+pub const ALL_SERVICES: [UnlockService; 6] = [
+    UnlockService::Gemini,
+    UnlockService::Claude,
+    UnlockService::Chatgpt,
+    UnlockService::Netflix,
+    UnlockService::Disney,
+    UnlockService::Youtube,
+];
+
+/// settings 启用集 → 待测服务列表
+///
+/// 空/缺失 = 全部启用；未知条目忽略。批量与单点共用（前端不传 services 时
+/// 即消费这份配置，「设置内选择启用哪些站点」的唯一真相源）。
+pub fn services_from_settings(
+    settings: &crate::commands::settings::AppSettings,
+) -> Vec<UnlockService> {
+    if settings.unlock_services_enabled.is_empty() {
+        return ALL_SERVICES.to_vec();
+    }
+    ALL_SERVICES
+        .iter()
+        .copied()
+        .filter(|s| settings.unlock_services_enabled.iter().any(|e| e == s.as_str()))
+        .collect()
 }
 
 /// 单服务检测结果
@@ -61,7 +126,7 @@ pub enum UnlockStatus {
     Yes,
     /// 地区封锁（服务侧判定不支持当前地区）
     No,
-    /// IP 风控疑似拦截（403 挑战 / 机房 IP 标记等启发式信号，非确定结论）
+    /// 部分可用 / IP 风控疑似拦截（仅自制剧、仅 Web 可用、403 挑战等启发式信号）
     Risky,
     /// 出口无法访问该服务（网络层失败/超时，与地区封锁区分）
     Failed,
@@ -89,12 +154,12 @@ pub struct UnlockCheckResult {
     pub tested_at: i64,
 }
 
-/// 判据配置（settings 可更新——Gemini marker 是 Google 混淆 ID 会随版本轮换）
+/// 判据配置（settings 可更新——正文特征会随服务方改版/轮换变化）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnlockCheckParams {
-    /// Gemini 可用性正文 marker（默认 45631641,null,true）
+    /// Gemini 回退 marker（主判据无三字码时使用；默认 45631641,null,true）
     pub gemini_marker: String,
-    /// Claude 地区封锁重定向特征（默认 app-unavailable-in-region）
+    /// Claude 回退判据：重定向落点特征（默认 app-unavailable-in-region）
     pub claude_block_marker: String,
     /// ChatGPT 封锁正文特征（默认 unsupported_country）
     pub chatgpt_block_marker: String,
@@ -133,7 +198,7 @@ impl UnlockCheckParams {
     }
 }
 
-/// 经过 mixed 端口捕获的一次响应（分类器的输入；pub 仅为匹配 classify_response 的可见性）
+/// 经过出口端口捕获的一次响应（分类器的输入；pub 仅为匹配分类器的可见性）
 pub struct ServiceResponse {
     status: u16,
     /// 跟随重定向后的最终 URL
@@ -141,71 +206,277 @@ pub struct ServiceResponse {
     body: String,
 }
 
-/// 对单个服务的响应执行判据分类（纯函数，单测覆盖）
-pub fn classify_response(
-    service: UnlockService,
-    resp: &ServiceResponse,
-    params: &UnlockCheckParams,
-) -> UnlockStatus {
-    match service {
-        UnlockService::Gemini => {
-            // 封锁页同样返回 200（Google 通用"not available in your country"页），
-            // 只能靠正文 marker 区分；连不上是网络层失败
-            if resp.status == 200 {
-                if resp.body.contains(&params.gemini_marker) {
-                    UnlockStatus::Yes
-                } else {
-                    UnlockStatus::No
-                }
-            } else if resp.status == 403 {
-                // 403 在 Gemini 语境是 IP 风控（Google 蜜罐 IP 拦截）而非地区封锁
-                UnlockStatus::Risky
-            } else {
-                UnlockStatus::Failed
-            }
-        }
-        UnlockService::Claude => {
-            // 可用地区 302 → claude.ai/login（最终 URL 仍在 claude.ai 域且 2xx）
-            if resp.final_url.contains("app-unavailable-in-region")
-                || resp.final_url.contains(&params.claude_block_marker) {
-                UnlockStatus::No
-            } else if resp.status == 403 {
-                // Cloudflare 数据center IP 拦截（近似判断，非确定）
-                UnlockStatus::Risky
-            } else if (200..300).contains(&resp.status)
-                && resp.final_url.contains("claude.ai") {
-                UnlockStatus::Yes
-            } else {
-                UnlockStatus::Failed
-            }
-        }
-        UnlockService::Chatgpt => {
-            if resp.status == 403 {
-                // api.openai.com 403 = Cloudflare 风控拦截（经典 _cf_chl 挑战）
-                UnlockStatus::Risky
-            } else if (200..300).contains(&resp.status) {
-                if resp.body.contains(&params.chatgpt_block_marker) {
-                    UnlockStatus::No
-                } else {
-                    UnlockStatus::Yes
-                }
-            } else {
-                UnlockStatus::Failed
+// ---- 判据常量（来源：beck-8/subs-check master，2026-10-24 抓取）----
+
+/// Gemini 封禁地区（ISO alpha-3）
+const GEMINI_BLOCKED_ALPHA3: [&str; 9] =
+    ["CHN", "RUS", "BLR", "CUB", "IRN", "PRK", "SYR", "HKG", "MAC"];
+/// Claude 封禁地区（ISO alpha-2，cdn-cgi/trace loc=）
+const CLAUDE_BLOCKED_REGIONS: [&str; 10] =
+    ["AF", "BY", "CN", "CU", "HK", "IR", "KP", "MO", "RU", "SY"];
+
+const CLAUDE_TRACE_URL: &str = "https://claude.ai/cdn-cgi/trace";
+const CLAUDE_HOME_URL: &str = "https://claude.ai/";
+const CHATGPT_COOKIES_URL: &str = "https://api.openai.com/compliance/cookie_requirements";
+const CHATGPT_IOS_URL: &str = "https://ios.chat.openai.com";
+const NETFLIX_CDN_URL: &str = "https://api.fast.com/netflix/speedtest/v2?https=true&token=YXNkZmFzZGxmbnNkYWZoYXNkZmhrYWxm&urlCount=1";
+const DISNEY_DEVICES_URL: &str = "https://disney.api.edge.bamgrid.com/devices";
+const DISNEY_TOKEN_URL: &str = "https://disney.api.edge.bamgrid.com/token";
+const DISNEY_GRAPHQL_URL: &str = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql";
+const YOUTUBE_PREMIUM_URL: &str = "https://www.youtube.com/premium?hl=en";
+
+/// Disney+ 设备注册 assertion（上游同款；匿名设备声明，不涉及账号）
+const DISNEY_ASSERTION: &str =
+    r#"{"deviceFamily":"browser","applicationRuntime":"chrome","deviceProfile":"windows","attributes":{}}"#;
+/// Disney+ 公共 API 授权头（上游同款，官方 web 客户端内置值）
+const DISNEY_AUTH: &str =
+    "Bearer ZGlzbmV5JmJyb3dzZXImMS4wLjA.Cu56AgSfBTDag5NiRA81oLHkDZfu5L3CKadnefEAY84";
+/// Disney+ token 交换表单体（DISNEYASSERTION 占位符在运行时替换）
+const DISNEY_TOKEN_BODY: &str = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&latitude=0&longitude=0&platform=browser&subject_token=DISNEYASSERTION&subject_token_type=urn%3Abamtech%3Aparams%3Aoauth%3Atoken-type%3Adevice";
+
+/// Gemini 正文地区三字码提取：`,2,1,200,"XXX"`（XXX 为 3 个大写字母）
+fn extract_gemini_region(body: &str) -> Option<String> {
+    let hay = body.as_bytes();
+    let needle: &[u8] = b",2,1,200,\"";
+    if hay.len() < needle.len() + 4 {
+        return None;
+    }
+    for i in 0..=(hay.len() - needle.len() - 4) {
+        if &hay[i..i + needle.len()] == needle {
+            let c = &hay[i + needle.len()..i + needle.len() + 3];
+            let code = std::str::from_utf8(c).ok()?;
+            if code.chars().all(|ch| ch.is_ascii_uppercase())
+                && hay[i + needle.len() + 3] == b'"'
+            {
+                return Some(code.to_string());
             }
         }
     }
+    None
 }
 
-/// 经本地 mixed 端口请求服务页面（跟随重定向、读正文）。
-/// 调用方负责先把 selector 切到目标节点——此函数只管"发出请求并取回响应"。
+/// cdn-cgi/trace 正文 `loc=XX` 提取（Cloudflare 标准回显行）
+fn extract_trace_loc(body: &str) -> Option<String> {
+    let hay = body.as_bytes();
+    let needle: &[u8] = b"loc=";
+    for i in 0..hay.len().saturating_sub(needle.len() + 1) {
+        if &hay[i..i + needle.len()] == needle {
+            let c = &hay[i + needle.len()..(i + needle.len() + 2).min(hay.len())];
+            if let Ok(code) = std::str::from_utf8(c) {
+                if code.chars().all(|ch| ch.is_ascii_alphabetic()) {
+                    return Some(code.to_ascii_uppercase());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Gemini 分类（主判据三字码 + 封禁列表；无三字码回退 settings marker）
+fn classify_gemini(resp: &ServiceResponse, params: &UnlockCheckParams) -> UnlockStatus {
+    // 403 在 Gemini 语境是 IP 风控（Google 蜜罐 IP 拦截）而非地区封锁
+    if resp.status == 403 {
+        return UnlockStatus::Risky;
+    }
+    if resp.status != 200 {
+        return UnlockStatus::Failed;
+    }
+    if let Some(region) = extract_gemini_region(&resp.body) {
+        return if GEMINI_BLOCKED_ALPHA3.contains(&region.as_str()) {
+            UnlockStatus::No
+        } else {
+            UnlockStatus::Yes
+        };
+    }
+    // 回退：旧 marker（混淆 ID 轮换期间用户可在 settings 自救）
+    if resp.body.contains(&params.gemini_marker) {
+        return UnlockStatus::Yes;
+    }
+    // 封锁页同样返回 200（Google 通用"not available in your country"页）
+    UnlockStatus::No
+}
+
+/// Claude 主判据：cdn-cgi/trace 的 loc=XX + 封禁列表。
+/// None = trace 无结论（结构变化/非 2xx），调用方回退旧重定向判据。
+fn classify_claude_trace(resp: &ServiceResponse) -> Option<UnlockStatus> {
+    if resp.status == 403 {
+        return Some(UnlockStatus::Risky);
+    }
+    if !(200..300).contains(&resp.status) {
+        return None;
+    }
+    let loc = extract_trace_loc(&resp.body)?;
+    Some(if CLAUDE_BLOCKED_REGIONS.contains(&loc.as_str()) {
+        UnlockStatus::No
+    } else {
+        UnlockStatus::Yes
+    })
+}
+
+/// Claude 回退判据：重定向落点（final_url 兼容 claude.ai / claude.com 域名迁移）
+fn classify_claude_legacy(resp: &ServiceResponse, params: &UnlockCheckParams) -> UnlockStatus {
+    if resp.final_url.contains("app-unavailable-in-region")
+        || resp.final_url.contains(&params.claude_block_marker)
+    {
+        UnlockStatus::No
+    } else if resp.status == 403 {
+        // Cloudflare 数据中心 IP 拦截（近似判断，非确定）
+        UnlockStatus::Risky
+    } else if (200..300).contains(&resp.status)
+        && (resp.final_url.contains("claude.ai") || resp.final_url.contains("claude.com"))
+    {
+        UnlockStatus::Yes
+    } else {
+        UnlockStatus::Failed
+    }
+}
+
+/// ChatGPT Web 层分类（cookie_requirements；客户端探测在其上叠加 Risky）
+fn classify_chatgpt_web(resp: &ServiceResponse, params: &UnlockCheckParams) -> UnlockStatus {
+    if resp.status == 403 {
+        // api.openai.com 403 = Cloudflare 风控拦截（经典 _cf_chl 挑战）
+        return UnlockStatus::Risky;
+    }
+    if !(200..300).contains(&resp.status) {
+        return UnlockStatus::Failed;
+    }
+    if resp.body.contains(&params.chatgpt_block_marker) {
+        UnlockStatus::No
+    } else {
+        UnlockStatus::Yes
+    }
+}
+
+/// ChatGPT 客户端探测（ios.chat.openai.com）：命中封锁/风控文案 = App 侧被挡。
+/// 非确定状态码（非 2xx 非 403）不判 blocked——不把探测端故障连坐成风控。
+fn chatgpt_client_blocked(resp: &ServiceResponse) -> bool {
+    if resp.status == 403 {
+        return true;
+    }
+    if !(200..300).contains(&resp.status) {
+        return false;
+    }
+    let lower = resp.body.to_lowercase();
+    ["unsupported_country", "vpn", "disallowed isp", "sorry, you have been blocked"]
+        .iter()
+        .any(|m| lower.contains(m))
+}
+
+/// YouTube Premium 分类：送中路由/无服务页/正向关键词齐全性
+fn classify_youtube(resp: &ServiceResponse) -> UnlockStatus {
+    if resp.status == 403 {
+        return UnlockStatus::Risky;
+    }
+    if !(200..300).contains(&resp.status) {
+        return UnlockStatus::Failed;
+    }
+    // 送中：页面把跳转域换成了 google.cn
+    if resp.body.contains("www.google.cn") {
+        return UnlockStatus::No;
+    }
+    let lower = resp.body.to_lowercase();
+    if lower.contains("premium is not available in your country")
+        || lower.contains("premium is not available in your region")
+    {
+        return UnlockStatus::No;
+    }
+    // 必须命中正向关键词才算真正解锁，否则仅凭页面可达会把未开通地区的
+    // 落地页误判为可用
+    let unlocked = lower.contains("youtube premium")
+        || lower.contains("ad-free")
+        || lower.contains("\"browseid\":\"spunlimited\"");
+    if unlocked {
+        UnlockStatus::Yes
+    } else {
+        UnlockStatus::No
+    }
+}
+
+/// Netflix title 双探 → 结论（纯函数）。
+/// 非自制剧 81280792（地区限制内容）/ 自制剧 70143836：
+/// 403=IP 封禁；非自制 2xx/301=全解锁；非自制 404 且自制 2xx/301=仅自制剧。
+fn netflix_conclude(non_original: Option<u16>, original: Option<u16>) -> UnlockStatus {
+    let ok = |s: u16| (200..300).contains(&s) || s == 301;
+    match (non_original, original) {
+        (Some(403), _) | (_, Some(403)) => UnlockStatus::No,
+        (Some(s), _) if ok(s) => UnlockStatus::Yes,
+        (Some(404), Some(s)) if ok(s) => UnlockStatus::Risky,
+        (None, None) => UnlockStatus::Failed,
+        _ => UnlockStatus::No,
+    }
+}
+
+/// Disney+ graphql 证据 → 结论（纯函数）。
+/// JP 在 graphql 恒不返回 inSupportedLocation=true 但实际已解锁（上游特判）。
+fn disney_conclude(region: Option<&str>, in_supported: Option<bool>) -> UnlockStatus {
+    let Some(region) = region else {
+        return UnlockStatus::No;
+    };
+    if region.eq_ignore_ascii_case("JP") {
+        return UnlockStatus::Yes;
+    }
+    match in_supported {
+        Some(true) => UnlockStatus::Yes,
+        // false = 即将上线/不支持地区，当前不可用
+        _ => UnlockStatus::No,
+    }
+}
+
+/// Disney+ 主页回退：`region":"XX` 提取（graphql 拿不到区域信息时兜底）
+fn extract_disney_main_region(body: &str) -> Option<String> {
+    let hay = body.as_bytes();
+    let needle: &[u8] = b"region\":\"";
+    for i in 0..hay.len().saturating_sub(needle.len()) {
+        if &hay[i..i + needle.len()] == needle {
+            let take: Vec<u8> = hay[i + needle.len()..]
+                .iter()
+                .copied()
+                .take_while(|&b| b != b'"' && b != b'\\')
+                .take(8)
+                .collect();
+            if !take.is_empty() {
+                return Some(String::from_utf8_lossy(&take).to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 服务探测 URL（Claude 主判据走 trace 端点）
+pub fn service_url(service: UnlockService) -> &'static str {
+    match service {
+        UnlockService::Gemini => "https://gemini.google.com",
+        UnlockService::Claude => CLAUDE_TRACE_URL,
+        UnlockService::Chatgpt => CHATGPT_COOKIES_URL,
+        UnlockService::Netflix => NETFLIX_CDN_URL,
+        UnlockService::Disney => DISNEY_DEVICES_URL,
+        UnlockService::Youtube => YOUTUBE_PREMIUM_URL,
+    }
+}
+
+/// 经出口端口请求服务页面（跟随重定向、读正文）。
+/// 调用方负责先把出口钉到目标节点——此函数只管"发出请求并取回响应"。
 async fn fetch_service_response(
     client: &reqwest::Client,
     url: &str,
 ) -> Result<ServiceResponse, AppError> {
-    let resp = client
+    fetch_service_response_with(client, url, &[]).await
+}
+
+/// 带附加头的请求变体（ChatGPT origin/referer、iOS 客户端头等）
+async fn fetch_service_response_with(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &[(&str, &str)],
+) -> Result<ServiceResponse, AppError> {
+    let mut req = client
         .get(url)
         .header("user-agent", BROWSER_UA)
-        .header("accept-language", "en-US,en;q=0.9")
+        .header("accept-language", "en-US,en;q=0.9");
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| AppError::Network(format!("请求 {} 失败: {}", url, e)))?;
@@ -224,6 +495,251 @@ async fn fetch_service_response(
         final_url,
         body: body.chars().take(512 * 1024).collect(),
     })
+}
+
+/// 单服务探测分发：AI 服务走「单 GET + 纯分类器」；
+/// Netflix / Disney+ 需要多步交互，走各自专用探测。
+async fn probe_service(
+    client: &reqwest::Client,
+    service: UnlockService,
+    params: &UnlockCheckParams,
+) -> UnlockStatus {
+    match service {
+        UnlockService::Gemini => {
+            match fetch_service_response(client, service_url(service)).await {
+                Ok(resp) => classify_gemini(&resp, params),
+                Err(_) => UnlockStatus::Failed,
+            }
+        }
+        UnlockService::Claude => {
+            // 主判据：cdn-cgi/trace 的 loc=XX
+            if let Ok(resp) = fetch_service_response(client, CLAUDE_TRACE_URL).await {
+                if let Some(v) = classify_claude_trace(&resp) {
+                    return v;
+                }
+            }
+            // 回退：旧重定向判据（trace 端点结构变化/不可用时不至于整服务失明）
+            match fetch_service_response(client, CLAUDE_HOME_URL).await {
+                Ok(resp) => classify_claude_legacy(&resp, params),
+                Err(_) => UnlockStatus::Failed,
+            }
+        }
+        UnlockService::Chatgpt => {
+            // Web 层：cookie_requirements（补 platform.openai.com 头对齐 lmc999
+            // 侧现行实现，降低被 Cloudflare 归为异常流量的 403 误报）
+            let web = match fetch_service_response_with(
+                client,
+                CHATGPT_COOKIES_URL,
+                &[
+                    ("origin", "https://platform.openai.com"),
+                    ("referer", "https://platform.openai.com/"),
+                ],
+            )
+            .await
+            {
+                Ok(resp) => resp,
+                Err(_) => return UnlockStatus::Failed,
+            };
+            match classify_chatgpt_web(&web, params) {
+                UnlockStatus::Yes => {
+                    // Web 通过 → 叠加客户端探测：App 侧被挡 = 仅 Web 可用
+                    match fetch_service_response_with(
+                        client,
+                        CHATGPT_IOS_URL,
+                        &[
+                            ("user-agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/16G29 ChatGPT/3.0"),
+                            ("accept", "application/json"),
+                            ("x-requested-with", "com.openai.chatgpt"),
+                            ("referer", "https://chat.openai.com/"),
+                        ],
+                    )
+                    .await
+                    {
+                        Ok(r) if chatgpt_client_blocked(&r) => UnlockStatus::Risky,
+                        // 客户端探测网络失败不连坐：Web 判据已通过
+                        _ => UnlockStatus::Yes,
+                    }
+                }
+                other => other,
+            }
+        }
+        UnlockService::Netflix => probe_netflix(client).await,
+        UnlockService::Disney => probe_disney(client).await,
+        UnlockService::Youtube => {
+            match fetch_service_response(client, YOUTUBE_PREMIUM_URL).await {
+                Ok(resp) => classify_youtube(&resp),
+                Err(_) => UnlockStatus::Failed,
+            }
+        }
+    }
+}
+
+/// Netflix 探测：fast.com CDN API → title 双探
+async fn probe_netflix(client: &reqwest::Client) -> UnlockStatus {
+    // 步骤1：CDN 判定（403=IP 封禁；200 取 targets[0].location.country）
+    match fetch_service_response(client, NETFLIX_CDN_URL).await {
+        Ok(r) if r.status == 403 => return UnlockStatus::No,
+        Ok(r) if (200..300).contains(&r.status) => {
+            let region = serde_json::from_str::<serde_json::Value>(&r.body)
+                .ok()
+                .and_then(|v| {
+                    v.get("targets")?
+                        .get(0)?
+                        .get("location")?
+                        .get("country")?
+                        .as_str()
+                        .map(String::from)
+                });
+            if region.is_some() {
+                return UnlockStatus::Yes;
+            }
+        }
+        // CDN 异常（4xx/5xx/网络失败）：留给 title 双探兜底
+        _ => {}
+    }
+
+    // 步骤2：title 双探（跟随重定向后取最终状态码）
+    let non_original = netflix_title_status(client, "81280792").await;
+    let original = netflix_title_status(client, "70143836").await;
+    netflix_conclude(non_original, original)
+}
+
+async fn netflix_title_status(client: &reqwest::Client, title_id: &str) -> Option<u16> {
+    let url = format!("https://www.netflix.com/title/{}", title_id);
+    fetch_service_response(client, &url)
+        .await
+        .ok()
+        .map(|r| r.status)
+}
+
+/// Disney+ 探测：devices → token → graphql 三步（上游同款匿名设备流程）
+async fn probe_disney(client: &reqwest::Client) -> UnlockStatus {
+    // 步骤1：设备注册拿 assertion（403=IP 封禁）
+    let assertion = match client
+        .post(DISNEY_DEVICES_URL)
+        .header("user-agent", BROWSER_UA)
+        .header("authorization", DISNEY_AUTH)
+        .header("content-type", "application/json")
+        .body(DISNEY_ASSERTION)
+        .send()
+        .await
+    {
+        Ok(r) if r.status().as_u16() == 403 => return UnlockStatus::No,
+        Ok(r) => match r.json::<serde_json::Value>().await {
+            Ok(v) => match v.get("assertion").and_then(|a| a.as_str()) {
+                Some(a) => a.to_string(),
+                None => return UnlockStatus::Failed,
+            },
+            Err(_) => return UnlockStatus::Failed,
+        },
+        Err(_) => return UnlockStatus::Failed,
+    };
+
+    // 步骤2：token 交换拿 refresh_token（forbidden-location=封禁地区）
+    let token_body = DISNEY_TOKEN_BODY.replace("DISNEYASSERTION", &assertion);
+    let token_resp = match client
+        .post(DISNEY_TOKEN_URL)
+        .header("user-agent", BROWSER_UA)
+        .header("authorization", DISNEY_AUTH)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(token_body)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return UnlockStatus::Failed,
+    };
+    let token_status = token_resp.status().as_u16();
+    let token_text = token_resp.text().await.unwrap_or_default();
+    if token_text.contains("forbidden-location") || token_text.contains("403 ERROR") {
+        return UnlockStatus::No;
+    }
+    if !(200..300).contains(&token_status) {
+        return UnlockStatus::Failed;
+    }
+    let refresh_token = match serde_json::from_str::<serde_json::Value>(&token_text)
+        .ok()
+        .and_then(|v| v.get("refresh_token")?.as_str().map(String::from))
+    {
+        Some(t) => t,
+        None => return UnlockStatus::No,
+    };
+
+    // 步骤3：graphql 会话查询拿地区 + inSupportedLocation
+    let query = format!(
+        r#"{{"query":"mutation refreshToken($input: RefreshTokenInput!) {{refreshToken(refreshToken: $input) {{activeSession {{sessionId}}}}}}","variables":{{"input":{{"refreshToken":"{}"}}}}}}"#,
+        refresh_token
+    );
+    let gql_text = match client
+        .post(DISNEY_GRAPHQL_URL)
+        .header("user-agent", BROWSER_UA)
+        .header("authorization", DISNEY_AUTH)
+        .header("content-type", "application/json")
+        .body(query)
+        .send()
+        .await
+    {
+        Ok(r) if (200..300).contains(&r.status().as_u16()) => {
+            r.text().await.unwrap_or_default()
+        }
+        Ok(_) => return UnlockStatus::Failed,
+        Err(_) => return UnlockStatus::Failed,
+    };
+    let region = extract_json_string_field(&gql_text, "countryCode");
+    match region {
+        Some(r) => {
+            let supported = extract_json_bool_field(&gql_text, "inSupportedLocation");
+            disney_conclude(Some(&r), supported)
+        }
+        // graphql 无区域信息：主页兜底（region":"XX"）
+        None => match fetch_service_response(client, "https://www.disneyplus.com/").await {
+            Ok(resp) => match extract_disney_main_region(&resp.body) {
+                Some(_) => UnlockStatus::Yes,
+                None => UnlockStatus::No,
+            },
+            Err(_) => UnlockStatus::No,
+        },
+    }
+}
+
+/// 轻量 JSON 字段提取（graphql 响应无严格 schema，逐字段正则式扫描足够）
+fn extract_json_string_field(body: &str, field: &str) -> Option<String> {
+    let hay = body.as_bytes();
+    let mut probe = format!("\"{}\":", field).into_bytes();
+    probe.push(b'"');
+    let needle: &[u8] = &probe;
+    for i in 0..hay.len().saturating_sub(needle.len()) {
+        if &hay[i..i + needle.len()] == needle {
+            let start = i + needle.len();
+            let take: Vec<u8> = hay[start..]
+                .iter()
+                .copied()
+                .take_while(|&b| b != b'"' && b != b'\\')
+                .take(16)
+                .collect();
+            if !take.is_empty() {
+                return Some(String::from_utf8_lossy(&take).to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_json_bool_field(body: &str, field: &str) -> Option<bool> {
+    let hay = body.as_bytes();
+    let needle: &[u8] = &format!("\"{}\":", field).into_bytes();
+    for i in 0..hay.len().saturating_sub(needle.len()) {
+        if &hay[i..i + needle.len()] == needle {
+            let rest = &hay[i + needle.len()..];
+            if rest.starts_with(b"true") {
+                return Some(true);
+            }
+            if rest.starts_with(b"false") {
+                return Some(false);
+            }
+        }
+    }
+    None
 }
 
 /// 出口信息聚合（IP/归属国/hosting/proxy/ISP）
@@ -315,15 +831,6 @@ fn bool_field(v: &serde_json::Value, k: &str) -> Option<bool> {
     v.get(k).and_then(|x| x.as_bool())
 }
 
-/// 服务探测 URL
-pub fn service_url(service: UnlockService) -> &'static str {
-    match service {
-        UnlockService::Gemini => "https://gemini.google.com",
-        UnlockService::Claude => "https://claude.ai/",
-        UnlockService::Chatgpt => "https://api.openai.com/compliance/cookie_requirements",
-    }
-}
-
 /// 对"当前出口"执行一轮完整检测。
 ///
 /// `egress_port`：流量出口的本地 mixed 端口——主实例（selector 已被调用方
@@ -331,9 +838,9 @@ pub fn service_url(service: UnlockService) -> &'static str {
 /// 目标节点）传 port_base+i。检测语义两种通道完全一致。
 /// services 为空时只做 ip 层；with_ip=false 跳过 ip 层。
 ///
-/// 三服务 + ip 层全部并行：单服务经代理远端往返 2-5s，串行三服务 10-15s
+/// 各服务 + ip 层全部并行：单服务经代理远端往返 2-5s，串行六服务 15-30s
 /// 是单节点检测的耗时大头；各探测相互独立无共享状态，墙钟时间收敛到
-/// 最慢一路（约 5-8s）。
+/// 最慢一路（Disney+ 三步交互约 5-8s）。
 pub async fn check_current_exit(
     egress_port: u16,
     services: &[UnlockService],
@@ -359,10 +866,7 @@ pub async fn check_current_exit(
             let client = client.clone();
             let params = params.clone();
             async move {
-                let status = match fetch_service_response(&client, service_url(service)).await {
-                    Ok(resp) => classify_response(service, &resp, &params),
-                    Err(_) => UnlockStatus::Failed,
-                };
+                let status = probe_service(&client, service, &params).await;
                 ProbeOutcome::Service(service.as_str().to_string(), status)
             }
         });
@@ -431,136 +935,322 @@ mod tests {
         UnlockCheckParams::default()
     }
 
+    // ---- Gemini：三字码主判据 + marker 回退 ----
+
     #[test]
-    fn gemini_available_marker() {
-        let body = r#"},[45772048,null,false],[45631641,null,true,"XgpeRd"],"#;
+    fn gemini_available_via_alpha3_region() {
+        // 上游现行判据：,2,1,200,"USA" → 非封禁区即可用
+        let body = r#"someprefix,2,1,200,"USA",other"#;
+        let resp = test_response(200, "https://gemini.google.com/", body);
+        assert_eq!(classify_gemini(&resp, &params()), UnlockStatus::Yes);
+    }
+
+    #[test]
+    fn gemini_blocked_region_via_alpha3() {
+        let body = r#"],[2,1,200,"HKG"],["other"#;
         let resp = test_response(200, "https://gemini.google.com/", body);
         assert_eq!(
-            classify_response(UnlockService::Gemini, &resp, &params()),
-            UnlockStatus::Yes
+            classify_gemini(&resp, &params()),
+            UnlockStatus::No,
+            "封禁区三字码必须判 No"
         );
     }
 
     #[test]
-    fn gemini_region_blocked_page_is_200_without_marker() {
-        // Gemini 封锁页同样返回 200，正文无 marker
+    fn gemini_falls_back_to_settings_marker() {
+        // 主判据无三字码时回退旧 marker（混淆 ID 轮换期间的自救通道）
+        let body = r#"},[45772048,null,false],[45631641,null,true,"XgpeRd"],"#;
+        let resp = test_response(200, "https://gemini.google.com/", body);
+        assert_eq!(classify_gemini(&resp, &params()), UnlockStatus::Yes);
+    }
+
+    #[test]
+    fn gemini_custom_marker_from_settings_overrides_default() {
+        // Google 再轮换混淆 ID 后用户改 settings——新 marker 必须立即生效
+        let mut p = params();
+        p.gemini_marker = "99999999,null,true".to_string();
+        let resp = test_response(200, "https://gemini.google.com/", "xx99999999,null,trueyy");
+        assert_eq!(classify_gemini(&resp, &p), UnlockStatus::Yes);
+        // 默认 marker 不再命中且无三字码 → No
+        assert_eq!(classify_gemini(&resp, &params()), UnlockStatus::No);
+    }
+
+    #[test]
+    fn gemini_region_blocked_page_is_200_without_any_marker() {
         let body = "<html>Not available in your country</html>";
         let resp = test_response(200, "https://gemini.google.com/", body);
-        assert_eq!(
-            classify_response(UnlockService::Gemini, &resp, &params()),
-            UnlockStatus::No
-        );
+        assert_eq!(classify_gemini(&resp, &params()), UnlockStatus::No);
     }
 
     #[test]
     fn gemini_403_is_ip_risk_control() {
         let resp = test_response(403, "https://gemini.google.com/", "");
-        assert_eq!(
-            classify_response(UnlockService::Gemini, &resp, &params()),
-            UnlockStatus::Risky
-        );
+        assert_eq!(classify_gemini(&resp, &params()), UnlockStatus::Risky);
     }
 
     #[test]
     fn gemini_network_error_is_failed() {
         let resp = test_response(502, "https://gemini.google.com/", "");
+        assert_eq!(classify_gemini(&resp, &params()), UnlockStatus::Failed);
+    }
+
+    // ---- Claude：trace 主判据 + 重定向回退 ----
+
+    #[test]
+    fn claude_trace_available_region() {
+        let body = "fl=abc\nip=1.2.3.4\nloc=US\ntls=HTTP/2\n";
+        let resp = test_response(200, "https://claude.ai/cdn-cgi/trace", body);
         assert_eq!(
-            classify_response(UnlockService::Gemini, &resp, &params()),
-            UnlockStatus::Failed
+            classify_claude_trace(&resp),
+            Some(UnlockStatus::Yes),
+            "非封禁区 loc 必须判 Yes"
         );
     }
 
     #[test]
-    fn claude_available_redirects_to_login() {
-        // 实测修正：可用地区现在 302 → claude.ai/login（原脚本判据已过时）
+    fn claude_trace_blocked_region() {
+        let body = "loc=CN\n";
+        let resp = test_response(200, "https://claude.ai/cdn-cgi/trace", body);
+        assert_eq!(
+            classify_claude_trace(&resp),
+            Some(UnlockStatus::No),
+            "封禁区 loc 必须判 No"
+        );
+    }
+
+    #[test]
+    fn claude_trace_without_loc_is_inconclusive() {
+        let body = "fl=abc\nip=1.2.3.4\n";
+        let resp = test_response(200, "https://claude.ai/cdn-cgi/trace", body);
+        assert_eq!(classify_claude_trace(&resp), None, "无 loc 应回退旧判据");
+    }
+
+    #[test]
+    fn claude_trace_403_is_risky() {
+        let resp = test_response(403, "https://claude.ai/cdn-cgi/trace", "");
+        assert_eq!(classify_claude_trace(&resp), Some(UnlockStatus::Risky));
+    }
+
+    #[test]
+    fn claude_legacy_available_redirects_to_login() {
         let resp = test_response(200, "https://claude.ai/login", "");
-        assert_eq!(
-            classify_response(UnlockService::Claude, &resp, &params()),
-            UnlockStatus::Yes
-        );
+        assert_eq!(classify_claude_legacy(&resp, &params()), UnlockStatus::Yes);
     }
 
     #[test]
-    fn claude_region_block_redirect() {
+    fn claude_legacy_accepts_claude_com_domain_migration() {
+        // Anthropic 域名迁移后 login 落点换成 claude.com 也不得误判
+        let resp = test_response(200, "https://claude.com/login", "");
+        assert_eq!(classify_claude_legacy(&resp, &params()), UnlockStatus::Yes);
+    }
+
+    #[test]
+    fn claude_legacy_region_block_redirect() {
         let resp = test_response(
             200,
-            "https://www.anthropic.com/app-unavailable-in-region",
+            "https://claude.com/app-unavailable-in-region",
             "",
         );
-        assert_eq!(
-            classify_response(UnlockService::Claude, &resp, &params()),
-            UnlockStatus::No
-        );
+        assert_eq!(classify_claude_legacy(&resp, &params()), UnlockStatus::No);
     }
 
     #[test]
-    fn claude_cloudflare_403_is_risky() {
+    fn claude_legacy_cloudflare_403_is_risky() {
         let resp = test_response(403, "https://claude.ai/", "Just a moment...");
-        assert_eq!(
-            classify_response(UnlockService::Claude, &resp, &params()),
-            UnlockStatus::Risky
-        );
+        assert_eq!(classify_claude_legacy(&resp, &params()), UnlockStatus::Risky);
     }
 
     #[test]
-    fn claude_unreachable_is_failed() {
+    fn claude_legacy_unreachable_is_failed() {
         let resp = test_response(502, "https://claude.ai/", "");
-        assert_eq!(
-            classify_response(UnlockService::Claude, &resp, &params()),
-            UnlockStatus::Failed
+        assert_eq!(classify_claude_legacy(&resp, &params()), UnlockStatus::Failed);
+    }
+
+    // ---- ChatGPT：Web 层 + 客户端探测 ----
+
+    #[test]
+    fn chatgpt_web_available() {
+        let resp = test_response(
+            200,
+            "https://api.openai.com/compliance/cookie_requirements",
+            "{}",
         );
+        assert_eq!(classify_chatgpt_web(&resp, &params()), UnlockStatus::Yes);
     }
 
     #[test]
-    fn chatgpt_available() {
-        let resp = test_response(200, "https://api.openai.com/compliance/cookie_requirements", "{}");
-        assert_eq!(
-            classify_response(UnlockService::Chatgpt, &resp, &params()),
-            UnlockStatus::Yes
-        );
-    }
-
-    #[test]
-    fn chatgpt_unsupported_country() {
+    fn chatgpt_web_unsupported_country() {
         let body = r#"{"error":"unsupported_country"}"#;
-        let resp = test_response(200, "https://api.openai.com/compliance/cookie_requirements", body);
-        assert_eq!(
-            classify_response(UnlockService::Chatgpt, &resp, &params()),
-            UnlockStatus::No
-        );
+        let resp =
+            test_response(200, "https://api.openai.com/compliance/cookie_requirements", body);
+        assert_eq!(classify_chatgpt_web(&resp, &params()), UnlockStatus::No);
     }
 
     #[test]
-    fn chatgpt_cf_challenge_403() {
+    fn chatgpt_web_cf_challenge_403() {
         let resp = test_response(403, "https://api.openai.com/", "_cf_chl_opt");
-        assert_eq!(
-            classify_response(UnlockService::Chatgpt, &resp, &params()),
-            UnlockStatus::Risky
-        );
+        assert_eq!(classify_chatgpt_web(&resp, &params()), UnlockStatus::Risky);
     }
 
     #[test]
-    fn custom_marker_from_settings_overrides_default() {
-        // Google 轮换混淆 ID 后用户改 settings——新 marker 必须立即生效
-        let mut p = params();
-        p.gemini_marker = "99999999,null,true".to_string();
-        let resp = test_response(200, "https://gemini.google.com/", "xx99999999,null,trueyy");
-        assert_eq!(
-            classify_response(UnlockService::Gemini, &resp, &p),
-            UnlockStatus::Yes
-        );
-        // 默认 marker 不再命中
-        assert_eq!(
-            classify_response(UnlockService::Gemini, &resp, &params()),
-            UnlockStatus::No
-        );
+    fn chatgpt_client_vpn_marker_means_web_only() {
+        // 客户端探测命中 vpn 文案 = App 侧被挡（仅 Web 可用）
+        let resp = test_response(200, "https://ios.chat.openai.com/", "VPN detected");
+        assert!(chatgpt_client_blocked(&resp));
     }
+
+    #[test]
+    fn chatgpt_client_disallowed_isp_marker_blocks() {
+        let resp = test_response(
+            200,
+            "https://ios.chat.openai.com/",
+            "{\"error\":\"disallowed ISP\"}",
+        );
+        assert!(chatgpt_client_blocked(&resp));
+    }
+
+    #[test]
+    fn chatgpt_client_ok_response_does_not_block() {
+        let resp = test_response(200, "https://ios.chat.openai.com/", "{\"ok\":true}");
+        assert!(!chatgpt_client_blocked(&resp));
+    }
+
+    #[test]
+    fn chatgpt_client_non_2xx_not_treated_as_blocked() {
+        // 探测端 502 不连坐成风控
+        let resp = test_response(502, "https://ios.chat.openai.com/", "");
+        assert!(!chatgpt_client_blocked(&resp));
+    }
+
+    // ---- Netflix ----
+
+    #[test]
+    fn netflix_full_unlock_via_non_original_title() {
+        assert_eq!(netflix_conclude(Some(200), Some(200)), UnlockStatus::Yes);
+        assert_eq!(netflix_conclude(Some(301), None), UnlockStatus::Yes);
+    }
+
+    #[test]
+    fn netflix_originals_only_is_risky() {
+        // 非自制剧 404 且自制剧可达 = 仅自制剧（部分可用）
+        assert_eq!(netflix_conclude(Some(404), Some(200)), UnlockStatus::Risky);
+    }
+
+    #[test]
+    fn netflix_banned_403_is_no() {
+        assert_eq!(netflix_conclude(Some(403), None), UnlockStatus::No);
+        assert_eq!(netflix_conclude(None, Some(403)), UnlockStatus::No);
+    }
+
+    #[test]
+    fn netflix_all_unreachable_is_failed() {
+        assert_eq!(netflix_conclude(None, None), UnlockStatus::Failed);
+    }
+
+    #[test]
+    fn netflix_ambiguous_is_no() {
+        // 页面可达但无结论（如均 404）= 不算解锁
+        assert_eq!(netflix_conclude(Some(404), Some(404)), UnlockStatus::No);
+    }
+
+    // ---- Disney+ ----
+
+    #[test]
+    fn disney_supported_region_is_yes() {
+        assert_eq!(disney_conclude(Some("US"), Some(true)), UnlockStatus::Yes);
+    }
+
+    #[test]
+    fn disney_jp_special_case_is_yes() {
+        // JP 在 graphql 恒不返回 true 但实际已解锁（上游特判）
+        assert_eq!(disney_conclude(Some("JP"), Some(false)), UnlockStatus::Yes);
+    }
+
+    #[test]
+    fn disney_soon_or_unsupported_is_no() {
+        assert_eq!(
+            disney_conclude(Some("XX"), Some(false)),
+            UnlockStatus::No,
+            "即将上线/不支持地区当前不可用"
+        );
+        assert_eq!(disney_conclude(None, Some(true)), UnlockStatus::No);
+    }
+
+    #[test]
+    fn disney_graphql_field_extraction() {
+        let body = r#"{"data":{"refreshToken":{"activeSession":{"sessionId":"x","location":{"countryCode":"SG","inSupportedLocation":true}}}}}"#;
+        assert_eq!(
+            extract_json_string_field(body, "countryCode").as_deref(),
+            Some("SG")
+        );
+        assert_eq!(extract_json_bool_field(body, "inSupportedLocation"), Some(true));
+    }
+
+    #[test]
+    fn disney_main_page_region_extraction() {
+        let body = r#"window.__data = {"session":{},"region":"JP"};"#;
+        assert_eq!(extract_disney_main_region(body).as_deref(), Some("JP"));
+    }
+
+    // ---- YouTube ----
+
+    #[test]
+    fn youtube_available_with_positive_keyword() {
+        let body = r#"<html>YouTube Premium and ad-free viewing</html>"#;
+        let resp = test_response(200, "https://www.youtube.com/premium?hl=en", body);
+        assert_eq!(classify_youtube(&resp), UnlockStatus::Yes);
+    }
+
+    #[test]
+    fn youtube_not_available_page_is_no() {
+        let body = "Premium is not available in your country";
+        let resp = test_response(200, "https://www.youtube.com/premium?hl=en", body);
+        assert_eq!(classify_youtube(&resp), UnlockStatus::No);
+    }
+
+    #[test]
+    fn youtube_cn_redirect_is_no() {
+        let body = r#"href="https://www.google.cn/""#;
+        let resp = test_response(200, "https://www.youtube.com/premium?hl=en", body);
+        assert_eq!(classify_youtube(&resp), UnlockStatus::No);
+    }
+
+    #[test]
+    fn youtube_page_without_premium_keywords_is_no() {
+        // 页面可达但无正向关键词：不得仅凭可达判可用
+        let body = "<html>普通首页</html>";
+        let resp = test_response(200, "https://www.youtube.com/premium?hl=en", body);
+        assert_eq!(classify_youtube(&resp), UnlockStatus::No);
+    }
+
+    #[test]
+    fn youtube_network_error_is_failed() {
+        let resp = test_response(502, "https://www.youtube.com/premium?hl=en", "");
+        assert_eq!(classify_youtube(&resp), UnlockStatus::Failed);
+    }
+
+    // ---- 通用 ----
 
     #[test]
     fn service_roundtrip() {
-        for s in [UnlockService::Gemini, UnlockService::Claude, UnlockService::Chatgpt] {
+        for s in ALL_SERVICES {
             assert_eq!(UnlockService::from_str_value(s.as_str()), Some(s));
         }
         assert_eq!(UnlockService::from_str_value("nope"), None);
+    }
+
+    #[test]
+    fn services_from_settings_respects_enabled_set() {
+        let mut s = crate::commands::settings::AppSettings::default();
+        // 空 = 全部启用
+        assert_eq!(services_from_settings(&s).len(), 6);
+        s.unlock_services_enabled = vec!["gemini".to_string(), "youtube".to_string()];
+        let got = services_from_settings(&s);
+        assert_eq!(got.len(), 2);
+        assert!(got.contains(&UnlockService::Gemini));
+        assert!(got.contains(&UnlockService::Youtube));
+        // 未知条目忽略
+        s.unlock_services_enabled = vec!["bogus".to_string()];
+        assert!(services_from_settings(&s).is_empty());
     }
 }

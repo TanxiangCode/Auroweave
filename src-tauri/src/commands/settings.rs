@@ -285,6 +285,11 @@ pub struct AppSettings {
     #[serde(default)]
     pub unlock_chatgpt_block_marker: String,
 
+    /// 解锁检测启用站点（gemini/claude/chatgpt/netflix/disney/youtube；
+    /// 空 = 全部启用。批量与单点不传 services 时消费此配置）
+    #[serde(default)]
+    pub unlock_services_enabled: Vec<String>,
+
     // 测试内核实例（plan-N）：端口基址与探测并发
     /// test-core 专属端口基址（0 = 内置默认 40040；冲突时自动 +1000 偏移）
     #[serde(default)]
@@ -401,6 +406,8 @@ impl Default for AppSettings {
             unlock_gemini_marker: String::new(),
             unlock_claude_block_marker: String::new(),
             unlock_chatgpt_block_marker: String::new(),
+            // 解锁站点（默认空 = 全部六项启用）
+            unlock_services_enabled: Vec::new(),
 
             // 测试内核实例（plan-N）：0 = 默认基址；并发默认 8
             test_core_port_base: 0,
