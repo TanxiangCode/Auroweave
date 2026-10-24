@@ -636,6 +636,15 @@ impl NodeProbe {
         self.stable_rtt()
     }
 
+    /// 在 fresh 窗口内是否有过一次探测样本（成功或失败皆算）
+    ///
+    /// 扫池收敛的覆盖判据：「全员探过一轮」不要求全员健康——失败节点同样
+    /// 提供了确定信息（排除出候选），等待它们重探只会推迟收敛。
+    pub fn has_fresh_sample(&self, now: i64, max_age_ms: i64) -> bool {
+        let last = self.last_ok_at.max(self.last_failed_at);
+        matches!(last, Some(t) if now - t <= max_age_ms)
+    }
+
     /// 记录一次「手动测延迟失败」（用户在代理页手动触发的批量延迟测试）
     ///
     /// 与 [`Self::record_failure`] 的区别：**不增 fail_streak、不进退避**。
@@ -808,6 +817,21 @@ impl ProbeTable {
             .filter(|n| n.effective_rtt(now, max_age_ms).is_some())
             .count();
         (healthy, self.nodes.len())
+    }
+
+    /// members 中在 fresh 窗口内有过探测样本（成功或失败）的节点数
+    ///
+    /// 扫池收敛的覆盖计数：达到 `members.len()` 即一轮扫池完成。
+    pub fn fresh_sample_count(&self, members: &[String], now: i64, max_age_ms: i64) -> usize {
+        members
+            .iter()
+            .filter(|tag| {
+                self.nodes
+                    .get(*tag)
+                    .map(|n| n.has_fresh_sample(now, max_age_ms))
+                    .unwrap_or(false)
+            })
+            .count()
     }
 
     /// 新鲜成功成员列表（保持传入顺序，负载均衡轮换用）

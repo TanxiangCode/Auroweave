@@ -268,7 +268,8 @@ async fn guard_fails_over_when_current_node_dies() {
     .with_client(client.clone());
 
     // 确认初始状态：auto 选中 DEAD（内核真相，不是内存里的观测缓存）
-    let (now_sel, members) = sel.current_group_state().await.expect("读不到 auto 组状态");
+    let (now_sel, members, _root_now) =
+        sel.current_group_state().await.expect("读不到 auto 组状态");
     eprintln!("初始 auto.now = {:?}，成员 {:?}", now_sel, members);
     assert_eq!(now_sel, "DEAD", "前置：auto 应选中 DEAD");
 

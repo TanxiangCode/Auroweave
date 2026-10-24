@@ -39,6 +39,10 @@ const EMERGENCY_STALE_FACTOR: i64 = 10;
 pub struct SelectorConfig {
     /// 被控的组 tag
     pub group_tag: String,
+    /// 顶层 selector 组 tag（route.final）：路径感知门控的观察对象。
+    /// 顶层当前不指向被控组 = 用户手动接管（地区组/裸节点直挂），优选降级为
+    /// 只入队写缓存不切换；回归沿（顶层切回被控组）立即取队中最优切一次。
+    pub root_group: String,
     /// 新候选至少要比当前快这么多毫秒才值得切换
     pub min_gain_ms: u16,
     /// 两次切换之间的最小间隔（防止连续抖动）
@@ -51,6 +55,7 @@ impl Default for SelectorConfig {
     fn default() -> Self {
         Self {
             group_tag: "auto".to_string(),
+            root_group: "proxy".to_string(),
             // 实测候选间延迟差异常在几十毫秒；50ms 阈值过滤噪声，
             // 又不至于让明显更快的节点（差 200ms+）被忽略
             min_gain_ms: 50,
@@ -176,6 +181,34 @@ pub fn decide(
     }
 }
 
+/// 事件性升级（纯函数）：扫池收敛 / 手动接管回归沿到来、常规决策因迟滞
+/// （增益不足/驻留期）Hold 时，直接切到全局最优。
+///
+/// 不升级的情形：非事件轮次、用户手选 pin（显式意图优先于收敛最优）、
+/// 最优就是当前节点（无需动）、常规决策已是 Switch（emergency 优先级更高，
+/// 不得被改写语义）。
+fn upgrade_hold_for_event(
+    d: &Decision,
+    event: bool,
+    user_pinned: bool,
+    best: Option<(&str, u16)>,
+    current: &str,
+) -> Decision {
+    if !event || user_pinned || !matches!(d, Decision::Hold) {
+        return d.clone();
+    }
+    match best {
+        Some((cand, rtt)) if cand != current => Decision::Switch {
+            from: current.to_string(),
+            to: cand.to_string(),
+            rtt_ms: rtt,
+            emergency: false,
+            fast: true,
+        },
+        _ => d.clone(),
+    }
+}
+
 /// 挂起级别——谁需要被挡住
 ///
 /// 两级的必要性：selector 轮换降级会**临时改用户真实出口**，这时守卫测的不是
@@ -259,6 +292,13 @@ pub struct AutoSelector {
     suspend: Arc<SuspendState>,
     /// 「无候选」状态告警去重：全池皆坏时避免每秒一条 debug 日志刷屏
     no_candidate_logged: AtomicBool,
+    /// 路径感知门控：上一轮观测到顶层不指向被控组（用户手动接管）。
+    /// 探测与表更新不经 run_once，照常进行（= 只入队写缓存）；切换暂停，
+    /// 回归沿（顶层切回被控组）时立即取队中最优切一次。
+    taken_over: AtomicBool,
+    /// 扫池收敛待决：成员集变更时置位；可选集全员有新鲜样本的那一刻做一次
+    /// 忽略增益阈值的收敛切换到全局最优（「探完切最优」），随后回归常规迟滞。
+    pending_convergence: AtomicBool,
 }
 
 impl AutoSelector {
@@ -274,6 +314,8 @@ impl AutoSelector {
             switch_lock: tokio::sync::Mutex::new(()),
             suspend: Arc::new(SuspendState::default()),
             no_candidate_logged: AtomicBool::new(false),
+            taken_over: AtomicBool::new(false),
+            pending_convergence: AtomicBool::new(false),
         }
     }
 
@@ -294,7 +336,14 @@ impl AutoSelector {
     }
 
     /// 设置候选成员（组内节点列表）
+    ///
+    /// 成员集变化（订阅刷新/首次挂载）= 新一轮扫池：置位收敛待决标志，
+    /// 全员探完做一次「切到全局最优」；内容不变则不打扰在途的扫池周期。
     pub async fn set_members(&self, members: Vec<String>) {
+        let changed = *self.members.read().await != members;
+        if changed {
+            self.pending_convergence.store(true, Ordering::Relaxed);
+        }
         *self.members.write().await = members;
     }
 
@@ -302,14 +351,20 @@ impl AutoSelector {
         self.cfg.read().await.clone()
     }
 
-    /// 读内核当前选择 + 被控组的真实成员列表（同一次 GET /proxies）
+    /// 读内核当前选择 + 被控组的真实成员列表 + 顶层组当前选择（同一次 GET /proxies）
     ///
     /// 成员列表是**内核真相**：探测面的 members 来自订阅聚合解析结果，可能
     /// 包含被 ConfigBuilder 排除出 auto 组的 tag（公告/伪节点、保留名冲突），
     /// 对它们发 PUT 会被内核 400 拒绝——2026-10-16 实录：SKYLUMO.CC
     /// （.cc 结尾被判伪节点）反复触发「切换失败 → 无健康候选」。
-    pub async fn current_group_state(&self) -> Option<(String, Vec<String>)> {
-        let group_tag = self.cfg.read().await.group_tag.clone();
+    ///
+    /// 顶层选择（root_now）供路径感知门控：None = 配置里没有该组（自定义
+    /// 拓扑），门控退化为旧行为（不拦截）。
+    pub async fn current_group_state(&self) -> Option<(String, Vec<String>, Option<String>)> {
+        let (group_tag, root_group) = {
+            let c = self.cfg.read().await;
+            (c.group_tag.clone(), c.root_group.clone())
+        };
         let json = self.client.get_proxies().await.ok()?;
         let group = json.get("proxies")?.get(&group_tag)?;
         let now = group.get("now")?.as_str()?.to_string();
@@ -322,7 +377,13 @@ impl AutoSelector {
                     .collect()
             })
             .unwrap_or_default();
-        Some((now, members))
+        let root_now = json
+            .get("proxies")
+            .and_then(|p| p.get(&root_group))
+            .and_then(|g| g.get("now"))
+            .and_then(|n| n.as_str())
+            .map(String::from);
+        Some((now, members, root_now))
     }
 
     /// 记录一次用户手选（proxy_select_node 成功后调用，**任意组**）
@@ -417,6 +478,21 @@ impl AutoSelector {
         *self.last_switch_at.read().await
     }
 
+    #[cfg(test)]
+    pub fn pending_convergence_for_test(&self) -> bool {
+        self.pending_convergence.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn disarm_convergence_for_test(&self) {
+        self.pending_convergence.store(false, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub fn taken_over_for_test(&self) -> bool {
+        self.taken_over.load(Ordering::Relaxed)
+    }
+
     /// 执行一轮选点：读表 → 决策 → 下发
     ///
     /// 全程持 [`Self::switch_lock`]：probe 调度 tick 与健康守卫的 emergency
@@ -453,7 +529,7 @@ impl AutoSelector {
         }
 
         // 当前选择以内核为准（用户可能手动切过）；内核不可用则本轮不动
-        let (current, group_members) = match self.current_group_state().await {
+        let (current, group_members, root_now) = match self.current_group_state().await {
             Some(state) => state,
             None => {
                 log::debug!("[selector] Hold：内核 auto 组状态不可用");
@@ -461,6 +537,27 @@ impl AutoSelector {
             }
         };
         *self.last_current.write().await = Some(current.clone());
+
+        // 路径感知门控：顶层（默认 proxy 组）当前不指向被控组 = 用户手动
+        // 接管了别的路径（地区组/裸节点直挂顶层）。此时切被控组对用户流量
+        // 毫无作用、只制造无谓抖动——优选降级为「只入队写缓存」（探测与表
+        // 更新不经 run_once，照常进行）；观测到回归沿（顶层切回被控组）时
+        // 立即取队中最优切一次。顶层组缺失（自定义拓扑）保持旧行为不拦截。
+        let root_routes_here = root_now
+            .as_deref()
+            .map(|n| n == cfg.group_tag)
+            .unwrap_or(true);
+        if !root_routes_here {
+            if !self.taken_over.swap(true, Ordering::Relaxed) {
+                log::info!(
+                    "[selector] 顶层 {} 指向 {}（用户手动接管），优选暂停切换、探测照常入队",
+                    cfg.root_group,
+                    root_now.as_deref().unwrap_or("?")
+                );
+            }
+            return Decision::Hold;
+        }
+        let returned_from_takeover = self.taken_over.swap(false, Ordering::Relaxed);
 
         // 可选集 = 探测面成员 ∩ 内核真实组成员。
         // 探测面 members 来自聚合解析结果，可能包含被 ConfigBuilder 排除出
@@ -529,6 +626,28 @@ impl AutoSelector {
             )
         };
 
+        // 扫池收敛：成员集变更后的第一轮「可选集全员有新鲜样本」完成时刻，
+        // 做一次忽略增益阈值的切换到全局最优（「全部探查完毕再切最优」），
+        // 之后回归常规迟滞。覆盖判据含失败节点（探过即算），手选 pin 与
+        // 挂起照常生效——收敛不是故障转移，不得覆盖用户显式意图。
+        let convergence_ready = self.pending_convergence.load(Ordering::Relaxed)
+            && {
+                let covered = {
+                    let t = self.table.read().await;
+                    t.fresh_sample_count(&selectable, now, cfg.fresh_ms)
+                };
+                if covered >= selectable.len() {
+                    self.pending_convergence.store(false, Ordering::Relaxed);
+                    log::info!(
+                        "[selector] 扫池完成（{} 节点全部有新鲜样本），执行收敛判定",
+                        selectable.len()
+                    );
+                    true
+                } else {
+                    false
+                }
+            };
+
         let d = decide(
             &current,
             current_rtt,
@@ -538,6 +657,16 @@ impl AutoSelector {
             *self.last_switch_at.read().await,
             now,
             user_pinned,
+        );
+
+        // 事件性升级：扫池收敛 / 手动接管回归沿到来，而常规决策因迟滞 Hold
+        // 时，直接切到全局最优（fast 语义：先保可用/回归即用最优）。
+        let d = upgrade_hold_for_event(
+            &d,
+            convergence_ready || returned_from_takeover,
+            user_pinned,
+            best_ref,
+            &current,
         );
 
         if let Decision::Switch { to, rtt_ms, emergency, fast, .. } = &d {
@@ -710,6 +839,96 @@ mod tests {
         // u16 加法溢出防护：65535 + 50 在 u16 下会回绕成 85，从而误判为「不够快」
         let d = decide("A", Some(u16::MAX), false, Some(("B", 1)), &cfg(), None, NOW, false);
         assert!(matches!(d, Decision::Switch { .. }));
+    }
+
+    // ---- 事件性升级（扫池收敛 / 手动接管回归沿）----
+
+    /// 收敛事件把迟滞 Hold 升级为「切到全局最优」：增益阈值与驻留期都不适用
+    #[test]
+    fn convergence_event_upgrades_hysteresis_hold() {
+        // B 只快 30ms（< 50ms 阈值），常规决策是 Hold；收敛事件必须升级为切换
+        let regular = decide("A", Some(800), false, Some(("B", 770)), &cfg(), Some(NOW), NOW, false);
+        assert_eq!(regular, Decision::Hold);
+        let upgraded = upgrade_hold_for_event(&regular, true, false, Some(("B", 770)), "A");
+        assert!(matches!(
+            upgraded,
+            Decision::Switch { to, emergency: false, fast: true, .. } if to == "B"
+        ));
+    }
+
+    /// 手选 pin 优先于收敛最优：显式意图不被事件性升级覆盖
+    #[test]
+    fn convergence_event_respects_user_pin() {
+        let regular = decide("A", Some(800), false, Some(("B", 770)), &cfg(), Some(NOW), NOW, false);
+        assert_eq!(
+            upgrade_hold_for_event(&regular, true, true, Some(("B", 770)), "A"),
+            Decision::Hold,
+            "pin 期间收敛事件也不得切换"
+        );
+    }
+
+    /// 最优即当前节点（或无候选）时无事可做；非事件轮次不升级
+    #[test]
+    fn convergence_event_no_op_when_best_is_current_or_absent() {
+        let hold = Decision::Hold;
+        assert_eq!(
+            upgrade_hold_for_event(&hold, true, false, Some(("A", 100)), "A"),
+            Decision::Hold,
+            "最优就是当前节点，无需切换"
+        );
+        assert_eq!(
+            upgrade_hold_for_event(&hold, true, false, None, "A"),
+            Decision::Hold
+        );
+        assert_eq!(
+            upgrade_hold_for_event(&hold, false, false, Some(("B", 1)), "A"),
+            Decision::Hold,
+            "非事件轮次保持常规迟滞"
+        );
+    }
+
+    /// emergency 决策语义不被事件性升级改写（已是 Switch，原样保留）
+    #[test]
+    fn convergence_event_does_not_touch_emergency() {
+        let emergency = decide("A", None, true, Some(("B", 990)), &cfg(), None, NOW, false);
+        assert!(matches!(emergency, Decision::Switch { emergency: true, .. }));
+        assert!(matches!(
+            upgrade_hold_for_event(&emergency, true, false, Some(("B", 990)), "A"),
+            Decision::Switch { emergency: true, .. }
+        ));
+    }
+
+    /// 成员集变更上弦收敛待决；内容不变不得重置（避免每次订阅刷新都多切一次）
+    #[tokio::test]
+    async fn set_members_arms_convergence_only_on_change() {
+        let table = Arc::new(RwLock::new(ProbeTable::new()));
+        let sel = AutoSelector::new(cfg(), table);
+        assert!(!sel.pending_convergence_for_test(), "前置：未上弦");
+        sel.set_members(vec!["A".into(), "B".into()]).await;
+        assert!(sel.pending_convergence_for_test(), "成员变更必须上弦");
+        // 模拟收敛已消费（run_once 内部置 false），同内容刷新不得重新上弦
+        sel.disarm_convergence_for_test();
+        sel.set_members(vec!["A".into(), "B".into()]).await;
+        assert!(
+            !sel.pending_convergence_for_test(),
+            "内容相同不得重复上弦（否则每次订阅刷新都多切一次）"
+        );
+        sel.set_members(vec!["A".into()]).await;
+        assert!(sel.pending_convergence_for_test(), "成员集真变更需重新上弦");
+    }
+
+    /// 扫池覆盖计数：成功/失败样本都算覆盖，陈旧与缺失不算
+    #[test]
+    fn fresh_sample_count_covers_success_and_failure() {
+        let mut t = ProbeTable::new();
+        let members: Vec<String> = vec!["ok".into(), "dead".into(), "stale".into(), "missing".into()];
+        t.reset_to(&members, NOW);
+        t.get_mut("ok").unwrap().record_success(100, NOW);
+        t.get_mut("dead").unwrap().record_failure(FailureClass::Timeout, NOW);
+        t.get_mut("stale").unwrap().record_success(100, NOW - 300_000);
+        assert_eq!(t.fresh_sample_count(&members, NOW, 120_000), 2);
+        // 部分成员列表：只统计传入的成员
+        assert_eq!(t.fresh_sample_count(&["stale".to_string()], NOW, 120_000), 0);
     }
 
     // ---- 故障转移（2026-09-28 回归）----
