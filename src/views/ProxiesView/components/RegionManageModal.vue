@@ -9,6 +9,7 @@ import BaseIcon from "@/components/common/BaseIcon.vue";
 import { useProxyStore } from "@/stores/proxy.store";
 import { useRegionRules } from "../hooks/useRegionRules";
 import { builtinRegionGroups } from "../utils/builtin-regions";
+import { UNLOCK_SERVICE_META } from "@/stores/unlock.store";
 import { ref, computed } from "vue";
 import SvgIcon from "@/components/common/SvgIcon.vue";
 import { groupDisplayName } from "@/utils/region";
@@ -123,9 +124,9 @@ const {
               @input="editingRule.unlock = { service: ($event.target as HTMLSelectElement).value as any, status: editingRule.unlock?.status ?? 'yes' }"
               class="form-input"
             >
-              <option value="gemini">Gemini 可用性</option>
-              <option value="claude">Claude 可用性</option>
-              <option value="chatgpt">ChatGPT 可用性</option>
+              <option v-for="(meta, id) in UNLOCK_SERVICE_META" :key="id" :value="id">
+                {{ meta.label }} 可用性
+              </option>
             </select>
             <select
               :value="editingRule.unlock?.status ?? 'yes'"

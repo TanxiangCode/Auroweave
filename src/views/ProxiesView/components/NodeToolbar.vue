@@ -11,6 +11,13 @@ import { ref } from "vue";
 import SvgIcon from "@/components/common/SvgIcon.vue";
 import type { NodeSortConfig } from "@/types";
 import { groupDisplayName } from "@/utils/region";
+import { UNLOCK_SERVICE_META } from "@/stores/unlock.store";
+
+/** 解锁筛选下拉选项：每服务一组「可用/封锁」（与后端 UnlockService 枚举同源） */
+const unlockFilterOptions = Object.entries(UNLOCK_SERVICE_META).flatMap(([id, meta]) => [
+  { value: `${id}:yes`, label: `${meta.label} 可用` },
+  { value: `${id}:no`, label: `${meta.label} 封锁` },
+]);
 
 withDefaults(
   defineProps<{
@@ -171,11 +178,9 @@ function closeFilterMenu() {
           @change="emit('update:unlockFilter', ($event.target as HTMLSelectElement).value); closeFilterMenu()"
         >
           <option value="">全部节点</option>
-          <option value="gemini:yes">Gemini 可用</option>
-          <option value="claude:yes">Claude 可用</option>
-          <option value="chatgpt:yes">ChatGPT 可用</option>
-          <option value="gemini:no">Gemini 封锁</option>
-          <option value="claude:no">Claude 封锁</option>
+          <option v-for="opt in unlockFilterOptions" :key="opt.value" :value="opt.value">
+            {{ opt.label }}
+          </option>
         </select>
       </div>
     </details>

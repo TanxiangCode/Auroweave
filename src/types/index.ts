@@ -45,11 +45,17 @@ export interface ThroughputResult {
 }
 
 // ============================================================
-// AI 服务解锁检测（Gemini / Claude / ChatGPT）
+// 服务解锁检测（Gemini / Claude / ChatGPT / Netflix / Disney+ / YouTube）
 // ============================================================
 
 /** 检测目标服务 */
-export type UnlockServiceId = "gemini" | "claude" | "chatgpt";
+export type UnlockServiceId =
+  | "gemini"
+  | "claude"
+  | "chatgpt"
+  | "netflix"
+  | "disney"
+  | "youtube";
 
 /** 单服务解锁状态（与后端 core/unlock_check.rs UnlockStatus 对齐） */
 export type UnlockStatus = "yes" | "no" | "risky" | "failed";
@@ -382,12 +388,16 @@ export interface AppSettings {
   unlock_gemini_marker?: string;
   unlock_claude_block_marker?: string;
   unlock_chatgpt_block_marker?: string;
+  /** 解锁检测启用站点（空 = 全部启用，与后端 services_from_settings 对齐） */
+  unlock_services_enabled?: string[];
 
   // 测试内核实例（plan-N）
   /** test-core 端口基址（0 = 默认 40040；冲突自动 +1000 偏移） */
   test_core_port_base?: number;
   /** test-core 批量探测节点级并发上限（2-16，默认 8） */
   unlock_test_concurrency?: number;
+  /** 批量吞吐测速节点级并发（1-4，默认 1=串行保读数精度） */
+  speedtest_test_concurrency?: number;
   /** 上下行并行测速（默认关=串行保精度） */
   speedtest_parallel_updown?: boolean;
   core: {

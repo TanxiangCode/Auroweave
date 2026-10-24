@@ -10,6 +10,8 @@
 import { computed, ref, watch } from "vue";
 import BaseIcon from "@/components/common/BaseIcon.vue";
 import { useSettingsStore } from "@/stores/settings.store";
+import { UNLOCK_SERVICE_META } from "@/stores/unlock.store";
+import type { UnlockServiceId } from "@/types";
 import { useToast } from "@/composables/useToast";
 import {
   DEFAULT_PROBE_STANDBY_INTERVAL_SEC,
@@ -100,6 +102,49 @@ function resetSources() {
   settingsStore.settings.speed_test_urls = [...DEFAULT_SPEED_TEST_URLS];
   pendingSource.value = "";
   customSource.value = "";
+  save();
+}
+
+// ------------------------------------------------------------
+// 解锁检测站点开关（settings.unlock_services_enabled；空 = 全部启用）
+// ------------------------------------------------------------
+
+const UNLOCK_SERVICE_OPTIONS = Object.entries(UNLOCK_SERVICE_META) as [
+  UnlockServiceId,
+  { badge: string; label: string },
+][];
+
+/** 站点是否启用：列表为空 = 全部启用（与后端 services_from_settings 同语义） */
+function serviceEnabled(id: string): boolean {
+  const list = settingsStore.settings.unlock_services_enabled;
+  if (!list || list.length === 0) return true;
+  return list.includes(id);
+}
+
+/** 已启用站点数（空列表按全部计）；用于「至少保留一项」约束 */
+const enabledServiceCount = computed(() => {
+  const list = settingsStore.settings.unlock_services_enabled;
+  if (!list || list.length === 0) return UNLOCK_SERVICE_OPTIONS.length;
+  return list.length;
+});
+
+/**
+ * 切换站点启用。空列表（= 全部启用）语义下第一次取消勾选时，先把其余站点
+ * 显式落进列表再移除目标，避免歧义；全取消被拒绝——后端把空列表视为
+ * 「全部启用」，放行会让语义反转。
+ */
+function toggleService(id: string, enabled: boolean) {
+  if (enabled === serviceEnabled(id)) return;
+  const list = settingsStore.settings.unlock_services_enabled ?? [];
+  const currentAll = list.length === 0;
+  let next: string[];
+  if (currentAll) {
+    next = UNLOCK_SERVICE_OPTIONS.filter((o) => enabled || o[0] !== id).map((o) => o[0]);
+  } else {
+    next = enabled ? [...new Set([...list, id])] : list.filter((e) => e !== id);
+  }
+  if (next.length === 0) return;
+  settingsStore.settings.unlock_services_enabled = next;
   save();
 }
 
@@ -276,6 +321,62 @@ async function save() {
           />
         </div>
 
+        <div class="setting-item">
+          <div class="item-label">
+            <span>批量吞吐测速并发</span>
+            <span class="sub-label">
+              批量测速同时测量的节点数 (可设 1~4，默认 1=串行)。调高整体更快，
+              但节点间互抢带宽会让单节点读数偏低；需要精确横向对比时保持 1。
+            </span>
+          </div>
+          <input
+            v-model.number="settingsStore.settings.speedtest_test_concurrency"
+            type="number"
+            class="num-input"
+            min="1"
+            max="4"
+            @change="save"
+          />
+        </div>
+
+      </div>
+    </div>
+
+    <!-- 解锁检测站点 -->
+    <div class="setting-card glass-effect">
+      <div class="card-header">
+        <span class="card-icon"><BaseIcon name="Sparkles" :size="20" /></span>
+        <div class="card-title-group">
+          <h3>解锁检测站点</h3>
+          <p>勾选批量/单点解锁检测要探测的站点（至少保留一项）；流媒体站点使用内置判据，无需配置特征</p>
+        </div>
+      </div>
+
+      <div class="card-body">
+        <div class="setting-item">
+          <div class="item-label">
+            <span>启用站点</span>
+            <span class="sub-label">
+              Netflix / Disney+ / YouTube 为新增流媒体探测（Disney+ 为三步交互探测，单节点略慢）；
+              取消勾选后该站点不再出现在批量检测与节点徽章更新中。
+            </span>
+          </div>
+          <div class="service-toggle-group">
+            <label
+              v-for="[id, meta] in UNLOCK_SERVICE_OPTIONS"
+              :key="id"
+              class="service-toggle"
+            >
+              <input
+                type="checkbox"
+                :checked="serviceEnabled(id)"
+                :disabled="serviceEnabled(id) && enabledServiceCount === 1"
+                @change="toggleService(id, ($event.target as HTMLInputElement).checked)"
+              />
+              <span>{{ meta.label }}</span>
+            </label>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -351,6 +452,34 @@ async function save() {
 /* 本面板的 URL / 说明类输入框需要固定宽度以对齐右侧控件列 */
 .text-input {
   width: 260px;
+}
+
+/* 解锁站点开关组：横向排布的复选胶囊 */
+.service-toggle-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  width: 360px;
+}
+
+.service-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  color: var(--text-secondary);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.service-toggle input[type="checkbox"] {
+  accent-color: var(--accent-primary, #4f8cff);
+  cursor: pointer;
+}
+
+.service-toggle:has(input:disabled) {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .speed-source-controls {

@@ -26,6 +26,9 @@ export const UNLOCK_SERVICE_META: Record<
   gemini: { badge: "G", label: "Gemini" },
   claude: { badge: "C", label: "Claude" },
   chatgpt: { badge: "O", label: "ChatGPT" },
+  netflix: { badge: "N", label: "Netflix" },
+  disney: { badge: "D", label: "Disney+" },
+  youtube: { badge: "Y", label: "YouTube" },
 };
 
 /** 服务状态 → 徽章颜色 token */
