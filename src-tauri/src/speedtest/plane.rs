@@ -314,7 +314,7 @@ mod live {
         let mut nonzero = 0usize;
         for (tag, port) in &ports {
             let _slot = plane.acquire().await;
-            match run_single_throughput_test_with_url(tag, 3, *port, DL_URL, false).await {
+            match run_single_throughput_test_with_url(tag, 3, *port, DL_URL, false, 0).await {
                 Ok(res) => {
                     if res.download_bps > 0 {
                         nonzero += 1;

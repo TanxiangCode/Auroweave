@@ -57,6 +57,8 @@ impl SpeedTestScheduler {
         let concurrency = (settings.speedtest_test_concurrency.max(1) as usize).min(4);
         // 上下行并行测速（O-6，默认关保精度）
         let parallel_updown = settings.speedtest_parallel_updown;
+        // 单节点下载字节上限（0=不限）
+        let download_cap_mb = settings.speedtest_download_mb_cap as u64;
         let plane: Arc<super::plane::ThroughputPlane> = app
             .state::<Arc<super::plane::ThroughputPlane>>()
             .inner()
@@ -121,6 +123,7 @@ impl SpeedTestScheduler {
                                             port,
                                             &u,
                                             parallel_updown,
+                                            download_cap_mb,
                                         )
                                         .await
                                     }
@@ -219,6 +222,7 @@ impl SpeedTestScheduler {
                         &mut done_index,
                         &cache,
                         parallel_updown,
+                        download_cap_mb,
                         &plane,
                     )
                     .await;
@@ -298,6 +302,7 @@ async fn run_selector_loop(
     done_index: &mut usize,
     cache: &Arc<Mutex<HashMap<String, ThroughputResult>>>,
     parallel_updown: bool,
+    download_cap_mb: u64,
     plane: &Arc<super::plane::ThroughputPlane>,
 ) {
     // 锁序固定：先出口轮换互斥，再按需取重平面时隙（见 run_selector_loop 内）。
@@ -342,8 +347,15 @@ async fn run_selector_loop(
         // 数字一起失真——所以每节点也要占一个重平面时隙。
         let res = {
             let _slot = plane.acquire().await;
-            run_single_throughput_test_with_url(&node_tag, 3, mixed_port, test_url, parallel_updown)
-                .await
+            run_single_throughput_test_with_url(
+                &node_tag,
+                3,
+                mixed_port,
+                test_url,
+                parallel_updown,
+                download_cap_mb,
+            )
+            .await
                 .unwrap_or_else(|_| zero_result())
         };
 

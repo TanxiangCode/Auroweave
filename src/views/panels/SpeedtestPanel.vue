@@ -339,6 +339,24 @@ async function save() {
           />
         </div>
 
+        <div class="setting-item">
+          <div class="item-label">
+            <span>下载流量上限 (MB/节点)</span>
+            <span class="sub-label">
+              吞吐测速单节点最多下载的字节数 (0=不限，默认 0)。快节点按时长测
+              3~5 秒可消耗 40MB+，流量敏感时可设 50~100 止盈，速度读数不受影响。
+            </span>
+          </div>
+          <input
+            v-model.number="settingsStore.settings.speedtest_download_mb_cap"
+            type="number"
+            class="num-input"
+            min="0"
+            max="2048"
+            @change="save"
+          />
+        </div>
+
       </div>
     </div>
 

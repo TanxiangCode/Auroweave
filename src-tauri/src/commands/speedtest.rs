@@ -362,6 +362,7 @@ pub async fn speedtest_run_single(
     let settings = crate::commands::settings::settings_get_internal(&app_handle);
     let test_url = settings.speed_test_url.clone();
     let parallel_updown = settings.speedtest_parallel_updown;
+    let download_cap_mb = settings.speedtest_download_mb_cap as u64;
     // ---- 主路径：重平面（常驻专属内核，按 tag 取端口）----
     //
     // 旧路径每次单点测速都要拉一个 test-core、持全局锁、错开 +1000 端口段——
@@ -399,7 +400,14 @@ pub async fn speedtest_run_single(
                     let tag = key.clone();
                     let url = url_owned.clone();
                     async move {
-                        run_single_throughput_test_with_url(&tag, 5, port, &url, parallel_updown)
+                        run_single_throughput_test_with_url(
+                            &tag,
+                            5,
+                            port,
+                            &url,
+                            parallel_updown,
+                            download_cap_mb,
+                        )
                             .await
                     }
                 })
@@ -467,7 +475,14 @@ pub async fn speedtest_run_single(
     // 编译器不会报）；批量测速在飞时这里就排队。
     let result = plane
         .with_slot(|| {
-            run_single_throughput_test_with_url(&node_tag, 5, mixed_port, &test_url, parallel_updown)
+            run_single_throughput_test_with_url(
+                &node_tag,
+                5,
+                mixed_port,
+                &test_url,
+                parallel_updown,
+                download_cap_mb,
+            )
         })
         .await;
 

@@ -55,7 +55,8 @@ export type UnlockServiceId =
   | "chatgpt"
   | "netflix"
   | "disney"
-  | "youtube";
+  | "youtube"
+  | "copilot";
 
 /** 单服务解锁状态（与后端 core/unlock_check.rs UnlockStatus 对齐） */
 export type UnlockStatus = "yes" | "no" | "risky" | "failed";
@@ -398,6 +399,8 @@ export interface AppSettings {
   unlock_test_concurrency?: number;
   /** 批量吞吐测速节点级并发（1-4，默认 1=串行保读数精度） */
   speedtest_test_concurrency?: number;
+  /** 吞吐测速单节点下载字节上限（MB，0=不限） */
+  speedtest_download_mb_cap?: number;
   /** 上下行并行测速（默认关=串行保精度） */
   speedtest_parallel_updown?: boolean;
   core: {

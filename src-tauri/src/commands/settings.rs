@@ -303,6 +303,11 @@ pub struct AppSettings {
     #[serde(default)]
     pub speedtest_test_concurrency: u32,
 
+    /// 吞吐测速单节点下载字节上限（MB，0=不限；快节点按时长测会吃掉
+    /// 大量流量，可设上限止盈，bps 按实际时长计算仍准确）
+    #[serde(default)]
+    pub speedtest_download_mb_cap: u32,
+
     /// 上下行并行测速（默认关=串行保精度；开启后单节点耗时约减半，
     /// 上下行同时挤占带宽数值轻微偏低——test-core 专属端口下互不干扰）
     #[serde(default)]
@@ -413,6 +418,7 @@ impl Default for AppSettings {
             test_core_port_base: 0,
             unlock_test_concurrency: default_unlock_test_concurrency(),
             speedtest_test_concurrency: 1,
+            speedtest_download_mb_cap: 0,
             speedtest_parallel_updown: false,
 
             // 首页右翼统计胶囊（默认全开，可到设置-首页显示关闭）

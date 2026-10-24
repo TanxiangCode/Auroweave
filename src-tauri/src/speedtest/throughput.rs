@@ -104,6 +104,8 @@ async fn connectivity_precheck(egress_port: u16, fallback_url: Option<&str>) -> 
 /// 服务商自动回退，自定义地址只使用用户填写值。上传仍沿用 Cloudflare /__up。
 /// `parallel_updown`：上下行并行（O-6，settings.speedtest_parallel_updown；
 /// test-core 专属端口下互不干扰；主 mixed 端口下会互相挤占带宽）。
+/// `download_cap_mb`：单节点下载字节上限（MB，0=不限）——快节点按时长测
+/// 会吃掉大量流量，流量敏感场景可设上限止盈，bps 按实际时长计算仍准确。
 ///
 /// 先做 3 秒连通性预检：不通直接返回 0 结果（与真实 0 带宽同语义，日志区分），
 /// 避免死节点把 4 个下载源的首包等待 + 上传尝试全部串行烧完。
@@ -113,6 +115,7 @@ pub async fn run_single_throughput_test_with_url(
     egress_port: u16,
     test_url: &str,
     parallel_updown: bool,
+    download_cap_mb: u64,
 ) -> Result<ThroughputResult, AppError> {
     let test_urls = download_candidates(test_url);
 
@@ -130,6 +133,11 @@ pub async fn run_single_throughput_test_with_url(
         });
     }
 
+    let cap_bytes: Option<u64> = if download_cap_mb > 0 {
+        Some(download_cap_mb * 1024 * 1024)
+    } else {
+        None
+    };
 
     let proxy_url = format!("http://127.0.0.1:{}", egress_port);
     let proxy = Proxy::all(&proxy_url)
@@ -146,7 +154,7 @@ pub async fn run_single_throughput_test_with_url(
         // 下两路独立节点出站；主 mixed 端口下共享出口会互相挤占）
         let (dl, ul) = tokio::join!(
             async {
-                measure_download_with_fallback(&client, duration_secs, &test_urls).await
+                measure_download_with_fallback(&client, duration_secs, &test_urls, cap_bytes).await
             },
             async {
                 measure_upload(&client, duration_secs)
@@ -165,7 +173,8 @@ pub async fn run_single_throughput_test_with_url(
     }
 
     // 1. 下载测速（失败记日志，与真实 0 带宽区分）
-    let download_bps = measure_download_with_fallback(&client, duration_secs, &test_urls).await;
+    let download_bps =
+        measure_download_with_fallback(&client, duration_secs, &test_urls, cap_bytes).await;
 
     // 2. 上传测速 (循环上传分块，计算真实平均吞吐率)
     let upload_bps = match measure_upload(&client, duration_secs).await {
@@ -196,13 +205,28 @@ async fn measure_download_with_fallback(
     client: &reqwest::Client,
     duration_secs: u64,
     test_urls: &[String],
+    cap_bytes: Option<u64>,
 ) -> u64 {
-    for (index, url) in test_urls.iter().enumerate() {
-        match measure_download(client, duration_secs, url).await {
+    // 随机起点轮换：批量下所有节点都从第一源开始，300+ 节点会集中轰同一个
+    // 源（触发源端限流、CDN 缓存偏差，读数互相污染）。无 rand 依赖，亚秒
+    // 时钟对批量场景（节点逐个/小并发启动，时刻各异）散列足够均匀。
+    // subs-check-pro 的随机测速源池同思路。
+    let start = if test_urls.len() > 1 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as usize)
+            .unwrap_or(0)
+            % test_urls.len()
+    } else {
+        0
+    };
+    for k in 0..test_urls.len() {
+        let url = &test_urls[(start + k) % test_urls.len()];
+        match measure_download(client, duration_secs, url, cap_bytes).await {
             Ok(bps) if bps > 0 => {
-                if index > 0 {
+                if k > 0 {
                     log::info!(
-                        "[throughput] 主测速源不可用，已切换备用源: {}",
+                        "[throughput] 首选测速源不可用，已切换备用源: {}",
                         endpoint_label(url)
                     );
                 }
@@ -227,6 +251,7 @@ async fn measure_download(
     client: &reqwest::Client,
     duration_secs: u64,
     test_url: &str,
+    cap_bytes: Option<u64>,
 ) -> Result<u64, AppError> {
     let wait = header_wait(duration_secs);
     let mut response = match timeout(wait, client.get(test_url).send()).await {
@@ -260,6 +285,13 @@ async fn measure_download(
             match response.chunk().await {
                 Ok(Some(chunk)) => {
                     downloaded_bytes += chunk.len() as u64;
+                    // 字节上限（0=不限）：快节点 3 秒能吃 40MB+，流量敏感的
+                    // 用户可设上限止盈；到限即停，bps 按实际时长计算仍准确
+                    if let Some(cap) = cap_bytes {
+                        if downloaded_bytes >= cap {
+                            break;
+                        }
+                    }
                     if transfer_start.elapsed() >= duration {
                         break;
                     }
@@ -461,7 +493,7 @@ mod tests {
             .unwrap();
 
         let started = Instant::now();
-        let err = measure_download(&client, 3, "https://example.com/10MB.bin")
+        let err = measure_download(&client, 3, "https://example.com/10MB.bin", None)
             .await
             .expect_err("黑洞出站不该测出带宽");
         let took = started.elapsed();
@@ -487,6 +519,7 @@ mod tests {
             7890,
             DEFAULT_SPEED_URL,
             false,
+            0,
         )
         .await
         .unwrap();
@@ -507,7 +540,7 @@ mod tests {
             .unwrap()
             .port();
         let started = Instant::now();
-        let r = run_single_throughput_test_with_url("死节点", 3, closed, "", false)
+        let r = run_single_throughput_test_with_url("死节点", 3, closed, "", false, 0)
             .await
             .unwrap();
         assert_eq!((r.download_bps, r.upload_bps), (0, 0));
@@ -524,7 +557,7 @@ mod tests {
     async fn black_hole_egress_exits_after_dual_precheck() {
         let port = black_hole_egress().await;
         let started = Instant::now();
-        let r = run_single_throughput_test_with_url("黑洞节点", 3, port, "", false)
+        let r = run_single_throughput_test_with_url("黑洞节点", 3, port, "", false, 0)
             .await
             .unwrap();
         assert_eq!((r.download_bps, r.upload_bps), (0, 0));
