@@ -44,6 +44,58 @@ fn endpoint_label(url: &str) -> String {
         .unwrap_or_else(|| "custom".to_string())
 }
 
+/// 吞吐测速前的连通性预检主目标：与轻平面默认延迟探测同源（gstatic 204）。
+/// 「延迟都不通过」的节点在这里 3 秒内出局，不再进入 4 源 × 首包等待 +
+/// 上传尝试的完整流程（死节点实测一轮最坏 ~31s，串行批量下线性放大）。
+const CONNECTIVITY_PROBE_URL: &str = "http://www.gstatic.com/generate_204";
+const CONNECTIVITY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// 备用预检超时（对齐下载首包等待）
+const CONNECTIVITY_FALLBACK_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// 单端点预检：能拿到任意 HTTP 状态码（204/200/重定向皆可）即视为可通行。
+async fn endpoint_reachable(client: &reqwest::Client, url: &str) -> bool {
+    match client.get(url).send().await {
+        Ok(_) => true,
+        Err(e) => {
+            log::debug!("[throughput] 连通性预检端点不可达 {}: {}", url, e);
+            false
+        }
+    }
+}
+
+/// 连通性预检（双端点）：gstatic 204 → 失败再试首个测速源的首包。
+///
+/// 只探 gstatic 会误杀「对端点有选择性」的边缘节点——实测（2026-10-24
+/// 16:17）存在延迟批（gstatic 8s 超时）失败、但 20 分钟后经多源容错测出
+/// 0.3~1.4MB/s 的节点：吞吐链路本就有 4 源轮换，预检也要给它第二条路，
+/// 只有两个端点都不通才判死（与吞吐多源语义对齐）。
+async fn connectivity_precheck(egress_port: u16, fallback_url: Option<&str>) -> bool {
+    let Ok(proxy) = Proxy::all(format!("http://127.0.0.1:{}", egress_port)) else {
+        return false;
+    };
+    let build = |timeout: Duration| {
+        reqwest::Client::builder()
+            .proxy(proxy.clone())
+            .timeout(timeout)
+            .build()
+    };
+    let Ok(primary) = build(CONNECTIVITY_PROBE_TIMEOUT) else {
+        return false;
+    };
+    if endpoint_reachable(&primary, CONNECTIVITY_PROBE_URL).await {
+        return true;
+    }
+    match fallback_url {
+        Some(url) => {
+            let Ok(fallback) = build(CONNECTIVITY_FALLBACK_TIMEOUT) else {
+                return false;
+            };
+            endpoint_reachable(&fallback, url).await
+        }
+        None => false,
+    }
+}
+
 /// 针对单个节点或当前代理，进行限定时长的下载与上传吞吐量测速
 ///
 /// `egress_port`：流量出口的本地 mixed 端口——主实例（selector 已被调用方
@@ -52,14 +104,32 @@ fn endpoint_label(url: &str) -> String {
 /// 服务商自动回退，自定义地址只使用用户填写值。上传仍沿用 Cloudflare /__up。
 /// `parallel_updown`：上下行并行（O-6，settings.speedtest_parallel_updown；
 /// test-core 专属端口下互不干扰；主 mixed 端口下会互相挤占带宽）。
+///
+/// 先做 3 秒连通性预检：不通直接返回 0 结果（与真实 0 带宽同语义，日志区分），
+/// 避免死节点把 4 个下载源的首包等待 + 上传尝试全部串行烧完。
 pub async fn run_single_throughput_test_with_url(
-    _node_tag: &str,
+    node_tag: &str,
     duration_secs: u64,
     egress_port: u16,
     test_url: &str,
     parallel_updown: bool,
 ) -> Result<ThroughputResult, AppError> {
     let test_urls = download_candidates(test_url);
+
+    // 双端点连通性预检：不通直接返回 0 结果（与真实 0 带宽同语义，日志区分），
+    // 避免死节点把 4 个下载源的首包等待 + 上传尝试全部串行烧完
+    if !connectivity_precheck(egress_port, test_urls.first().map(String::as_str)).await {
+        log::warn!(
+            "[throughput] 节点 [{}] 连通性预检未通过（gstatic 与测速源首包均无响应），吞吐测试按 0 记录（不再轮询测速源）",
+            node_tag
+        );
+        return Ok(ThroughputResult {
+            download_bps: 0,
+            upload_bps: 0,
+            tested_at: chrono::Utc::now().timestamp_millis(),
+        });
+    }
+
 
     let proxy_url = format!("http://127.0.0.1:{}", egress_port);
     let proxy = Proxy::all(&proxy_url)
@@ -425,6 +495,45 @@ mod tests {
             result.download_bps as f64 / 1024.0 / 1024.0
         );
         assert!(result.download_bps > 0);
+    }
+
+    /// 死出口（连接直接被拒）必须秒败于预检，不再进入下载/上传流程
+    #[tokio::test]
+    async fn dead_egress_short_circuits_at_precheck() {
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let started = Instant::now();
+        let r = run_single_throughput_test_with_url("死节点", 3, closed, "", false)
+            .await
+            .unwrap();
+        assert_eq!((r.download_bps, r.upload_bps), (0, 0));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "连接拒绝应秒败，实际 {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 黑洞出口（连得上、永不回话）：双端点预检 3s + 4s 后出局，
+    /// 不再把 4 个测速源的首包等待 + 上传尝试全部烧完
+    #[tokio::test]
+    async fn black_hole_egress_exits_after_dual_precheck() {
+        let port = black_hole_egress().await;
+        let started = Instant::now();
+        let r = run_single_throughput_test_with_url("黑洞节点", 3, port, "", false)
+            .await
+            .unwrap();
+        assert_eq!((r.download_bps, r.upload_bps), (0, 0));
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_secs(6) && took < Duration::from_secs(10),
+            "双端点预检应约 3+4 秒后出局，实际 {:?}",
+            took
+        );
     }
 
     /// 本地 HTTP 出站：对任意 POST 一律 403（模拟 CF 对机房 IP 的风控拒绝）。

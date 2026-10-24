@@ -209,8 +209,12 @@ pub struct ServiceResponse {
 // ---- 判据常量（来源：beck-8/subs-check master，2026-10-24 抓取）----
 
 /// Gemini 封禁地区（ISO alpha-3）
-const GEMINI_BLOCKED_ALPHA3: [&str; 9] =
-    ["CHN", "RUS", "BLR", "CUB", "IRN", "PRK", "SYR", "HKG", "MAC"];
+///
+/// HKG/MAC 已剔除：Google 2026-03 起逐步向香港/澳门开放 Gemini
+/// （sinspired/subs-check-pro gemini.go 实录，blockedRegions 中二者置 false）。
+/// beck-8 侧列表尚未跟进，勿再照搬。
+const GEMINI_BLOCKED_ALPHA3: [&str; 7] =
+    ["CHN", "RUS", "BLR", "CUB", "IRN", "PRK", "SYR"];
 /// Claude 封禁地区（ISO alpha-2，cdn-cgi/trace loc=）
 const CLAUDE_BLOCKED_REGIONS: [&str; 10] =
     ["AF", "BY", "CN", "CU", "HK", "IR", "KP", "MO", "RU", "SY"];
@@ -224,6 +228,9 @@ const DISNEY_DEVICES_URL: &str = "https://disney.api.edge.bamgrid.com/devices";
 const DISNEY_TOKEN_URL: &str = "https://disney.api.edge.bamgrid.com/token";
 const DISNEY_GRAPHQL_URL: &str = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql";
 const YOUTUBE_PREMIUM_URL: &str = "https://www.youtube.com/premium?hl=en";
+/// Gemini 地区回退源：policies.google.com 无 Cookie、不触发 bot 检测
+/// （主页面无三字码时的第二数据源，subs-check-pro google_loc.go 同款）
+const GOOGLE_POLICIES_URL: &str = "https://policies.google.com/terms?hl=en-US";
 
 /// Disney+ 设备注册 assertion（上游同款；匿名设备声明，不涉及账号）
 const DISNEY_ASSERTION: &str =
@@ -234,14 +241,62 @@ const DISNEY_AUTH: &str =
 /// Disney+ token 交换表单体（DISNEYASSERTION 占位符在运行时替换）
 const DISNEY_TOKEN_BODY: &str = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&latitude=0&longitude=0&platform=browser&subject_token=DISNEYASSERTION&subject_token_type=urn%3Abamtech%3Aparams%3Aoauth%3Atoken-type%3Adevice";
 
-/// Gemini 正文地区三字码提取：`,2,1,200,"XXX"`（XXX 为 3 个大写字母）
+/// Gemini 正文地区三字码提取，两种同族形态：
+/// 1. 政策层片段 `,2,1,200,"XXX"`（beck-8 / policies 页同族）
+/// 2. viewer session 层 `[1,null,null,<id>,<num>,"XXX"`（subs-check-pro 主用）
 fn extract_gemini_region(body: &str) -> Option<String> {
     let hay = body.as_bytes();
     let needle: &[u8] = b",2,1,200,\"";
+    if hay.len() >= needle.len() + 4 {
+        for i in 0..=(hay.len() - needle.len() - 4) {
+            if &hay[i..i + needle.len()] == needle {
+                let c = &hay[i + needle.len()..i + needle.len() + 3];
+                let code = std::str::from_utf8(c).ok()?;
+                if code.chars().all(|ch| ch.is_ascii_uppercase())
+                    && hay[i + needle.len() + 3] == b'"'
+                {
+                    return Some(code.to_string());
+                }
+            }
+        }
+    }
+    // 形态 2：,null,null,<digits>,<digits>,"XXX"
+    let head: &[u8] = b",null,null,";
+    let mut search = 0usize;
+    while let Some(rel) = body[search.min(body.len())..].find(",null,null,") {
+        let h = search + rel;
+        let mut p = h + head.len();
+        while p < hay.len() && (hay[p].is_ascii_digit() || hay[p] == b',') {
+            p += 1;
+        }
+        // p 应落在收尾逗号后的引号上（digits 段以 ',' 结束再接 '"'）
+        if p + 5 <= hay.len()
+            && hay[p] == b'"'
+            && hay[p + 4] == b'"'
+        {
+            if let Ok(code) = std::str::from_utf8(&hay[p + 1..p + 4]) {
+                if code.chars().all(|ch| ch.is_ascii_uppercase()) {
+                    return Some(code.to_string());
+                }
+            }
+        }
+        search = h + head.len();
+    }
+    None
+}
+
+/// policies.google.com 地区提取：`\d,\d,200,"XXX"`（政策层片段，同族形态）
+fn extract_policies_region(body: &str) -> Option<String> {
+    let hay = body.as_bytes();
+    let needle: &[u8] = b",200,\"";
     if hay.len() < needle.len() + 4 {
         return None;
     }
     for i in 0..=(hay.len() - needle.len() - 4) {
+        // 前缀必须是数字,数字（如 2,1,200），排除普通正文误命中
+        if i < 3 || !hay[i - 1].is_ascii_digit() || !hay[i - 3].is_ascii_digit() {
+            continue;
+        }
         if &hay[i..i + needle.len()] == needle {
             let c = &hay[i + needle.len()..i + needle.len() + 3];
             let code = std::str::from_utf8(c).ok()?;
@@ -281,6 +336,11 @@ fn classify_gemini(resp: &ServiceResponse, params: &UnlockCheckParams) -> Unlock
     if resp.status != 200 {
         return UnlockStatus::Failed;
     }
+    // Google bot 风控：重定向落 /sorry/ 是 IP 风险信号，不是地区封锁
+    // （subs-check-pro 同款判据，误判成 No 会把风控 IP 报成"未解锁"）
+    if resp.final_url.contains("/sorry/") {
+        return UnlockStatus::Risky;
+    }
     if let Some(region) = extract_gemini_region(&resp.body) {
         return if GEMINI_BLOCKED_ALPHA3.contains(&region.as_str()) {
             UnlockStatus::No
@@ -292,8 +352,22 @@ fn classify_gemini(resp: &ServiceResponse, params: &UnlockCheckParams) -> Unlock
     if resp.body.contains(&params.gemini_marker) {
         return UnlockStatus::Yes;
     }
-    // 封锁页同样返回 200（Google 通用"not available in your country"页）
+    // 封锁页同样返回 200（Google 通用"not available in your country"页）。
+    // 返回 No 前调用方还会用 policies.google.com 再试一次地区判定。
     UnlockStatus::No
+}
+
+/// Gemini 地区回退分类：policies.google.com 的 `,200,"XXX"` 政策层片段。
+/// 页面无三字码且无 marker 时调用；有地区且非封禁即可用。
+fn classify_gemini_policies(resp: &ServiceResponse) -> UnlockStatus {
+    if !(200..300).contains(&resp.status) {
+        return UnlockStatus::No;
+    }
+    match extract_policies_region(&resp.body) {
+        Some(region) if GEMINI_BLOCKED_ALPHA3.contains(&region.as_str()) => UnlockStatus::No,
+        Some(_) => UnlockStatus::Yes,
+        None => UnlockStatus::No,
+    }
 }
 
 /// Claude 主判据：cdn-cgi/trace 的 loc=XX + 封禁列表。
@@ -370,11 +444,15 @@ fn classify_youtube(resp: &ServiceResponse) -> UnlockStatus {
     if !(200..300).contains(&resp.status) {
         return UnlockStatus::Failed;
     }
-    // 送中：页面把跳转域换成了 google.cn
-    if resp.body.contains("www.google.cn") {
+    // 送中信号集（subs-check-pro 同款扩充）：跳转残留链接 / JSON state 地区
+    // 标记 / CN IP 常见落地页，任一命中即 CN 路由
+    let lower = resp.body.to_lowercase();
+    let cn_signal = lower.contains("www.google.cn")
+        || lower.contains("\"gl\":\"cn\"")
+        || lower.contains("youtube.com/unsupported_browser");
+    if cn_signal {
         return UnlockStatus::No;
     }
-    let lower = resp.body.to_lowercase();
     if lower.contains("premium is not available in your country")
         || lower.contains("premium is not available in your region")
     {
@@ -506,9 +584,21 @@ async fn probe_service(
 ) -> UnlockStatus {
     match service {
         UnlockService::Gemini => {
-            match fetch_service_response(client, service_url(service)).await {
-                Ok(resp) => classify_gemini(&resp, params),
-                Err(_) => UnlockStatus::Failed,
+            let resp = match fetch_service_response(client, service_url(service)).await {
+                Ok(r) => r,
+                Err(_) => return UnlockStatus::Failed,
+            };
+            match classify_gemini(&resp, params) {
+                UnlockStatus::No => {
+                    // 主页面无三字码且无回退 marker：policies.google.com 第二
+                    // 数据源再试一次（无 Cookie、不触发 bot 检测，Google 政策
+                    // 页对全地区开放）。封禁地区在两个源上都会确认 No。
+                    match fetch_service_response(client, GOOGLE_POLICIES_URL).await {
+                        Ok(p) => classify_gemini_policies(&p),
+                        Err(_) => UnlockStatus::No,
+                    }
+                }
+                other => other,
             }
         }
         UnlockService::Claude => {
@@ -947,13 +1037,65 @@ mod tests {
 
     #[test]
     fn gemini_blocked_region_via_alpha3() {
-        let body = r#"],[2,1,200,"HKG"],["other"#;
+        // 注意夹具形态:needle 是 `,2,1,200,"XXX"`——`2` 前是逗号不是 `[`。
+        // 早先写成 `],[2,1,200,...` 时提取必然失败,CHN 用例靠"无提取→回退→No"
+        // 蒙对过,别再引入这种假阳性夹具。
+        let body = r#"prefix,2,1,200,"CHN",suffix"#;
         let resp = test_response(200, "https://gemini.google.com/", body);
         assert_eq!(
             classify_gemini(&resp, &params()),
             UnlockStatus::No,
             "封禁区三字码必须判 No"
         );
+    }
+
+    #[test]
+    fn gemini_hk_and_mac_unblocked_since_2026_03() {
+        // Google 2026-03 起对香港/澳门开放 Gemini——照搬旧上游列表会把
+        // HKG/MAC 出口误报为封锁（subs-check-pro 实录修正）。
+        // 两种正文形态都必须能提取三字码
+        for code in ["HKG", "MAC"] {
+            for body in [
+                // 形态1:政策层片段,`2` 前是逗号(见上条夹具教训)
+                format!(r#"prefix,2,1,200,"{code}",suffix"#),
+                // 形态2:viewer session 层
+                format!(r#"[1,null,null,123,456,"{code}""#),
+            ] {
+                let resp = test_response(200, "https://gemini.google.com/", &body);
+                assert_eq!(
+                    classify_gemini(&resp, &params()),
+                    UnlockStatus::Yes,
+                    "{code} 已解封（形态 {body}），必须判 Yes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gemini_sorry_redirect_is_ip_risk_control() {
+        // Google bot 风控落 /sorry/：是 IP 风险不是地区封锁，误报 No 会把
+        // 风控 IP 报成"未解锁"
+        let resp = test_response(200, "https://www.google.com/sorry/index", "");
+        assert_eq!(classify_gemini(&resp, &params()), UnlockStatus::Risky);
+    }
+
+    #[test]
+    fn gemini_policies_fallback_extracts_region() {
+        // 政策层片段形态:\d,\d,200,"XXX"（三字码）
+        let body = r#"prefix 2,1,200,"SGP",null suffix"#;
+        assert_eq!(extract_policies_region(body).as_deref(), Some("SGP"));
+        // 无数字前缀的相似串不得误命中
+        assert_eq!(extract_policies_region(r#"xx,200,"SGP""#), None);
+    }
+
+    #[test]
+    fn gemini_policies_fallback_classification() {
+        let ok = test_response(200, "https://policies.google.com/terms", r#"2,1,200,"JPN""#);
+        assert_eq!(classify_gemini_policies(&ok), UnlockStatus::Yes);
+        let blocked = test_response(200, "https://policies.google.com/terms", r#"2,1,200,"CHN""#);
+        assert_eq!(classify_gemini_policies(&blocked), UnlockStatus::No);
+        let none = test_response(200, "https://policies.google.com/terms", "普通条款页");
+        assert_eq!(classify_gemini_policies(&none), UnlockStatus::No);
     }
 
     #[test]
@@ -1213,6 +1355,18 @@ mod tests {
         let body = r#"href="https://www.google.cn/""#;
         let resp = test_response(200, "https://www.youtube.com/premium?hl=en", body);
         assert_eq!(classify_youtube(&resp), UnlockStatus::No);
+    }
+
+    #[test]
+    fn youtube_extra_cn_signals_are_no() {
+        // subs-check-pro 扩充的 CN 信号:JSON state 地区标记与 CN 落地页
+        for body in [
+            r#"<script>{"gl":"CN"}</script>"#.to_string(),
+            r#"<a href="https://youtube.com/unsupported_browser">"#.to_string(),
+        ] {
+            let resp = test_response(200, "https://www.youtube.com/premium?hl=en", &body);
+            assert_eq!(classify_youtube(&resp), UnlockStatus::No, "CN 信号: {body}");
+        }
     }
 
     #[test]

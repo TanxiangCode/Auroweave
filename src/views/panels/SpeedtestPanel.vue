@@ -380,21 +380,21 @@ async function save() {
       </div>
     </div>
 
-    <!-- AI 服务解锁检测判据 -->
+    <!-- AI 服务解锁检测判据（回退特征） -->
     <div class="setting-card glass-effect">
       <div class="card-header">
         <span class="card-icon"><BaseIcon name="Sparkles" :size="20" /></span>
         <div class="card-title-group">
-          <h3>AI 服务解锁检测判据</h3>
-          <p>Gemini / Claude / ChatGPT 可用性判定的页面特征——服务方轮换特征后在此更新，无需发版</p>
+          <h3>解锁判据回退特征</h3>
+          <p>Gemini / Claude / ChatGPT 主判据（地区码 + 封禁列表）已内置并对齐社区上游，无需配置；以下特征仅作主判据失效时的回退</p>
         </div>
       </div>
 
       <div class="card-body">
         <div class="setting-item">
           <div class="item-label">
-            <span>Gemini 可用性标记</span>
-            <span class="sub-label">gemini.google.com 页面正文包含此片段即判定可用（Google 混淆 ID，随版本轮换）</span>
+            <span>Gemini 可用性标记（回退）</span>
+            <span class="sub-label">主判据（正文地区三字码）未命中时，正文含此片段判可用——旧混淆 ID，Google 轮换期可在此自救</span>
           </div>
           <input
             v-model="settingsStore.settings.unlock_gemini_marker"
@@ -407,8 +407,8 @@ async function save() {
 
         <div class="setting-item">
           <div class="item-label">
-            <span>Claude 地区封锁特征</span>
-            <span class="sub-label">claude.ai 重定向落点包含此片段即判定地区封锁</span>
+            <span>Claude 地区封锁特征（回退）</span>
+            <span class="sub-label">主判据（cdn-cgi/trace 地区码）无结论时，重定向落点含此片段判封锁</span>
           </div>
           <input
             v-model="settingsStore.settings.unlock_claude_block_marker"
@@ -422,7 +422,7 @@ async function save() {
         <div class="setting-item">
           <div class="item-label">
             <span>ChatGPT 地区封锁特征</span>
-            <span class="sub-label">api.openai.com 响应正文包含此片段即判定地区封锁</span>
+            <span class="sub-label">api.openai.com 响应正文包含此片段即判定地区封锁（主判据，一般无需修改）</span>
           </div>
           <input
             v-model="settingsStore.settings.unlock_chatgpt_block_marker"
@@ -434,8 +434,9 @@ async function save() {
         </div>
 
         <div class="marker-hint">
-          三项留空即使用内置默认判据。判定依据参考 lmc999/RegionRestrictionCheck 社区脚本；
-          若某服务检测结果全量异常（如 Google 轮换了混淆 ID），可从社区脚本同步最新特征到此更新。
+          三项留空即使用内置默认。判据基准同步自 beck-8/subs-check 与
+          sinspired/subs-check-pro（2026-10-24，含 Gemini 香港/澳门解封修正）；
+          若某服务再次全量异常（如 Google 再轮换混淆 ID），可从社区脚本同步最新特征到此更新。
         </div>
       </div>
     </div>
