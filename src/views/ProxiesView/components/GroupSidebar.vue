@@ -50,7 +50,11 @@ const pipelineStatus = computed(() => proxyStore.pipelineStatus);
 const autoHealthTitle = computed(() => {
   const s = pipelineStatus.value;
   if (!s) return "";
-  const parts = [`健康候选 ${s.healthy}/${s.total}`];
+  const parts: string[] = [];
+  if (!s.managing_effective && s.guard_host_group) {
+    parts.push(`当前出口经「${s.guard_host_group}」组，不受自动优选管理`);
+  }
+  parts.push(`健康候选 ${s.healthy}/${s.total}`);
   if (s.guard_leaf) parts.push(`守卫实测出口: ${s.guard_leaf}`);
   if (s.guard_host_group) parts.push(`宿主组: ${s.guard_host_group}`);
   if (s.consecutive_fails > 0) parts.push(`连续失败 ${s.consecutive_fails} 次`);
@@ -243,26 +247,17 @@ function regionName(code: string): string {
                 {{ group.now }}
               </span>
               <span v-else class="group-current-node muted">测速优选中...</span>
-              <!-- 自动优选诊断：候选池规模；出口不受管时转警示色 -->
+              <!-- 自动优选诊断：候选池规模；出口不受管时转警示色并标明未接管 -->
               <span
                 v-if="group.tag === 'auto' && pipelineStatus"
                 class="auto-health-badge"
                 :class="{ warn: !pipelineStatus.managing_effective }"
                 :title="autoHealthTitle"
               >
-                候选 {{ pipelineStatus.healthy }}/{{ pipelineStatus.total }}
+                {{ pipelineStatus.managing_effective ? '候选' : '未接管' }} {{ pipelineStatus.healthy }}/{{ pipelineStatus.total }}
               </span>
             </div>
           </button>
-
-          <!-- 当前出口不受自动优选管理时显性提示（2026-10-13 排障结论：
-               用户经地区组上网时，优选盯的被控组不是流量出口，零反应） -->
-          <div
-            v-if="group.tag === 'auto' && pipelineStatus && !pipelineStatus.managing_effective && pipelineStatus.guard_host_group"
-            class="auto-not-managing-hint"
-          >
-            当前出口经「{{ pipelineStatus.guard_host_group }}」组，不受自动优选管理
-          </div>
 
           <!-- 编辑策略组按钮 -->
           <button
@@ -772,16 +767,6 @@ function regionName(code: string): string {
 .auto-health-badge.warn {
   color: var(--accent-amber, #ffc53d);
   border-color: var(--accent-amber, #ffc53d);
-}
-
-.auto-not-managing-hint {
-  margin: 0 8px 6px;
-  padding: 4px 8px;
-  font-size: 10px;
-  line-height: 1.4;
-  color: var(--accent-amber, #ffc53d);
-  background: rgba(255, 197, 61, 0.08);
-  border-radius: var(--radius-sm, 4px);
 }
 
 .group-current-node.muted {
