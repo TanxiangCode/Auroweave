@@ -10,7 +10,6 @@ import { ref, computed } from "vue";
 import SvgIcon from "@/components/common/SvgIcon.vue";
 import type { ProxyGroup } from "@/types";
 import { useProxyStore } from "@/stores/proxy.store";
-import { useSettingsStore } from "@/stores/settings.store";
 import { regionName as regionDisplayName, groupDisplayName } from "@/utils/region";
 
 const props = defineProps<{
@@ -43,7 +42,6 @@ const emit = defineEmits<{
 const groupSearch = ref("");
 
 const proxyStore = useProxyStore();
-const settingsStore = useSettingsStore();
 const pipelineStatus = computed(() => proxyStore.pipelineStatus);
 
 /** 自动优选诊断徽标文案（候选池规模 + 守卫观测） */
@@ -154,13 +152,21 @@ function getRegionBadge(tag: string): RegionBadgeInfo {
 function getGroupTypeLabel(tag: string, type: string): string {
   if (tag === "proxy") return "主选择器";
   if (tag === "auto") return "自动优选";
-  // balance = auto + 各地区组 + 全部节点的聚合选择器（与 utils/region 命名一致）；
-  // 负载均衡开启时徽标随行为切换
-  if (tag === "balance") {
-    return settingsStore.settings.load_balance_enabled ? "负载均衡" : "节点聚合";
-  }
+  // balance 组右侧标签固定为「节点聚合」
+  if (tag === "balance") return "节点聚合";
   if (type === "urltest") return "URLTest";
   return type.toUpperCase();
+}
+
+/** 获取卡片底部显示的当前节点/状态文案 */
+function getGroupCurrentNodeText(group: ProxyGroup): string {
+  if (group.tag === "balance") {
+    // 节点聚合/负载均衡组：若指向 auto 或未具体选点，显示 balance
+    if (!group.now || group.now === "auto") {
+      return "balance";
+    }
+  }
+  return group.now || "";
 }
 
 /** 地区组代码 → 中文名（"AE-auto" 显示为"阿联酋"而非裸 tag，见 utils/region） */
@@ -239,12 +245,12 @@ function regionName(code: string): string {
 
             <div class="group-footer-info">
               <span
-                v-if="group.now"
+                v-if="group.now || group.tag === 'balance'"
                 class="group-current-node"
                 :class="{ 'highlight-active': routingGroupTags.has(group.tag) }"
-                :title="`当前出口: ${group.now}`"
+                :title="`当前出口: ${getGroupCurrentNodeText(group)}`"
               >
-                {{ group.now }}
+                {{ getGroupCurrentNodeText(group) }}
               </span>
               <span v-else class="group-current-node muted">测速优选中...</span>
               <!-- 自动优选诊断：候选池规模；出口不受管时转警示色并标明未接管 -->
@@ -344,8 +350,8 @@ function regionName(code: string): string {
       </div>
     </div>
 
-    <!-- 自定义分组（真实策略组 + 本地匹配虚拟分组；空规则态给出提示避免「找不到」） -->
-    <div v-if="customGroupItems.length > 0 || (customRulesCount ?? 0) > 0" class="group-section">
+    <!-- 自定义分组（常驻展示，确保新增入口始终可用） -->
+    <div class="group-section">
       <div class="section-title-row">
         <span class="section-title">
           <BaseIcon name="Folder" :size="11" class="icon-gap" />
@@ -361,7 +367,7 @@ function regionName(code: string): string {
 
       <div class="groups-list">
         <div v-if="customGroupItems.length === 0" class="custom-empty-hint">
-          规则已保存，但暂无匹配节点（虚拟匹配需 proxy 主组节点池）——点击右上 + 编辑规则
+          {{ (customRulesCount ?? 0) > 0 ? '规则已保存，但暂无匹配节点——点击右上 + 编辑规则' : '暂无自定义分组，点击右上 + 添加规则' }}
         </div>
         <div
           v-for="{ group, name } in customGroupItems"

@@ -109,8 +109,8 @@ export function regionName(code: string): string {
 const SYSTEM_GROUP_NAMES: Record<string, string> = {
   proxy: "主选择器",
   auto: "自动优选",
-  // balance = auto + 各地区组 + 全部节点的聚合选择器，含一切可选出口
-  balance: "节点聚合",
+  // balance 组左侧显示为「负载均衡」，右侧徽标保留为「节点聚合」
+  balance: "负载均衡",
 };
 
 /**
