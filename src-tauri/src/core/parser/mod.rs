@@ -177,6 +177,119 @@ pub fn is_valid_proxy_node(out: &ParsedOutbound) -> bool {
     !is_announcement_or_fake_node(&out.tag, out.server.as_deref(), out.server_port)
 }
 
+/// 规范化 sing-box outbound 中的 server_ports 端口范围列表。
+///
+/// 背景与官方规范（sing-box outbound/hysteria2）：
+/// - sing-box 1.11+ 的 `server_ports` 字段要求元素必须为 `"start:end"` 格式的端口范围字符串，
+///   或单个端口用 `"port:port"` 区间表示（单端口字符串如 `"8080"` 会直接被校验拒绝 `bad port range: 8080`）。
+/// - 生态兼容性：
+///   - 许多 Hysteria2 节点链接（v2ray 订阅生态）采用 `mport=30000-40000` 或 `mport=2080:3000,3001`。
+///   - Mihomo/Clash 配置中的 ports 常见为 `"30000-40000"`、`"2080:3000"` 或端口序列 `[30000, 30001]`。
+///
+/// 规范化逻辑：
+/// 1. 拆分：按逗号切分所有子项并 trim；
+/// 2. 转换：
+///    - 含 `:` 或 `-` 的区间（如 `30000-40000`、`2080:3000`）：解析出两端端口，若均为合法 1..=65535 端口，
+///      排序后输出标准 `"min:max"` 格式；
+///    - 单个端口（如 `8080`）：解析为合法 1..=65535 端口后，输出标准 `"8080:8080"` 区间格式；
+/// 3. 过滤与容错：
+///    - 丢弃非数字、端口为 0 或超限 (> 65535) 的脏数据项，并记录警告日志；
+/// 4. 去重：保持原有顺序去重；
+/// 5. 兜底：若所有项均非法导致结果为空，返回 None（便于调用方安全回退至单端口 server_port）。
+pub fn normalize_server_ports<I, S>(inputs: I) -> Option<Vec<String>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut result = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for item in inputs {
+        for part in item.as_ref().split(',') {
+            let s = part.trim();
+            if s.is_empty() {
+                continue;
+            }
+
+            // 处理范围（冒号或短横线）
+            let range_opt = if let Some((start_s, end_s)) = s.split_once(':').or_else(|| s.split_once('-')) {
+                let start_res = start_s.trim().parse::<u16>();
+                let end_res = end_s.trim().parse::<u16>();
+                match (start_res, end_res) {
+                    (Ok(start), Ok(end)) if start > 0 && end > 0 => {
+                        let min_p = std::cmp::min(start, end);
+                        let max_p = std::cmp::max(start, end);
+                        Some(format!("{}:{}", min_p, max_p))
+                    }
+                    _ => {
+                        log::warn!("[parser] 忽略非法的端口范围项: {}", s);
+                        None
+                    }
+                }
+            } else {
+                // 单端口转换为区间
+                match s.parse::<u16>() {
+                    Ok(p) if p > 0 => Some(format!("{}:{}", p, p)),
+                    _ => {
+                        log::warn!("[parser] 忽略非法的单个端口项: {}", s);
+                        None
+                    }
+                }
+            };
+
+            if let Some(range_str) = range_opt {
+                if seen.insert(range_str.clone()) {
+                    result.push(range_str);
+                }
+            }
+        }
+    }
+
+    if result.is_empty() {
+        None
+    } else {
+        Some(result)
+    }
+}
+
+/// 确保 outbound 的 server_ports 符合 sing-box 规范（DRY 共享组件）。
+///
+/// 若包含 server_ports，则规范化为合法区间格式并移除互斥的 server_port；
+/// 若全部非法，则安全移除 server_ports，并尝试用 fallback_port 恢复单端口配置。
+pub fn sanitize_outbound_server_ports(raw_json: &mut serde_json::Value, fallback_port: Option<u16>) {
+    let Some(obj) = raw_json.as_object_mut() else { return; };
+    let type_name = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if !matches!(type_name, "hysteria" | "hysteria2") {
+        return;
+    }
+
+    if let Some(sp) = obj.get("server_ports") {
+        let seq: Option<Vec<String>> = match sp {
+            serde_json::Value::Array(arr) => Some(
+                arr.iter().filter_map(|x| match x {
+                    serde_json::Value::String(s) => Some(s.clone()),
+                    serde_json::Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                }).collect(),
+            ),
+            serde_json::Value::String(s) => Some(vec![s.clone()]),
+            _ => None,
+        };
+
+        if let Some(ports) = seq.and_then(|p| normalize_server_ports(&p)) {
+            obj.insert("server_ports".to_string(), serde_json::json!(ports));
+            obj.remove("server_port");
+        } else {
+            obj.remove("server_ports");
+            if !obj.contains_key("server_port") {
+                if let Some(port) = fallback_port {
+                    obj.insert("server_port".to_string(), serde_json::json!(port));
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,6 +338,72 @@ mod tests {
         assert!(result.is_err());
         let msg = format!("{}", result.err().unwrap());
         assert!(msg.contains("clash YAML"), "最终错误应携带首个解析器错误，实际: {}", msg);
+    }
+
+    #[test]
+    fn test_normalize_server_ports() {
+        // 1. 短横线范围规范化
+        let r1 = normalize_server_ports(["30000-40000"]).unwrap();
+        assert_eq!(r1, vec!["30000:40000"]);
+
+        // 2. 冒号范围保持
+        let r2 = normalize_server_ports(["2080:3000"]).unwrap();
+        assert_eq!(r2, vec!["2080:3000"]);
+
+        // 3. 逆序范围自动纠偏
+        let r3 = normalize_server_ports(["40000-30000"]).unwrap();
+        assert_eq!(r3, vec!["30000:40000"]);
+
+        // 4. 单端口转换为区间
+        let r4 = normalize_server_ports(["8080"]).unwrap();
+        assert_eq!(r4, vec!["8080:8080"]);
+
+        // 5. 逗号分隔与混合输入
+        let r5 = normalize_server_ports(["2080:3000, 30000-40000, 8080"]).unwrap();
+        assert_eq!(r5, vec!["2080:3000", "30000:40000", "8080:8080"]);
+
+        // 6. 脏数据过滤与容错
+        let r6 = normalize_server_ports(["abc", "0", "70000", "30000-40000", "100:0"]).unwrap();
+        assert_eq!(r6, vec!["30000:40000"]);
+
+        // 7. 全部非法返回 None
+        let r7 = normalize_server_ports(["abc", "70000"]);
+        assert!(r7.is_none());
+    }
+
+    #[test]
+    fn test_sanitize_outbound_server_ports() {
+        use serde_json::json;
+
+        // 1. hy2 含有短横线 server_ports 时规范化并移除 server_port
+        let mut raw = json!({
+            "type": "hysteria2",
+            "server": "example.com",
+            "server_port": 443,
+            "server_ports": ["30000-40000"]
+        });
+        sanitize_outbound_server_ports(&mut raw, Some(443));
+        assert_eq!(raw["server_ports"][0], "30000:40000");
+        assert!(raw.get("server_port").is_none());
+
+        // 2. 全部非法时移除 server_ports 并恢复 fallback_port
+        let mut bad_raw = json!({
+            "type": "hysteria2",
+            "server": "example.com",
+            "server_ports": ["invalid-port"]
+        });
+        sanitize_outbound_server_ports(&mut bad_raw, Some(8443));
+        assert!(bad_raw.get("server_ports").is_none());
+        assert_eq!(bad_raw["server_port"], 8443);
+
+        // 3. 非 hysteria 类型不受影响
+        let mut vless_raw = json!({
+            "type": "vless",
+            "server": "example.com",
+            "server_port": 443
+        });
+        sanitize_outbound_server_ports(&mut vless_raw, Some(443));
+        assert_eq!(vless_raw["server_port"], 443);
     }
 }
 

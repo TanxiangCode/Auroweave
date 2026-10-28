@@ -328,6 +328,8 @@ pub fn build_test_config(
         if raw.get("domain_resolver").is_none() {
             raw["domain_resolver"] = json!("bootstrap");
         }
+        // 防御性校验与规范化：确保测试内核 outbound server_ports 严格符合 sing-box 规范
+        crate::core::parser::sanitize_outbound_server_ports(&mut raw, node.server_port);
         outbounds.push(raw);
         rules.push(json!({
             "inbound": [format!("t-in-{i}")],

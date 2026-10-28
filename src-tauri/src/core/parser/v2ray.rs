@@ -630,8 +630,8 @@ fn parse_hysteria2_uri(uri: &str) -> Option<ParsedOutbound> {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
-                if !list.is_empty() {
-                    mport = Some(list);
+                if let Some(ports) = super::normalize_server_ports(list) {
+                    mport = Some(ports);
                 }
             }
             "hop-interval" | "hop_interval" => hop_interval = Some(v.to_string()),
@@ -704,11 +704,18 @@ fn parse_hysteria2_uri(uri: &str) -> Option<ParsedOutbound> {
         raw_json["obfs"] = obfs;
     }
 
+    super::sanitize_outbound_server_ports(&mut raw_json, Some(port));
+    let effective_server_port = if raw_json.get("server_ports").is_some() {
+        None
+    } else {
+        Some(port)
+    };
+
     Some(ParsedOutbound {
         tag,
         r#type: "hysteria2".to_string(),
         server: Some(server),
-        server_port: Some(port),
+        server_port: effective_server_port,
         raw_json,
     })
 }
@@ -1017,6 +1024,17 @@ mod tests {
         assert_eq!(raw["bbr_profile"], "aggressive");
         assert_eq!(raw["disable_chrome_parrot"], true);
         assert_eq!(raw["tls"]["server_name"], "h2.example.com");
+    }
+
+    #[test]
+    fn test_parse_hy2_hyphen_port_hopping_normalized() {
+        // 兼容机场生态中的短横线端口范围（实录 SKYLUMO 真实节点：mport=30000-40000 规范化为 30000:40000）
+        let uri = "hysteria2://bd9410fb-d829-4827-b3ad-70039f228b5f@hinet-tw.9999231.xyz:30000/?insecure=0&sni=hinet-tw.9999231.xyz&mport=30000-40000#%F0%9F%87%A8%F0%9F%87%B3%20%E5%8F%B0%E6%B9%BE-%E4%BD%8F%E5%AE%85%E5%AE%B6%E5%AE%BD-hy2";
+        let parsed = parse_hysteria2_uri(uri).expect("hy2 应该解析成功");
+        let raw = &parsed.raw_json;
+        assert_eq!(raw["server_ports"][0], "30000:40000");
+        assert!(raw.get("server_port").is_none());
+        assert!(parsed.server_port.is_none());
     }
 
     #[test]

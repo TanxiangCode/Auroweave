@@ -56,7 +56,7 @@
               <div class="dest-cell">
                 <div class="dest-host" :title="rec.domain">{{ rec.domain }}</div>
                 <div class="dest-meta">
-                  <span class="ip-tag" v-if="rec.destinationIP">{{ rec.destinationIP }}:{{ rec.port }}</span>
+                  <span class="ip-tag" v-if="rec.destinationIP" :title="`${rec.destinationIP}:${rec.port}`">{{ rec.destinationIP }}:{{ rec.port }}</span>
                   <span class="proto-tag">{{ (rec.network || 'TCP').toUpperCase() }}</span>
                 </div>
               </div>
@@ -268,17 +268,20 @@ function getDuration(startTime: number): string {
 thead {
   position: sticky;
   top: 0;
-  background: var(--surface-raised);
-  backdrop-filter: blur(10px);
-  z-index: 2;
+  z-index: 10;
 }
 
 th {
+  position: sticky;
+  top: 0;
+  background: var(--bg-surface-elevated);
+  box-shadow: 0 1px 0 var(--border-normal);
   padding: 10px 14px;
   font-weight: 600;
   color: var(--text-tertiary);
   border-bottom: 1px solid var(--border-normal);
   white-space: nowrap;
+  z-index: 10;
 }
 
 td {
@@ -348,25 +351,33 @@ td {
 .app-name {
   font-weight: 600;
   color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .proc-name {
   font-size: 10px;
   color: var(--text-tertiary);
   font-family: monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .dest-cell {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .dest-host {
   font-family: monospace;
   font-weight: 500;
   color: var(--text-primary);
-  max-width: 220px;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -379,9 +390,20 @@ td {
   font-size: 10px;
   color: var(--text-tertiary);
   font-family: monospace;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ip-tag {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
 .proto-tag {
+  flex-shrink: 0;
   padding: 1px 4px;
   background: var(--surface-raised);
   border-radius: 3px;

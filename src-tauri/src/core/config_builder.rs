@@ -321,6 +321,8 @@ impl ConfigBuilder {
             // bootstrap 服务器自身若填域名，canonical_direct_doh_server 已挂
             // domain_resolver=local，不会形成解析环。
             raw_json["domain_resolver"] = json!("bootstrap");
+            // 防御性校验与规范化：确保 outbound server_ports 严格符合 sing-box 规范
+            crate::core::parser::sanitize_outbound_server_ports(&mut raw_json, out.server_port);
             all_node_tags.push(tag.clone());
             raw_outbounds.push(raw_json);
 
@@ -2560,5 +2562,33 @@ mod tests {
             config["route"]["find_process"], true,
             "必须开启 find_process，否则无 App-Matrix 规则时 processPath 恒空"
         );
+    }
+
+    #[test]
+    fn test_config_builder_sanitizes_hyphen_server_ports() {
+        let node = ParsedOutbound {
+            tag: "hy2-node".to_string(),
+            r#type: "hysteria2".to_string(),
+            server: Some("h2.example.com".to_string()),
+            server_port: None,
+            raw_json: json!({
+                "type": "hysteria2",
+                "tag": "hy2-node",
+                "server": "h2.example.com",
+                "password": "pw",
+                "server_ports": ["30000-40000"]
+            }),
+        };
+        let config = ConfigBuilder::new(vec![node])
+            .build()
+            .expect("build config 应该成功");
+        let node_out = config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "hy2-node")
+            .expect("hy2-node 应该在 outbounds 中");
+        assert_eq!(node_out["server_ports"][0], "30000:40000");
+        assert!(node_out.get("server_port").is_none());
     }
 }

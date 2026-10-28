@@ -202,12 +202,20 @@ fn extract_outbound(item: &Value) -> Result<Option<ParsedOutbound>, AppError> {
         _ => Some(server.ok_or_else(|| subscription_error(&tag, "缺少必填字段 server"))?),
     };
 
+    let mut raw_json = item.clone();
+    super::sanitize_outbound_server_ports(&mut raw_json, server_port);
+    let effective_server_port = if raw_json.get("server_ports").is_some() {
+        None
+    } else {
+        server_port
+    };
+
     Ok(Some(ParsedOutbound {
         tag,
         r#type: type_name,
         server,
-        server_port,
-        raw_json: item.clone(),
+        server_port: effective_server_port,
+        raw_json,
     }))
 }
 
@@ -258,5 +266,24 @@ mod tests {
             json!({"type": "vless", "tag": "v", "server": "example.com", "server_port": 443})
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_singbox_json_hy2_hyphen_server_ports_normalized() {
+        let parsed = parse_one(json!({
+            "outbounds": [
+                {
+                    "type": "hysteria2",
+                    "tag": "hy2-node",
+                    "server": "example.com",
+                    "password": "pw",
+                    "server_ports": ["30000-40000"]
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].raw_json["server_ports"][0], "30000:40000");
+        assert!(parsed[0].server_port.is_none());
     }
 }

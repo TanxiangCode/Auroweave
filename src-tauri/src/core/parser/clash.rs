@@ -154,7 +154,7 @@ fn convert_clash_proxy_to_singbox(proxy: &YamlValue) -> Option<ParsedOutbound> {
     let server = proxy.get("server")?.as_str()?.to_string();
     let port = extract_port(proxy)?;
 
-    let (singbox_type, raw_json) = match proxy_type.as_str() {
+    let (singbox_type, mut raw_json) = match proxy_type.as_str() {
         "ss" | "shadowsocks" => {
             let cipher = proxy.get("cipher")?.as_str()?.to_string();
             let password = proxy.get("password")?.as_str()?.to_string();
@@ -318,29 +318,34 @@ fn convert_clash_proxy_to_singbox(proxy: &YamlValue) -> Option<ParsedOutbound> {
                 obj["obfs"] = json!({ "type": obfs, "password": obfs_pass });
             }
             // 端口跳跃（outbound/hysteria2.md：server_ports 列表与 server_port 互斥）：
-            // Mihomo 的 ports 形如 "2080:3000" 字符串或 ["2080:3000","3001"] 列表；
-            // 设置后移除 server_port
+            // Mihomo 的 ports 形如 "2080:3000"、"30000-40000" 或 ["2080:3000","3001"] 列表；
+            // 经 normalize_server_ports 规范化后移除 server_port
             let ports_raw = proxy.get("ports");
             let ports_seq: Option<Vec<String>> = match ports_raw {
                 Some(YamlValue::Sequence(seq)) => Some(
-                    seq.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect(),
+                    seq.iter()
+                        .filter_map(|x| match x {
+                            YamlValue::String(s) => Some(s.clone()),
+                            YamlValue::Number(n) => Some(n.to_string()),
+                            _ => None,
+                        })
+                        .collect(),
                 ),
                 Some(YamlValue::String(s)) if !s.trim().is_empty() => {
                     Some(vec![s.trim().to_string()])
                 }
+                Some(YamlValue::Number(n)) => Some(vec![n.to_string()]),
                 _ => None,
             };
-            if let Some(ports) = ports_seq {
-                if !ports.is_empty() {
-                    obj["server_ports"] = json!(ports);
-                    obj.as_object_mut().unwrap().remove("server_port");
-                    // 端口跳跃间隔与随机化上限（1.14.0 hop_interval_max）
-                    if let Some(hi) = proxy.get("hop-interval").or_else(|| proxy.get("hop_interval")).and_then(|v| v.as_str()) {
-                        if !hi.is_empty() { obj["hop_interval"] = json!(hi); }
-                    }
-                    if let Some(him) = proxy.get("hop-interval-max").or_else(|| proxy.get("hop_interval_max")).and_then(|v| v.as_str()) {
-                        if !him.is_empty() { obj["hop_interval_max"] = json!(him); }
-                    }
+            if let Some(ports) = ports_seq.and_then(|p| super::normalize_server_ports(&p)) {
+                obj["server_ports"] = json!(ports);
+                obj.as_object_mut().unwrap().remove("server_port");
+                // 端口跳跃间隔与随机化上限（1.14.0 hop_interval_max）
+                if let Some(hi) = proxy.get("hop-interval").or_else(|| proxy.get("hop_interval")).and_then(|v| v.as_str()) {
+                    if !hi.is_empty() { obj["hop_interval"] = json!(hi); }
+                }
+                if let Some(him) = proxy.get("hop-interval-max").or_else(|| proxy.get("hop_interval_max")).and_then(|v| v.as_str()) {
+                    if !him.is_empty() { obj["hop_interval_max"] = json!(him); }
                 }
             }
             // BBR 档位白名单（1.14.0 bbr_profile：conservative/standard/aggressive）
@@ -540,11 +545,18 @@ fn convert_clash_proxy_to_singbox(proxy: &YamlValue) -> Option<ParsedOutbound> {
         _ => return None,
     };
 
+    super::sanitize_outbound_server_ports(&mut raw_json, Some(port));
+    let effective_server_port = if raw_json.get("server_ports").is_some() {
+        None
+    } else {
+        Some(port)
+    };
+
     Some(ParsedOutbound {
         tag: name,
         r#type: singbox_type,
         server: Some(server),
-        server_port: Some(port),
+        server_port: effective_server_port,
         raw_json,
     })
 }
@@ -687,6 +699,23 @@ proxies:
         let raw = &outbounds[0].raw_json;
         assert_eq!(raw["server_ports"][0], "2080:3000");
         assert!(raw.get("server_port").is_none(), "server_port 与 server_ports 互斥，必须移除");
+    }
+
+    #[test]
+    fn test_parse_clash_hy2_hyphen_ports_normalized() {
+        // Clash ports 支持短横线与数字列表混合，自动规范化为冒号区间
+        let yaml = r#"
+proxies:
+  - { name: 'hy2-hyphen', type: hysteria2, server: h2.example.com, port: 443, password: pw, ports: '30000-40000', sni: h2.example.com }
+  - { name: 'hy2-list', type: hysteria2, server: h2.example.com, port: 443, password: pw, ports: [2080, '3000-3010'], sni: h2.example.com }
+"#;
+        let outbounds = parse_clash_yaml(yaml).unwrap();
+        assert_eq!(outbounds[0].raw_json["server_ports"][0], "30000:40000");
+        assert!(outbounds[0].server_port.is_none());
+
+        assert_eq!(outbounds[1].raw_json["server_ports"][0], "2080:2080");
+        assert_eq!(outbounds[1].raw_json["server_ports"][1], "3000:3010");
+        assert!(outbounds[1].server_port.is_none());
     }
 
     #[test]
