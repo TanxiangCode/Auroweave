@@ -389,14 +389,15 @@ impl ActiveHealthGuard {
             .timeout_ms_for_with(node_snapshot.as_ref(), samples.as_deref());
         let now = now_ms();
         // 墙钟余量：分级自适应偏置
-        // 稳态（fails == 0）：给足建连与握手余量 (timeout/2).clamp(500, 1500)，避免晚高峰抖动误杀
-        // 疑似失效（fails >= 1）：进入二次确认，切线收紧至 timeout.saturating_add(500).min(3000)，加速黑洞超时快速裁决（总确认耗时压缩到 7~8s 内）
+        // 主实例 ClashAPI /delay 属于新建连接（TCP 三次握手 + TLS 握手 + HTTP 往返）。
+        // 探测面样本主要是轻量复用热连接，因此必须加上建连与握手余量，防止跨国冷连接误杀。
+        // 稳态（fails == 0）：给足握手补偿 1500ms，下限至少保 2500ms（防冷启动握手未完即 abort）
+        // 疑似失效（fails >= 1）：进入二次确认，切线给足 3000~6000ms 充分确认是否真死
         let consecutive = self.fails.load(Ordering::Relaxed);
         let kernel_cut = if consecutive == 0 {
-            let margin = (timeout / 2).clamp(500, 1500);
-            timeout.saturating_add(margin)
+            timeout.saturating_add(1500).clamp(2500, 6000)
         } else {
-            timeout.saturating_add(500).min(3000)
+            timeout.saturating_add(2000).clamp(3000, 6000)
         };
         match self
             .client
@@ -477,7 +478,7 @@ impl ActiveHealthGuard {
                 } else {
                     format!("连续 {} 次探测失败", n)
                 };
-                self.failover(&path, &reason, confirmed_dead).await
+                self.failover(&path, &reason, confirmed_dead, class).await
             }
         }
     }
@@ -492,7 +493,7 @@ impl ActiveHealthGuard {
     /// emergency 语义）与仅窗口失败率（间歇性坏死）。**手选 pin 只被
     /// emergency 越过**——2026-10-19 实录：用户手选节点两次探测失败就被
     /// 顶层切回 auto，显式意图被静默覆盖。
-    async fn failover(&self, path: &EffectivePath, reason: &str, confirmed_dead: bool) -> GuardOutcome {
+    async fn failover(&self, path: &EffectivePath, reason: &str, confirmed_dead: bool, class: FailureClass) -> GuardOutcome {
         let from = path.leaf.clone();
         let sel_cfg = self.selector.config().await;
         let selector_group = sel_cfg.group_tag.clone();
@@ -509,7 +510,6 @@ impl ActiveHealthGuard {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        self.no_candidate_logged.store(false, Ordering::Relaxed);
 
         // 4a. 宿主组就是被控组：走 AutoSelector 的既有决策
         //     （current_failed → emergency；无基线 → 立即切换）。
@@ -517,7 +517,12 @@ impl ActiveHealthGuard {
         if host == selector_group {
             return match self.selector.run_once().await {
                 Decision::Switch { to, .. } => {
-                    log::warn!("[guard] 故障转移: {} -> {}（{}）", from, to, reason);
+                    self.no_candidate_logged.store(false, Ordering::Relaxed);
+                    {
+                        let mut t = self.table.write().await;
+                        t.demote_failed_active(&from, class, now_ms());
+                        t.pin_active(&to, now_ms());
+                    }
                     GuardOutcome::Failover { from, to }
                 }
                 _ => {
@@ -561,6 +566,12 @@ impl ActiveHealthGuard {
                             Ok(()) => {
                                 // 组选择已变，旧手选 pin 失去对象
                                 self.selector.clear_pin(&host).await;
+                                self.no_candidate_logged.store(false, Ordering::Relaxed);
+                                {
+                                    let mut t = self.table.write().await;
+                                    t.demote_failed_active(&from, class, now_ms());
+                                    t.pin_active(&to, now_ms());
+                                }
                                 log::warn!(
                                     "[guard] 故障转移（子组 {}）: {} -> {}（{}）",
                                     host, from, to, reason
@@ -608,6 +619,11 @@ impl ActiveHealthGuard {
             Ok(()) => {
                 // 顶层选择已变，旧手选 pin 失去对象
                 self.selector.clear_pin(&self.cfg.root_group).await;
+                self.no_candidate_logged.store(false, Ordering::Relaxed);
+                {
+                    let mut t = self.table.write().await;
+                    t.demote_failed_active(&from, class, now_ms());
+                }
                 log::warn!(
                     "[guard] {} 无健康候选，顶层 {} -> {}，交由优选接管（{}）",
                     host, self.cfg.root_group, selector_group, reason

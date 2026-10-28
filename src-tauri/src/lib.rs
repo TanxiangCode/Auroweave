@@ -102,6 +102,12 @@ pub fn run() {
                 .level_for("tauri", log::LevelFilter::Warn)
                 .level_for("tao", log::LevelFilter::Warn)
                 .level_for("wry", log::LevelFilter::Warn)
+                // 网络底层库仅记录 Warn 以上，避免后台高频探测产生数十万条 Trace/Debug 淹没应用日志
+                .level_for("reqwest", log::LevelFilter::Warn)
+                .level_for("hyper", log::LevelFilter::Warn)
+                .level_for("hyper_util", log::LevelFilter::Warn)
+                .level_for("h2", log::LevelFilter::Warn)
+                .level_for("rustls", log::LevelFilter::Warn)
                 // 时区显式本地化：插件默认 UseUtc，与 singbox.log 的 +0800
                 // 相差 8 小时——排障时两个日志对不上时间线（2026-10-13 实录：
                 // 会话日志被误读成"凌晨 6 点的短会话"）。

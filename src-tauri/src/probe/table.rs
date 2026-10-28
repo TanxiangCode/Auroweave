@@ -553,15 +553,13 @@ impl NodeProbe {
         // 会被误判为失效而触发无谓切换。
         self.last_failed_at = Some(now);
 
+        self.fail_streak = self.fail_streak.saturating_add(1);
         if self.tier == ProbeTier::Active {
-            // 当前节点：不退避，60s 后立刻复探。
-            // 退避会让故障转移延迟随失败次数指数增长（第 3 次失败要等
-            // 2 分钟才重新确认，用户已经断了很久）。
+            // 当前节点：保持 Active 层探测间隔，不进长退避，以便尽快确认恢复
             self.next_due_at = now + self.intervals.active_ms;
             return;
         }
 
-        self.fail_streak = self.fail_streak.saturating_add(1);
         // 连续失败即降为 Cooling（成功时自动回升 Standby）
         self.tier = ProbeTier::Cooling;
         self.schedule_next(now, Some(class));
@@ -769,7 +767,25 @@ impl ProbeTable {
     /// **只在内核当前选择发生变化时调用**（probe 调度器保证）：若每轮无条件
     /// 调用，next_due_at 恒被归零 → 当前节点以 tick 节奏（1Hz）被反复探测，
     /// 60 倍于 Active 层设计间隔。
+    /// 将非 `keep_tag` 的其它 Active 节点降级，保证全表 Active 层唯一性（DRY 公共方法）
+    fn demote_other_actives(&mut self, keep_tag: &str, now: Option<i64>) {
+        for (name, n) in self.nodes.iter_mut() {
+            if name != keep_tag && n.tier == ProbeTier::Active {
+                if n.fail_streak > 0 || n.last_probe_failed() {
+                    n.tier = ProbeTier::Cooling;
+                    n.fail_streak = n.fail_streak.max(1);
+                    if let Some(t) = now {
+                        n.schedule_next(t, None);
+                    }
+                } else {
+                    n.tier = ProbeTier::Standby;
+                }
+            }
+        }
+    }
+
     pub fn pin_active(&mut self, tag: &str, now: i64) {
+        self.demote_other_actives(tag, Some(now));
         if let Some(n) = self.nodes.get_mut(tag) {
             n.tier = ProbeTier::Active;
             n.fail_streak = 0;
@@ -784,8 +800,22 @@ impl ProbeTable {
     /// (2) 探测面按 Active 层 60s 间隔正常轮转；(3) 失败时 Active 层不退避。
     /// 因此稳态无需也不应把 next_due_at 归零——那会把探测配额放大 60 倍。
     pub fn touch_active(&mut self, tag: &str) {
+        self.demote_other_actives(tag, None);
         if let Some(n) = self.nodes.get_mut(tag) {
             n.tier = ProbeTier::Active;
+        }
+    }
+
+    /// 节点失效触发故障转移时调用：强制将该死节点从 Active 降级为 Cooling、作废当前延迟并按失败分类施加退避
+    /// （注：调用前 record_failure 已累加过 fail_streak，此处仅用 max(1) 兜底，避免双重累加）
+    pub fn demote_failed_active(&mut self, tag: &str, class: FailureClass, now: i64) {
+        if let Some(n) = self.nodes.get_mut(tag) {
+            n.rtt_ms = None;
+            n.last_ok_at = None;
+            n.last_failed_at = Some(now);
+            n.fail_streak = n.fail_streak.max(1);
+            n.tier = ProbeTier::Cooling;
+            n.schedule_next(now, Some(class));
         }
     }
 
@@ -830,6 +860,30 @@ impl ProbeTable {
                     .get(*tag)
                     .map(|n| n.has_fresh_sample(now, max_age_ms))
                     .unwrap_or(false)
+            })
+            .count()
+    }
+
+    /// 扫池收敛覆盖数计算：
+    /// 判定哪些节点已被本轮扫池覆盖。
+    /// 覆盖条件（满足任一即算）：
+    /// 1. 本轮上弦（armed_at）之后有过探测记录（无论成功或失败）；
+    /// 2. 处于 Cooling 冷却退避状态（已知失效，无需等待其长退避完成）；
+    /// 3. 在 fresh_ms 窗口内有新鲜样本。
+    pub fn convergence_covered_count(&self, members: &[String], armed_at: i64, now: i64, fresh_ms: i64) -> usize {
+        members
+            .iter()
+            .filter(|tag| {
+                let Some(n) = self.nodes.get(*tag) else {
+                    return false;
+                };
+                let probed_after_armed = n
+                    .last_ok_at
+                    .max(n.last_failed_at)
+                    .map_or(false, |t| t >= armed_at);
+                let in_cooling_backoff = n.tier == ProbeTier::Cooling && n.fail_streak > 0 && n.next_due_at > now;
+                let fresh = n.has_fresh_sample(now, fresh_ms);
+                probed_after_armed || in_cooling_backoff || fresh
             })
             .count()
     }
@@ -1639,5 +1693,61 @@ mod empirical_timeout_tests {
             n.record_success(1000 + (i % 300) as u16, 0);
         }
         assert_eq!(n.rtt_samples.len(), RTT_SAMPLE_CAP);
+    }
+
+    #[test]
+    fn convergence_covered_count_includes_cooling_and_fresh() {
+        let mut t = ProbeTable::new();
+        let members = vec!["live".to_string(), "cooling".to_string(), "unprobed".to_string()];
+        t.reset_to(&members, 0);
+
+        let armed_at = 100_000;
+        let now = 105_000;
+        let fresh_ms = 120_000;
+
+        // live 节点在上弦后探测成功
+        t.get_mut("live").unwrap().record_success(200, 102_000);
+
+        // cooling 节点很久以前就失败了（超 120s），且正在退避（next_due_at > now）
+        let cooling_node = t.get_mut("cooling").unwrap();
+        cooling_node.tier = ProbeTier::Cooling;
+        cooling_node.fail_streak = 2;
+        cooling_node.last_failed_at = Some(10_000); // 远早于 fresh_ms
+        cooling_node.next_due_at = 200_000; // 退避中
+
+        // unprobed 从未探测，未进退避
+        assert_eq!(t.convergence_covered_count(&members, armed_at, now, fresh_ms), 2);
+
+        // unprobed 探过失败后也计入覆盖
+        t.get_mut("unprobed").unwrap().record_failure(FailureClass::Timeout, 104_000);
+        assert_eq!(t.convergence_covered_count(&members, armed_at, now, fresh_ms), 3);
+    }
+
+    #[test]
+    fn pin_active_enforces_exclusive_active_and_demotes_failed_to_cooling() {
+        let mut t = ProbeTable::new();
+        let members = vec!["A".to_string(), "B".to_string(), "C".to_string()];
+        t.reset_to(&members, 0);
+
+        // 先 pin A 为 Active，且 A 正常成功过
+        t.pin_active("A", 1_000);
+        t.get_mut("A").unwrap().record_success(200, 1_500);
+        assert_eq!(t.get("A").unwrap().tier, ProbeTier::Active);
+
+        // 切到 B：A 未失败，应自动降为 Standby
+        t.pin_active("B", 2_000);
+        assert_eq!(t.get("A").unwrap().tier, ProbeTier::Standby);
+        assert_eq!(t.get("B").unwrap().tier, ProbeTier::Active);
+
+        // B 在 Active 期间探测失败，随后切到 C：B 应降为 Cooling 且排入长退避
+        t.get_mut("B").unwrap().record_failure(FailureClass::Timeout, 3_000);
+        assert_eq!(t.get("B").unwrap().fail_streak, 1);
+        t.pin_active("C", 3_100);
+        assert_eq!(t.get("B").unwrap().tier, ProbeTier::Cooling);
+        assert_eq!(t.get("C").unwrap().tier, ProbeTier::Active);
+        assert!(
+            t.get("B").unwrap().next_due_at > 3_100 + 60_000,
+            "失败降级为 Cooling 的旧 Active 节点必须排入指数退避，而非继续用 60s Active 间隔"
+        );
     }
 }

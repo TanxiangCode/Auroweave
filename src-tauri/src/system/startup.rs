@@ -437,12 +437,12 @@ pub async fn apply_core_mode_with_fallback(
                 }
             }
         }
-
-        // 内核成功接管后补一次幂等的探测面刷新：内核停止期间 config.json 可能
-        // 已被订阅切换等路径改写，探测面留旧快照会让批量测延迟/解锁与内核
-        // tag 零交集（2026-10-23 实录）
-        crate::probe::spawn_pipeline_refresh(app_handle);
     }
+
+    // 内核成功接管（含服务模式与本地模式）后补一次幂等的探测面刷新：
+    // 内核停止期间 config.json 可能已被订阅切换等路径改写，探测面留旧快照
+    // 会让批量测延迟/解锁与内核 tag 零交集（2026-10-23 实录）
+    crate::probe::spawn_pipeline_refresh(app_handle);
     Ok(())
 }
 

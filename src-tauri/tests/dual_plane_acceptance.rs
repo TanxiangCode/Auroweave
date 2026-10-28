@@ -129,6 +129,7 @@ async fn throughput_slot_does_not_block_latency_or_unlock() {
             dl_port,
             "https://github.com/BurntSushi/ripgrep/releases/download/15.2.0/ripgrep-15.2.0-aarch64-apple-darwin.tar.gz",
             false,
+            0,
         )
         .await
     });

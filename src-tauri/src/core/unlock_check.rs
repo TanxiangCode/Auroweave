@@ -570,16 +570,22 @@ async fn fetch_service_response_with(
     let status = resp.status().as_u16();
     let final_url = resp.url().to_string();
     // 正文读上限 512KB：Gemini 首页 ~360KB 够用，防异常大响应拖内存
-    let body = resp
+    let raw_bytes = resp
         .bytes()
         .await
         .map_err(|e| AppError::Network(format!("读取 {} 响应失败: {}", url, e)))?;
-    let body = String::from_utf8_lossy(&body).to_string();
+    const MAX_BODY_BYTES: usize = 512 * 1024;
+    let slice = if raw_bytes.len() > MAX_BODY_BYTES {
+        &raw_bytes[..MAX_BODY_BYTES]
+    } else {
+        &raw_bytes[..]
+    };
+    let body = String::from_utf8_lossy(slice).into_owned();
 
     Ok(ServiceResponse {
         status,
         final_url,
-        body: body.chars().take(512 * 1024).collect(),
+        body,
     })
 }
 

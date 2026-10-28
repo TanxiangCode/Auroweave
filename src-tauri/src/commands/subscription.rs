@@ -779,9 +779,6 @@ async fn build_and_apply_config(
     crate::fs_utils::atomic_write(&config_path, serialized.as_bytes())
         .map_err(|e| AppError::Io(format!("保存 config.json 失败: {}", e)))?;
 
-    // 应用 TUN / 端口等设置覆写
-    let _ = crate::commands::settings::rebuild_config_from_settings(app_handle);
-
     // 让新 config.json 生效：仅当内核确实在运行时才需要重启应用新配置
     // （sing-box 1.14 无运行时重载 API，运行态必须重启；未运行态配置已落盘，
     // 内核下次启动自然生效，订阅操作不应依赖也无法触发内核启动）。
@@ -799,6 +796,8 @@ async fn build_and_apply_config(
         .data
         .unwrap_or(false);
     if !core_running {
+        // 应用 TUN / 端口等设置覆写（运行态由 apply_core_mode_with_fallback 内部统一执行，避免重复写盘）
+        let _ = crate::commands::settings::rebuild_config_from_settings(app_handle);
         log::info!(
             "[subscription] 内核未运行，新配置已写入 config.json（{} 个节点），将在内核下次启动时生效",
             node_count
@@ -853,10 +852,9 @@ async fn build_and_apply_config(
     // 调度循环/健康守卫。启动时探测面 refresh 失败的场景由这里兜底补齐，
     // 自动切换不再整场静默失效。
     //
-    // 投递不依赖 api_ready：ClashAPI 3 秒未就绪只说明内核慢，平面与主内核
-    // 相互独立，旧快照的零交集代价与 API 就绪与否无关（第二泄漏窗口）。
-    crate::probe::spawn_pipeline_refresh(app_handle);
-    log::info!("[subscription] 已将节点集交由探测面，延迟测量不再阻塞刷新");
+    // 投递不依赖 api_ready：apply_core_mode_with_fallback 内部在内核拉起后已统一
+    // 触发 spawn_pipeline_refresh，此处不再重复投递，避免产生双重刷新日志。
+    log::info!("[subscription] 订阅刷新完成，节点集已就绪");
 
     // 系统代理同步由 apply_core_mode_with_fallback 按当前模式统一处理
     // （走到这里的内核必然在运行），不再在此重复 networksetup 往返
@@ -1906,6 +1904,7 @@ pub fn start_auto_update_scheduler(app_handle: AppHandle) {
         crate::system::subscription_alert::check_subscription_alerts();
 
         let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(1800)); // 每 30 分钟轮询一次
+        let mut retry_backoff: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
         loop {
             interval.tick().await;
             let subs = load_subscriptions();
@@ -1916,13 +1915,27 @@ pub fn start_auto_update_scheduler(app_handle: AppHandle) {
                     if hours > 0 && sub.source_type == "remote" && sub.is_active {
                         let interval_ms = (hours as i64) * 3600 * 1000;
                         let last_up = sub.last_updated.unwrap_or(0);
+                        // 若上次自动更新失败，退避 2 小时，避免每 30 分钟轮询死磕不可达的内网/故障源刷屏
+                        if let Some(&next_retry_at) = retry_backoff.get(&sub.id) {
+                            if now_ms < next_retry_at {
+                                continue;
+                            }
+                        }
                         if now_ms - last_up >= interval_ms {
                             log::info!("[auto_updater] 订阅 {} 到达静默更新周期 ({} 小时)，开始后台更新...", sub.name, hours);
                             let app_clone = app_handle.clone();
                             let sub_id = sub.id.clone();
                             if let Some(sidecar_mgr) = app_handle.try_state::<Arc<SidecarManager>>()
                             {
-                                let _ = subscription_refresh(app_clone, sub_id, sidecar_mgr).await;
+                                match subscription_refresh(app_clone, sub_id.clone(), sidecar_mgr).await {
+                                    Ok(_) => {
+                                        retry_backoff.remove(&sub_id);
+                                    }
+                                    Err(e) => {
+                                        log::warn!("[auto_updater] 订阅 {} 后台更新失败，将在 2 小时后重试: {}", sub.name, e);
+                                        retry_backoff.insert(sub_id, now_ms + 2 * 3600 * 1000);
+                                    }
+                                }
                             }
                         }
                     }

@@ -612,7 +612,7 @@ impl ProbeScheduler {
             "[probe] 探测面就绪: {} 节点（健康 {}），端口段 {}",
             total,
             healthy,
-            PROBE_PLANE_PORT_BASE
+            base
         );
         Ok(())
     }

@@ -26,7 +26,7 @@ use super::table::ProbeTable;
 use crate::core::clash_api::ClashApiClient;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use tokio::sync::RwLock;
 
 /// 紧急回退的陈旧数据宽限倍数：当前节点确认失效且无新鲜候选时，允许使用
@@ -296,9 +296,9 @@ pub struct AutoSelector {
     /// 探测与表更新不经 run_once，照常进行（= 只入队写缓存）；切换暂停，
     /// 回归沿（顶层切回被控组）时立即取队中最优切一次。
     taken_over: AtomicBool,
-    /// 扫池收敛待决：成员集变更时置位；可选集全员有新鲜样本的那一刻做一次
-    /// 忽略增益阈值的收敛切换到全局最优（「探完切最优」），随后回归常规迟滞。
-    pending_convergence: AtomicBool,
+    /// 扫池收敛待决：成员集变更时记录上弦时刻戳；可选集全员探明（或已知冷却退避）
+    /// 的那一刻做一次忽略增益阈值的收敛切换到全局最优（「探完切最优」），随后回归常规迟滞。0 表示未上弦。
+    convergence_armed_at: AtomicI64,
 }
 
 impl AutoSelector {
@@ -315,7 +315,7 @@ impl AutoSelector {
             suspend: Arc::new(SuspendState::default()),
             no_candidate_logged: AtomicBool::new(false),
             taken_over: AtomicBool::new(false),
-            pending_convergence: AtomicBool::new(false),
+            convergence_armed_at: AtomicI64::new(0),
         }
     }
 
@@ -337,12 +337,12 @@ impl AutoSelector {
 
     /// 设置候选成员（组内节点列表）
     ///
-    /// 成员集变化（订阅刷新/首次挂载）= 新一轮扫池：置位收敛待决标志，
+    /// 成员集变化（订阅刷新/首次挂载）= 新一轮扫池：记录上弦时间戳，
     /// 全员探完做一次「切到全局最优」；内容不变则不打扰在途的扫池周期。
     pub async fn set_members(&self, members: Vec<String>) {
         let changed = *self.members.read().await != members;
         if changed {
-            self.pending_convergence.store(true, Ordering::Relaxed);
+            self.convergence_armed_at.store(now_ms(), Ordering::Relaxed);
         }
         *self.members.write().await = members;
     }
@@ -480,12 +480,12 @@ impl AutoSelector {
 
     #[cfg(test)]
     pub fn pending_convergence_for_test(&self) -> bool {
-        self.pending_convergence.load(Ordering::Relaxed)
+        self.convergence_armed_at.load(Ordering::Relaxed) > 0
     }
 
     #[cfg(test)]
     pub fn disarm_convergence_for_test(&self) {
-        self.pending_convergence.store(false, Ordering::Relaxed);
+        self.convergence_armed_at.store(0, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -626,20 +626,21 @@ impl AutoSelector {
             )
         };
 
-        // 扫池收敛：成员集变更后的第一轮「可选集全员有新鲜样本」完成时刻，
+        // 扫池收敛：成员集变更后的第一轮「可选集全员探明（或已知冷却退避）」完成时刻，
         // 做一次忽略增益阈值的切换到全局最优（「全部探查完毕再切最优」），
-        // 之后回归常规迟滞。覆盖判据含失败节点（探过即算），手选 pin 与
+        // 之后回归常规迟滞。覆盖判据含失败/退避节点（探过或已知故障即算），手选 pin 与
         // 挂起照常生效——收敛不是故障转移，不得覆盖用户显式意图。
-        let convergence_ready = self.pending_convergence.load(Ordering::Relaxed)
+        let armed_at = self.convergence_armed_at.load(Ordering::Relaxed);
+        let convergence_ready = armed_at > 0
             && {
                 let covered = {
                     let t = self.table.read().await;
-                    t.fresh_sample_count(&selectable, now, cfg.fresh_ms)
+                    t.convergence_covered_count(&selectable, armed_at, now, cfg.fresh_ms)
                 };
                 if covered >= selectable.len() {
-                    self.pending_convergence.store(false, Ordering::Relaxed);
+                    self.convergence_armed_at.store(0, Ordering::Relaxed);
                     log::info!(
-                        "[selector] 扫池完成（{} 节点全部有新鲜样本），执行收敛判定",
+                        "[selector] 扫池完成（{} 节点全部探明或退避），执行收敛判定",
                         selectable.len()
                     );
                     true
@@ -673,6 +674,9 @@ impl AutoSelector {
             match self.client.select_node(&cfg.group_tag, to).await {
                 Ok(()) => {
                     *self.last_switch_at.write().await = Some(now);
+                    // 同步更新最近观测到的当前选择：避免外层 run_selection 紧接着读
+                    // last_seen_current() 仍拿到切换前的旧节点并误将死节点重新 touch_active
+                    *self.last_current.write().await = Some(to.clone());
                     // 切换成功即作废该组的手选 pin（内核选择已变，pin 失去对象）
                     self.user_pins.write().await.remove(&cfg.group_tag);
                     if *emergency {

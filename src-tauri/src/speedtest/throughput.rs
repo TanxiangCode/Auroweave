@@ -52,10 +52,17 @@ const CONNECTIVITY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// 备用预检超时（对齐下载首包等待）
 const CONNECTIVITY_FALLBACK_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// 单端点预检：能拿到任意 HTTP 状态码（204/200/重定向皆可）即视为可通行。
+/// 单端点预检：能拿到有效 HTTP 状态码（204/200/重定向皆可）即视为可通行。
+/// 注意排除 5xx 状态码：sing-box mixed 入站在远端代理不可达时，会直接由本地代理返回 502 Bad Gateway 或 504。
 async fn endpoint_reachable(client: &reqwest::Client, url: &str) -> bool {
     match client.get(url).send().await {
-        Ok(_) => true,
+        Ok(resp) => {
+            if resp.status().is_server_error() {
+                log::debug!("[throughput] 连通性预检端点返回网关错误 {}: {}", url, resp.status());
+                return false;
+            }
+            true
+        }
         Err(e) => {
             log::debug!("[throughput] 连通性预检端点不可达 {}: {}", url, e);
             false
@@ -119,9 +126,21 @@ pub async fn run_single_throughput_test_with_url(
 ) -> Result<ThroughputResult, AppError> {
     let test_urls = download_candidates(test_url);
 
+    // 随机起点轮换：批量下所有节点打散，避免全部集中轰同一个源（触发源端限流与偏差）。
+    // 将预检备用源与后续下载首试源对齐，确保预检探通后直接从该源启动测速。
+    let start_index = if test_urls.len() > 1 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as usize)
+            .unwrap_or(0)
+            % test_urls.len()
+    } else {
+        0
+    };
+
     // 双端点连通性预检：不通直接返回 0 结果（与真实 0 带宽同语义，日志区分），
     // 避免死节点把 4 个下载源的首包等待 + 上传尝试全部串行烧完
-    if !connectivity_precheck(egress_port, test_urls.first().map(String::as_str)).await {
+    if !connectivity_precheck(egress_port, test_urls.get(start_index).map(String::as_str)).await {
         log::warn!(
             "[throughput] 节点 [{}] 连通性预检未通过（gstatic 与测速源首包均无响应），吞吐测试按 0 记录（不再轮询测速源）",
             node_tag
@@ -154,7 +173,7 @@ pub async fn run_single_throughput_test_with_url(
         // 下两路独立节点出站；主 mixed 端口下共享出口会互相挤占）
         let (dl, ul) = tokio::join!(
             async {
-                measure_download_with_fallback(&client, duration_secs, &test_urls, cap_bytes).await
+                measure_download_with_fallback(&client, duration_secs, &test_urls, start_index, cap_bytes).await
             },
             async {
                 measure_upload(&client, duration_secs)
@@ -174,7 +193,7 @@ pub async fn run_single_throughput_test_with_url(
 
     // 1. 下载测速（失败记日志，与真实 0 带宽区分）
     let download_bps =
-        measure_download_with_fallback(&client, duration_secs, &test_urls, cap_bytes).await;
+        measure_download_with_fallback(&client, duration_secs, &test_urls, start_index, cap_bytes).await;
 
     // 2. 上传测速 (循环上传分块，计算真实平均吞吐率)
     let upload_bps = match measure_upload(&client, duration_secs).await {
@@ -205,23 +224,11 @@ async fn measure_download_with_fallback(
     client: &reqwest::Client,
     duration_secs: u64,
     test_urls: &[String],
+    start_index: usize,
     cap_bytes: Option<u64>,
 ) -> u64 {
-    // 随机起点轮换：批量下所有节点都从第一源开始，300+ 节点会集中轰同一个
-    // 源（触发源端限流、CDN 缓存偏差，读数互相污染）。无 rand 依赖，亚秒
-    // 时钟对批量场景（节点逐个/小并发启动，时刻各异）散列足够均匀。
-    // subs-check-pro 的随机测速源池同思路。
-    let start = if test_urls.len() > 1 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos() as usize)
-            .unwrap_or(0)
-            % test_urls.len()
-    } else {
-        0
-    };
     for k in 0..test_urls.len() {
-        let url = &test_urls[(start + k) % test_urls.len()];
+        let url = &test_urls[(start_index + k) % test_urls.len()];
         match measure_download(client, duration_secs, url, cap_bytes).await {
             Ok(bps) if bps > 0 => {
                 if k > 0 {
@@ -659,5 +666,44 @@ mod tests {
         assert_eq!(UPLOAD_URLS[0], "https://speed.cloudflare.com/__up");
         assert_eq!(UPLOAD_URLS[1], "https://httpbin.org/post");
         assert_eq!(UPLOAD_URLS.len(), 2);
+    }
+
+    /// 模拟 sing-box 本地 mixed 代理在出站节点握手/建连失败时返回 502 Bad Gateway：
+    /// 预检必须排除 5xx 状态码，不得误判为连通。
+    async fn bad_gateway_egress() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                match listener.accept().await {
+                    Ok((mut stream, _)) => {
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 1024];
+                            let _ = stream.read(&mut buf).await;
+                            let resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        });
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn bad_gateway_egress_short_circuits_at_precheck() {
+        let port = bad_gateway_egress().await;
+        let started = Instant::now();
+        let r = run_single_throughput_test_with_url("502节点", 3, port, "", false, 0)
+            .await
+            .unwrap();
+        assert_eq!((r.download_bps, r.upload_bps), (0, 0));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "502 出口应被连通性预检快速拦截，实际耗时 {:?}",
+            started.elapsed()
+        );
     }
 }
