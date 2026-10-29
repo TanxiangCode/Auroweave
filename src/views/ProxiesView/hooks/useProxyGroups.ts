@@ -116,9 +116,9 @@ export function useProxyGroups() {
     return groups.value.find((x) => x.tag === selectedGroupTag.value);
   });
 
-  /** 当前分组是否为手动选择类型（自定义虚拟分组恒不可切换内核选择） */
+  /** 当前分组是否为手动选择类型（自定义虚拟分组同样允许点击节点并代理切换至主选择器 proxy） */
   const isSelectorGroup = computed(() => {
-    if (isCustomGroup.value) return false;
+    if (isCustomGroup.value) return true;
     return currentGroup.value?.type === "selector";
   });
 

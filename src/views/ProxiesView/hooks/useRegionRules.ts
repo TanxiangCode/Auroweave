@@ -41,7 +41,8 @@ export function useRegionRules() {
       name: "",
       enabled: true,
       match_type: "keyword",
-      group_type: "virtual",
+      // 默认使用 selector 真实策略组，使其自动挂入主选择器（proxy）并支持直接切换
+      group_type: "selector",
       keywords: [],
       pattern: "",
       protocols: [],

@@ -43,7 +43,11 @@ export function useSpeedtestActions(options: UseSpeedtestActionsOptions) {
       return;
     }
     try {
-      const res = await proxyStore.selectNode(selectedGroupTag.value, nodeTag);
+      // 若当前处于 custom:* 虚拟筛选组视图，点击节点直接切换主选择器 proxy 的出站
+      const targetGroup = selectedGroupTag.value.startsWith("custom:")
+        ? "proxy"
+        : selectedGroupTag.value;
+      const res = await proxyStore.selectNode(targetGroup, nodeTag);
       if (res && res.success) {
         toast.success("节点已切换", `当前出站: ${nodeTag}`);
       } else {

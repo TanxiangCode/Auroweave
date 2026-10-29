@@ -169,6 +169,10 @@ pub async fn apply_core_mode_with_fallback(
         // 端口变更场景下 is_own_proxy_endpoint（按当前 mixed_port 判定）
         // 为 false，仍走清理路径。
         let will_hold_proxy = settings.proxy_mode != "direct" || settings.tun_enabled;
+        if !settings.tun_enabled {
+            // 若本次目标态不启用 TUN，先静默清理可能残留的 macOS TUN 系统 DNS 接管
+            crate::system::sysproxy::restore_macos_tun_dns_silent();
+        }
         let residual_switch =
             crate::system::sysproxy::is_own_proxy_endpoint(app_handle, settings.mixed_port);
         let residual_field = crate::system::sysproxy::is_proxy_field_polluted(app_handle);
@@ -288,6 +292,8 @@ pub async fn apply_core_mode_with_fallback(
                         error!("[app] 回退模式启动 sing-box TUN 失败: {}", e);
                         persist_settings_patch(app_handle, |s| { s.tun_enabled = false; });
                         spawn_local_start(app_handle, sm.clone(), path_str.clone(), port);
+                    } else {
+                        enforce_tun_invariant(app_handle);
                     }
                 }
                 #[cfg(target_os = "linux")]
@@ -325,6 +331,7 @@ pub async fn apply_core_mode_with_fallback(
         if current_settings.proxy_mode == "direct" && !current_settings.tun_enabled {
             info!("[app] 服务模式下：系统处于直连且TUN关闭，通知服务停止内核");
             let _ = crate::core::ipc_client::send_ipc_request("SHUTDOWN_CORE", None).await;
+            crate::system::sysproxy::restore_macos_tun_dns_silent();
             // 收尾同 local 路径：内核都要停了，系统代理必须回读校验为已关闭
             return crate::system::sysproxy::ensure_system_proxy_disabled(app_handle);
         }
@@ -341,18 +348,16 @@ pub async fn apply_core_mode_with_fallback(
         }
         let final_settings = crate::commands::settings::settings_get_internal(app_handle);
         if final_settings.tun_enabled {
-            // TUN 模式下系统代理不需要开启（流量已被 TUN 接管），且必须关干净：
-            // 双开 = 流量被双重接管 + 状态混乱。用 ensure_* 做回读校验，
-            // 而不是"发起即算成功"（否则残留 127.0.0.1 = 整机断网）
-            if let Err(e) = crate::system::sysproxy::ensure_system_proxy_disabled(app_handle) {
-                error!("[app] 服务模式 TUN 接管时关闭系统代理失败: {}", e);
+            enforce_tun_invariant(app_handle);
+        } else {
+            crate::system::sysproxy::restore_macos_tun_dns_silent();
+            if let Err(e) = crate::system::sysproxy::set_system_proxy_with_backup(
+                app_handle,
+                true,
+                final_settings.mixed_port,
+            ) {
+                error!("[app] 服务模式设置系统代理失败: {}", e);
             }
-        } else if let Err(e) = crate::system::sysproxy::set_system_proxy_with_backup(
-            app_handle,
-            true,
-            final_settings.mixed_port,
-        ) {
-            error!("[app] 服务模式设置系统代理失败: {}", e);
         }
     } else {
         // ---- 步骤4b: 本地直接运行模式分支 ----
@@ -460,6 +465,9 @@ fn enforce_tun_invariant(app_handle: &tauri::AppHandle) {
     if let Err(e) = crate::system::sysproxy::ensure_system_proxy_disabled(app_handle) {
         error!("[app] TUN 接管要求关闭系统代理，但关闭失败（双开风险）: {}", e);
     }
+    // macOS TUN 模式下同步将系统 DNS 指向 172.19.0.2（TUN 对端），
+    // 强制 mDNSResponder 流量走 utun 隧道，彻底避免物理网卡 DNS 抢答投毒与 IPv6 泄漏
+    crate::system::sysproxy::set_macos_tun_dns();
 }
 
 /// 直连模式收尾：关停系统代理 + 回读校验残留 + 兜底保网
@@ -475,6 +483,7 @@ fn finalize_direct_release(
     config_path: &str,
     port: u16,
 ) -> Result<(), String> {
+    crate::system::sysproxy::restore_macos_tun_dns_silent();
     match crate::system::sysproxy::ensure_system_proxy_disabled(app_handle) {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -541,6 +550,7 @@ fn spawn_local_start(
 ) {
     let handle = app_handle.clone();
     tokio::spawn(async move {
+        crate::system::sysproxy::restore_macos_tun_dns_silent();
         let _ = sm.start(&path).await;
         // 走带快照的入口：TUN 回退同样是一次"接管"，必须先记录用户原配置
         if let Err(e) = crate::system::sysproxy::set_system_proxy_with_backup(&handle, true, port) {

@@ -802,12 +802,7 @@ pub fn make_region_group_tag(region: &str) -> String {
         dns_servers.push(canonical_bootstrap_backup_server(
             &self.dns_bootstrap_backup_doh,
         ));
-        dns_servers.push(json!({
-            "tag": "local",
-            "type": "local",
-            // 1.14.0：单标签与 .lan/.local 后缀域名走系统邻居解析器
-            "neighbor_domain": [".", ".lan", ".local"]
-        }));
+        dns_servers.push(canonical_local_dns_server(false));
 
         // ---- 阶段5: 组装最终 JSON ----
         let config = json!({
@@ -1033,6 +1028,32 @@ pub fn canonical_bootstrap_backup_server(addr: &str) -> Value {
     canonical_direct_doh_server("bootstrap-backup", addr, "1.12.12.12")
 }
 
+/// 生成 local DNS server 配置。
+///
+/// 在 macOS TUN 模式下，系统 DNS 会被自动指向 TUN 对端地址 `172.19.0.2`，
+/// 以强制 `mDNSResponder` 的查询进入 `utun` 隧道、根除物理网卡抢答泄漏。
+/// 此时若 sing-box 内部的 `"local"` 仍使用 `type: "local"`，它会从系统配置
+/// 读回 `172.19.0.2` 并向其发起查询，造成 `utun` 自回环风暴。
+/// 因此在 macOS 开启 TUN 时，直接绑定物理网卡 DHCP 真实上游 DNS（UDP 直连），
+/// 其余场景保持 `type: "local"` + `neighbor_domain`。
+pub fn canonical_local_dns_server(tun_enabled: bool) -> Value {
+    if cfg!(target_os = "macos") && tun_enabled {
+        let upstream_ip = crate::system::sysproxy::resolve_macos_upstream_dns_ip();
+        json!({
+            "tag": "local",
+            "type": "udp",
+            "server": upstream_ip
+        })
+    } else {
+        json!({
+            "tag": "local",
+            "type": "local",
+            // 1.14.0：单标签与 .lan/.local 后缀域名走系统邻居解析器
+            "neighbor_domain": [".", ".lan", ".local"]
+        })
+    }
+}
+
 /// 规范化用户输入的 DoH 地址：剥离 URL 形态（`https://dns.google/dns-query` →
 /// `dns.google`）。1.14 新 DNS 服务器 schema 的 `server` 字段只接受 host，
 /// URL 形态会被内核拒载；DnsPanel 输入框为自由文本，后端必须兜底规整。
@@ -1171,9 +1192,24 @@ pub fn build_dns_rules(
         rules.push(json!({ "action": "evaluate", "server": "local" }));
         rules
             .push(json!({ "match_response": true, "rule_set": ["geoip-cn"], "action": "respond" }));
-        rules.push(
-            json!({ "action": "route", "server": if is_fake_ip { "fakeip" } else { "remote" } }),
-        );
+        if is_fake_ip {
+            // 拦截 HTTPS/SVCB (Type 65/64) 查询并返回空 NOERROR：
+            // 1. sing-box fakeip 服务器仅支持 A/AAAA，直接把 HTTPS 查询送入 fakeip 会报错
+            //    `only IP queries are supported by fakeip`；
+            // 2. 阻止 HTTPS 记录中的 ipv6hint 诱导客户端绕过 Fake-IP 直连黑洞 IPv6。
+            rules.push(json!({
+                "query_type": ["HTTPS", "SVCB"],
+                "action": "predefined",
+                "rcode": "NOERROR"
+            }));
+            rules.push(json!({
+                "query_type": ["A", "AAAA"],
+                "action": "route",
+                "server": "fakeip"
+            }));
+        } else {
+            rules.push(json!({ "action": "route", "server": "remote" }));
+        }
     } else if has_geosite {
         // v1 名单语义：国内域名由 local DNS 权威解析
         rules.push(json!({ "rule_set": "geosite-cn", "action": "route", "server": "local" }));
@@ -1181,9 +1217,18 @@ pub fn build_dns_rules(
 
     // 境外与待代理域名分流：
     // 若开启 Fake-IP，未命中直连的域名统一分配 fakeip（0ms 响应、彻底免疫本地 GFW 投毒与公网 DNS 限流）
-    // 若为 realip，则未命中规则自然落入 dns.final = remote
+    // 仅将 A/AAAA 路由到 fakeip，HTTPS/SVCB 提前返回 NOERROR 空响应，其余查询类型自然落入 dns.final = remote
     if is_fake_ip {
-        rules.push(json!({ "action": "route", "server": "fakeip" }));
+        rules.push(json!({
+            "query_type": ["HTTPS", "SVCB"],
+            "action": "predefined",
+            "rcode": "NOERROR"
+        }));
+        rules.push(json!({
+            "query_type": ["A", "AAAA"],
+            "action": "route",
+            "server": "fakeip"
+        }));
     }
 
     rules

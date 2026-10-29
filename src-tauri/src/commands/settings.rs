@@ -776,6 +776,144 @@ pub fn rebuild_config_from_settings(
         }
     }
 
+    // 2.7 同步自定义真实策略组（custom-{name}）：若 settings.custom_group_rules 中包含
+    // enabled 且 group_type != "virtual" 的规则，而当前 config.json 尚未包含该出站组，
+    // 则自动从现有真实节点池匹配并补齐，同时挂入主选择器 proxy。
+    if !settings.custom_group_rules.is_empty() {
+        if let Some(outbounds) = config_val
+            .get_mut("outbounds")
+            .and_then(|o| o.as_array_mut())
+        {
+            let real_nodes: Vec<(String, String)> = outbounds
+                .iter()
+                .filter_map(|o| {
+                    let otype = o.get("type").and_then(|t| t.as_str())?;
+                    if matches!(otype, "selector" | "urltest" | "direct" | "block" | "dns") {
+                        return None;
+                    }
+                    let tag = o.get("tag").and_then(|t| t.as_str())?;
+                    Some((tag.to_string(), otype.to_lowercase()))
+                })
+                .collect();
+
+            let mut newly_added_tags = Vec::new();
+            for rule in &settings.custom_group_rules {
+                let enabled = rule.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                let name = rule
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let group_type = rule
+                    .get("group_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("virtual");
+                if !enabled || name.is_empty() || !matches!(group_type, "selector" | "urltest" | "balance") {
+                    continue;
+                }
+                let group_tag = format!("custom-{}", name);
+                if outbounds
+                    .iter()
+                    .any(|o| o.get("tag").and_then(|t| t.as_str()) == Some(group_tag.as_str()))
+                {
+                    continue;
+                }
+                let match_type = rule
+                    .get("match_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("keyword");
+                let keywords: Vec<String> = rule
+                    .get("keywords")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|k| k.as_str())
+                            .map(|s| s.to_lowercase())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let protocols: Vec<String> = rule
+                    .get("protocols")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|k| k.as_str())
+                            .map(|s| s.to_lowercase())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let compiled = if match_type == "regex" {
+                    rule.get("pattern")
+                        .and_then(|v| v.as_str())
+                        .and_then(|p| regex::Regex::new(p).ok())
+                } else {
+                    None
+                };
+
+                let member_tags: Vec<String> = real_nodes
+                    .iter()
+                    .filter(|(tag, otype)| match match_type {
+                        "keyword" => {
+                            !keywords.is_empty()
+                                && keywords.iter().any(|kw| tag.to_lowercase().contains(kw))
+                        }
+                        "regex" => compiled.as_ref().is_some_and(|re| re.is_match(tag)),
+                        "protocol" => {
+                            !protocols.is_empty() && protocols.iter().any(|p| p == otype)
+                        }
+                        _ => false,
+                    })
+                    .map(|(tag, _)| tag.clone())
+                    .collect();
+
+                if member_tags.is_empty() {
+                    continue;
+                }
+                let first = member_tags[0].clone();
+                outbounds.push(serde_json::json!({
+                    "type": "selector",
+                    "tag": group_tag,
+                    "outbounds": member_tags,
+                    "default": first,
+                    "interrupt_exist_connections": false
+                }));
+                newly_added_tags.push(group_tag);
+                modified = true;
+            }
+
+            if !newly_added_tags.is_empty() {
+                let policy_tags: std::collections::HashSet<String> = outbounds
+                    .iter()
+                    .filter(|o| {
+                        matches!(
+                            o.get("type").and_then(|t| t.as_str()),
+                            Some("selector") | Some("urltest")
+                        )
+                    })
+                    .filter_map(|o| o.get("tag").and_then(|t| t.as_str()).map(String::from))
+                    .collect();
+                if let Some(proxy_obj) = outbounds
+                    .iter_mut()
+                    .find(|o| o.get("tag").and_then(|t| t.as_str()) == Some("proxy"))
+                {
+                    if let Some(arr) = proxy_obj.get_mut("outbounds").and_then(|v| v.as_array_mut())
+                    {
+                        let at = arr
+                            .iter()
+                            .position(|t| !policy_tags.contains(t.as_str().unwrap_or_default()))
+                            .unwrap_or(arr.len());
+                        arr.splice(
+                            at..at,
+                            newly_added_tags
+                                .into_iter()
+                                .map(serde_json::Value::String),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     // 当前配置真实存在的 outbound tag 集合。无订阅 minimal 配置只有
     // direct/block，不能继续写入 proxy 引用。
     let valid_outbound_tags = config_outbound_tags(&config_val);
@@ -942,12 +1080,9 @@ pub fn rebuild_config_from_settings(
         if let Some(servers) = dns.get_mut("servers").and_then(|s| s.as_array_mut()) {
             for srv in servers.iter_mut() {
                 if srv.get("tag").and_then(|t| t.as_str()) == Some("local") {
-                    let canonical_local = serde_json::json!({
-                        "tag": "local",
-                        "type": "local",
-                        // 1.14.0：nas / printer.lan 等单标签与局域网后缀走系统邻居解析器
-                        "neighbor_domain": [".", ".lan", ".local"]
-                    });
+                    let canonical_local = crate::core::config_builder::canonical_local_dns_server(
+                        settings.tun_enabled,
+                    );
                     if *srv != canonical_local {
                         *srv = canonical_local;
                         modified = true;

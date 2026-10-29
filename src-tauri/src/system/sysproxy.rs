@@ -390,7 +390,7 @@ mod mac_sysproxy {
     ///
     /// 通过 `networksetup -listallnetworkservices` 获取，
     /// 第一行是说明文字需跳过，以 `*` 开头的是已禁用的服务也跳过。
-    fn get_network_services() -> Vec<String> {
+    pub(super) fn get_network_services() -> Vec<String> {
         match Command::new("networksetup")
             .arg("-listallnetworkservices")
             .output()
@@ -1906,6 +1906,10 @@ pub fn get_autoproxy_state() -> (bool, Option<String>) {
 /// 注意还原失败时的残留是**用户的原配置字段**（无害），而不是 127.0.0.1
 /// （那才会导致断网）——因为还原只写字段、不开开关。
 pub fn cleanup_system_proxy_on_exit(app: &tauri::AppHandle) {
+    // 退出时无条件清理可能接管的 macOS TUN 系统 DNS（TUN 模式下 proxy_on 为 false，
+    // 必须在系统代理早退判断前执行，否则退出应用后系统 DNS 仍残留 172.19.0.2 会导致断网）
+    restore_macos_tun_dns_silent();
+
     let managed = crate::commands::settings::settings_get_internal(app).mixed_port;
     let ours_before = is_own_proxy_endpoint(app, managed);
     // 退出路径同样要认字段态：崩溃/强杀后可能已是"开关关、字段脏"，
@@ -2075,6 +2079,225 @@ pub fn flush_system_dns_cache() {
         let _ = std::process::Command::new("resolvectl")
             .arg("flush-caches")
             .output();
+    }
+}
+
+/// macOS TUN 模式下用于接管系统 DNS 的 TUN 对端地址（与 `config_builder` 中 `172.19.0.1/30` 对应）
+pub const MACOS_TUN_DNS_IP: &str = "172.19.0.2";
+
+#[cfg(target_os = "macos")]
+fn tun_dns_backup_path() -> std::path::PathBuf {
+    crate::get_config_dir().join("tun_dns_backup.json")
+}
+
+#[cfg(target_os = "macos")]
+fn is_usable_upstream_dns_ip(ip_str: &str) -> bool {
+    let s = ip_str.trim();
+    let Ok(ip) = s.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    if ip.is_loopback() || ip.is_unspecified() {
+        return false;
+    }
+    // 排除 TUN 接管地址与 Fake-IP 地址段，避免自回环
+    if s.starts_with("172.19.") || s.starts_with("198.18.") || s.starts_with("198.19.") || s.starts_with("fc00:") {
+        return false;
+    }
+    true
+}
+
+/// 获取 macOS 物理网卡的真实上游 DNS IP（供 TUN 模式下 `local` DNS 与 `test-core` 直连使用）。
+///
+/// 为什么不能在 TUN 模式下让 sing-box 使用 `type: "local"`：
+/// 开启 TUN 后，我们会将系统 DNS 设为 `172.19.0.2` 以强制 `mDNSResponder` 走 `utun` 隧道；
+/// 此时 `type: "local"` 会从系统 `SCDynamicStore` 读到 `172.19.0.2` 并向其发 UDP 53 查询，
+/// 形成 `utun` 无限自回环（`write: no buffer space available`）。
+///
+/// 解析优先级：
+/// 1. `ipconfig getoption <iface> domain_name_server`：直接从 `configd` 读取物理网卡 DHCP 租约中的
+///    路由器/ISP DNS（耗时 <5ms，且不受 `networksetup -setdnsservers` 覆盖影响）；
+/// 2. `tun_dns_backup.json` 中备份的用户接管前手动配置的 DNS IP；
+/// 3. 兜底公共国内递归 `223.5.5.5`。
+pub fn resolve_macos_upstream_dns_ip() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        for iface in ["en0", "en1", "en2", "en3", "en4", "en5"] {
+            if let Ok(out) = std::process::Command::new("ipconfig")
+                .args(["getoption", iface, "domain_name_server"])
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout);
+                    for line in s.lines() {
+                        let candidate = line.trim();
+                        if is_usable_upstream_dns_ip(candidate) {
+                            return candidate.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        let backup_path = tun_dns_backup_path();
+        if let Ok(content) = std::fs::read_to_string(&backup_path) {
+            if let Ok(map) =
+                serde_json::from_str::<std::collections::HashMap<String, Vec<String>>>(&content)
+            {
+                for ips in map.values() {
+                    for ip in ips {
+                        if is_usable_upstream_dns_ip(ip) {
+                            return ip.trim().to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "223.5.5.5".to_string()
+}
+
+#[cfg(target_os = "macos")]
+fn query_service_dns_servers(service: &str) -> Vec<String> {
+    let Ok(out) = std::process::Command::new("networksetup")
+        .args(["-getdnsservers", service])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if stdout.contains("aren't any DNS Servers") {
+        return Vec::new();
+    }
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && l.parse::<std::net::IpAddr>().is_ok())
+        .map(str::to_string)
+        .collect()
+}
+
+/// 在 macOS TUN 模式下接管系统 DNS（指向 `172.19.0.2`），消除 `mDNSResponder` 绑定物理网卡 (`en0`)
+/// 绕过 TUN 造成的 GFW DNS 抢答投毒与 IPv6 黑洞泄漏。
+pub fn set_macos_tun_dns() {
+    #[cfg(target_os = "macos")]
+    {
+        let services = mac_sysproxy::get_network_services();
+        if services.is_empty() {
+            return;
+        }
+        let backup_path = tun_dns_backup_path();
+        let mut backup_map: std::collections::HashMap<String, Vec<String>> = std::fs::read_to_string(&backup_path)
+            .ok()
+            .and_then(|c| serde_json::from_str(&c).ok())
+            .unwrap_or_default();
+
+        let mut backup_dirty = false;
+        let mut any_changed = false;
+
+        for service in &services {
+            let current = query_service_dns_servers(service);
+            let already_tun = current.len() == 1 && current[0] == MACOS_TUN_DNS_IP;
+            if !already_tun {
+                backup_map.insert(service.clone(), current);
+                backup_dirty = true;
+            }
+        }
+
+        if backup_dirty {
+            if let Ok(json_str) = serde_json::to_string_pretty(&backup_map) {
+                let _ = crate::fs_utils::atomic_write(&backup_path, json_str.as_bytes());
+            }
+        }
+
+        for service in &services {
+            let current = query_service_dns_servers(service);
+            let already_tun = current.len() == 1 && current[0] == MACOS_TUN_DNS_IP;
+            if !already_tun {
+                match std::process::Command::new("networksetup")
+                    .args(["-setdnsservers", service, MACOS_TUN_DNS_IP])
+                    .output()
+                {
+                    Ok(out) if out.status.success() => {
+                        any_changed = true;
+                    }
+                    Ok(out) => {
+                        log::warn!(
+                            "[sysproxy] 设置服务 [{}] TUN DNS 失败: {}",
+                            service,
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        );
+                    }
+                    Err(e) => {
+                        log::warn!("[sysproxy] 调用 networksetup 设置 TUN DNS 失败: {}", e);
+                    }
+                }
+            }
+        }
+
+        if any_changed {
+            log::info!(
+                "[sysproxy] macOS TUN DNS 已接管为 {}（服务: {:?}）",
+                MACOS_TUN_DNS_IP,
+                services
+            );
+            flush_system_dns_cache();
+        }
+    }
+}
+
+/// 静默还原 macOS TUN 模式接管的系统 DNS（关闭 TUN / 切换直连 / 退出应用 / 启动自洁时调用）
+pub fn restore_macos_tun_dns_silent() {
+    #[cfg(target_os = "macos")]
+    {
+        let backup_path = tun_dns_backup_path();
+        let backup_map: Option<std::collections::HashMap<String, Vec<String>>> =
+            std::fs::read_to_string(&backup_path)
+                .ok()
+                .and_then(|c| serde_json::from_str(&c).ok());
+
+        let services = mac_sysproxy::get_network_services();
+        let mut any_restored = false;
+
+        for service in &services {
+            let current = query_service_dns_servers(service);
+            let is_tun_dns = current.iter().any(|ip| ip == MACOS_TUN_DNS_IP);
+            if !is_tun_dns && backup_map.is_none() {
+                continue;
+            }
+            if is_tun_dns {
+                let orig = backup_map
+                    .as_ref()
+                    .and_then(|m| m.get(service))
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|ip| ip != MACOS_TUN_DNS_IP)
+                    .collect::<Vec<_>>();
+
+                let mut cmd = std::process::Command::new("networksetup");
+                cmd.arg("-setdnsservers").arg(service);
+                if orig.is_empty() {
+                    cmd.arg("Empty");
+                } else {
+                    for ip in &orig {
+                        cmd.arg(ip);
+                    }
+                }
+                if let Ok(out) = cmd.output() {
+                    if out.status.success() {
+                        any_restored = true;
+                    }
+                }
+            }
+        }
+
+        if backup_path.exists() {
+            let _ = std::fs::remove_file(&backup_path);
+        }
+
+        if any_restored {
+            log::info!("[sysproxy] 已还原 macOS 系统原始 DNS 设置并清理 TUN DNS 接管");
+            flush_system_dns_cache();
+        }
     }
 }
 

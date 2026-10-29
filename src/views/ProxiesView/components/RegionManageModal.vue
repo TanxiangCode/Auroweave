@@ -84,10 +84,10 @@ const {
               class="form-input"
               @change="editingRule.group_type = ($event.target as HTMLSelectElement).value as any"
             >
-              <option value="virtual">仅本地匹配（不进内核）</option>
-              <option value="selector">Selector 手动选择</option>
-              <option value="urltest">URLTest 自动优选</option>
-              <option value="balance">Balance 手动切换组</option>
+              <option value="selector">Selector 手动选择（推荐，加入主选择器）</option>
+              <option value="urltest">URLTest 自动优选（加入主选择器）</option>
+              <option value="balance">Balance 负载均衡组（加入主选择器）</option>
+              <option value="virtual">仅本地筛选视图（不进主选择器/内核）</option>
             </select>
             <span v-if="editingRule.group_type && editingRule.group_type !== 'virtual'" class="form-hint">
               将生成真实策略组 custom-{{ editingRule.name || '…' }} 并重启内核，可在节点列表中直接切换

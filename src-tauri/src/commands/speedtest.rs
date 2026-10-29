@@ -122,18 +122,23 @@ pub async fn speedtest_run_latency(
         )
     };
 
-    // **有界派发**，不是一次性 spawn 全部节点。
+    // **有界温和派发**，不是一次性 spawn 全部节点。
     //
-    // 一次性 spawn 会让取消形同失效：389 个任务瞬间全部通过取消检查、然后全堵在
-    // 平面的并发信号量里排队，取消标志置位后它们仍会逐个拿到许可把测量跑完。
-    // 现在同时存活的派发任务不超过 `concurrency * 2`，每完成一个才补一个，补位
-    // 前检查取消——取消后在飞的自然收尾，未派发的直接记 0（下方补位循环）。
+    // 1. 一次性 spawn 会让取消形同失效；
+    // 2. 机场同一地区的多个节点常 CNAME 到同一台共享中转机（如 10 个节点共用一个
+    //    `*-sg2-arm1` 中转 IP），若 `window = 128` 在同一毫秒齐射 TLS/QUIC 握手，
+    //    会触发远端中转机瞬时限流/UDP 丢包，导致批量测速大面积超时而单点测速全通。
+    // 因此将手动批量派发窗口收敛至 `min(concurrency, 16)`，并在初始派发间加入
+    // 15ms 微错峰，削平同源中转机的瞬时握手尖峰。
     let mut queue = node_tags.clone().into_iter();
     let mut join_set = tokio::task::JoinSet::new();
     let mut in_flight = 0usize;
-    let window = concurrency.saturating_mul(2);
+    let window = concurrency.min(16).max(1);
     while in_flight < window {
         let Some(tag) = queue.next() else { break };
+        if in_flight > 0 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
         in_flight += 1;
         join_set.spawn(measure_tag(
             plane.clone(),
@@ -299,11 +304,26 @@ async fn measure_tag(
     if LATENCY_CANCELLED.load(Ordering::Relaxed) {
         return (tag, 0);
     }
-    let delay = match plane.measure_node(&tag, &url, timeout, reuse).await {
-        Some(ProbeOutcome::Success(rtt)) => rtt,
-        _ => 0,
-    };
-    (tag, delay)
+    let started = std::time::Instant::now();
+    if let Some(ProbeOutcome::Success(rtt)) = plane.measure_node(&tag, &url, timeout, reuse).await {
+        return (tag, rtt);
+    }
+    // 首次探测快速失败（如 Hysteria2 常驻 QUIC 会话陈旧触发 502 Bad Gateway 重置、
+    // 同源中转 DNS 轮询偶发命中死 IP 或并发握手瞬时碰撞）且尚未耗尽超时预算时，
+    // 短暂退避 180ms 后自动重试一次，避免单点可通节点在批量测速中被误判超时。
+    if !LATENCY_CANCELLED.load(Ordering::Relaxed)
+        && started.elapsed() + Duration::from_millis(400) < timeout
+    {
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        if !LATENCY_CANCELLED.load(Ordering::Relaxed) {
+            if let Some(ProbeOutcome::Success(rtt)) =
+                plane.measure_node(&tag, &url, timeout, reuse).await
+            {
+                return (tag, rtt);
+            }
+        }
+    }
+    (tag, 0)
 }
 
 fn emit_latency_terminal(app: &AppHandle, total: usize) {

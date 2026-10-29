@@ -45,7 +45,7 @@ const toast = useToast();
 
 const {
   groups, loading, selectedGroupTag,
-  systemGroups, regionGroups, customGroups,
+  systemGroups, regionGroups, customGroups, isCustomGroup,
   isSelectorGroup, routingGroupTags, rawNodes, currentGroup,
   initSelectedGroup, handleGroupSelect,
 } = useProxyGroups();
@@ -189,8 +189,13 @@ async function saveGroupConfig() {
 
 // ==================== 定位当前节点 ====================
 
-/** 当前分组内被选中的节点 tag（selector 组的 now / urltest 组的 now） */
-const activeNodeTag = computed(() => currentGroup.value?.now ?? "");
+/** 当前分组内被选中的节点 tag（selector 组的 now / urltest 组的 now；虚拟组映射为主选择器 proxy 的 now） */
+const activeNodeTag = computed(() => {
+  if (isCustomGroup.value) {
+    return groups.value.find((g) => g.tag === "proxy")?.now ?? "";
+  }
+  return currentGroup.value?.now ?? "";
+});
 
 /** 当前分组内是否有选中节点（定位按钮可用性） */
 const hasActiveNode = computed(() => {

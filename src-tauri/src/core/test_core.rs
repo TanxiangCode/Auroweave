@@ -378,7 +378,7 @@ pub fn build_test_config(
             "servers": [
                 crate::core::config_builder::canonical_bootstrap_server(bootstrap_doh),
                 crate::core::config_builder::canonical_bootstrap_backup_server(bootstrap_backup_doh),
-                json!({ "tag": "local", "type": "local" })
+                crate::core::config_builder::canonical_local_dns_server(cfg!(target_os = "macos"))
             ],
             "rules": dns_rules,
             "final": "local"
