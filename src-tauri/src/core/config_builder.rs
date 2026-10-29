@@ -25,6 +25,14 @@ use crate::error::AppError;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
+/// MetaCubeX 每日构建的高品质预编译二进制规则集 CDN 地址 (geosite-cn)
+pub const RULE_SET_URL_GEOSITE_CN: &str =
+    "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/cn.srs";
+
+/// MetaCubeX 每日构建的高品质预编译二进制规则集 CDN 地址 (geoip-cn)
+pub const RULE_SET_URL_GEOIP_CN: &str =
+    "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/cn.srs";
+
 /// 生成最小默认配置（无代理节点时使用）
 ///
 /// 当用户尚未导入订阅时，生成一个仅包含 direct/block 出站的基础配置，
@@ -725,11 +733,12 @@ pub fn make_region_group_tag(region: &str) -> String {
                 "type": "remote",
                 "format": "binary",
                 "url": if tag == "geosite-cn" {
-                    "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs"
+                    RULE_SET_URL_GEOSITE_CN
                 } else {
-                    "https://fastly.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-cn.srs"
+                    RULE_SET_URL_GEOIP_CN
                 },
                 "initial_path": path,
+                "update_interval": "24h",
                 "http_client": { "detour": "proxy" }
             })
         };
@@ -795,7 +804,7 @@ pub fn make_region_group_tag(region: &str) -> String {
                 "tag": "fakeip",
                 "type": "fakeip",
                 "inet4_range": "198.18.0.0/15",
-                "inet6_range": "fc00::/18"
+                "inet6_range": "2001:2::/48"
             }));
         }
         dns_servers.push(canonical_bootstrap_server(&self.dns_bootstrap_doh));

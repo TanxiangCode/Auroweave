@@ -2100,7 +2100,7 @@ fn is_usable_upstream_dns_ip(ip_str: &str) -> bool {
         return false;
     }
     // 排除 TUN 接管地址与 Fake-IP 地址段，避免自回环
-    if s.starts_with("172.19.") || s.starts_with("198.18.") || s.starts_with("198.19.") || s.starts_with("fc00:") {
+    if s.starts_with("172.19.") || s.starts_with("198.18.") || s.starts_with("198.19.") || s.starts_with("fc00:") || s.starts_with("2001:2:") {
         return false;
     }
     true

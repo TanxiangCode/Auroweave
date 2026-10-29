@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 use tauri::Manager;
+use crate::core::config_builder::{RULE_SET_URL_GEOSITE_CN, RULE_SET_URL_GEOIP_CN};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct CoreServiceSettings {
@@ -258,6 +259,9 @@ pub struct AppSettings {
     // TUN 进阶选项（sing-box 1.14.0：dns_mode 显式化 + UDP NAT 上限）
     #[serde(default = "default_tun_dns_mode")]
     pub tun_dns_mode: String,
+    /// 切换节点时断开所有存量活跃长连接（默认 true，避免浏览器复用旧连接挂起卡顿）
+    #[serde(default = "default_true")]
+    pub close_connections_on_switch: bool,
     #[serde(default = "default_udp_nat_max")]
     pub udp_nat_max: u64,
 
@@ -398,6 +402,7 @@ impl Default for AppSettings {
             load_balance_interval_secs: 30,
             migrated_auto_group_v1: true,
             tun_dns_mode: default_tun_dns_mode(),
+            close_connections_on_switch: true,
             udp_nat_max: default_udp_nat_max(),
 
             // 延迟测量口径：URL / 超时 / 并发是平面级配置（见 ProbeConfig），
@@ -974,11 +979,12 @@ pub fn rebuild_config_from_settings(
                 "type": "remote",
                 "format": "binary",
                 "url": if tag == "geosite-cn" {
-                    "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs"
+                    RULE_SET_URL_GEOSITE_CN
                 } else {
-                    "https://fastly.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-cn.srs"
+                    RULE_SET_URL_GEOIP_CN
                 },
                 "initial_path": config_dir.join(format!("{}.srs", tag)).to_string_lossy().to_string(),
+                "update_interval": "24h",
                 "http_client": if has_proxy {
                     serde_json::json!({ "detour": "proxy" })
                 } else {
@@ -1118,7 +1124,7 @@ pub fn rebuild_config_from_settings(
                     "tag": "fakeip",
                     "type": "fakeip",
                     "inet4_range": "198.18.0.0/15",
-                    "inet6_range": "fc00::/18"
+                    "inet6_range": "2001:2::/48"
                 }));
                 modified = true;
             } else if !is_fake_ip && has_fakeip {

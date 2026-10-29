@@ -4,7 +4,9 @@
 /// 订阅信息持久化到 config_dir/subscriptions.json
 /// 流程: 导入 → 拉取 → 解析 → 生成config.json → 拉起/热重载 → 持久化订阅元数据
 use crate::core::clash_api::ClashApiClient;
-use crate::core::config_builder::ConfigBuilder;
+use crate::core::config_builder::{
+    ConfigBuilder, RULE_SET_URL_GEOIP_CN, RULE_SET_URL_GEOSITE_CN,
+};
 use crate::core::parser::{parse_subscription_content, SubscriptionFormat};
 use crate::core::sidecar::SidecarManager;
 use crate::error::{ApiResponse, AppError};
@@ -598,14 +600,14 @@ pub async fn ruleset_force_update(app_handle: AppHandle) -> ApiResponse<(bool, b
     let geosite = download_rule_set(
         &config_dir,
         "geosite-cn",
-        "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs",
+        RULE_SET_URL_GEOSITE_CN,
         true,
     )
     .await;
     let geoip = download_rule_set(
         &config_dir,
         "geoip-cn",
-        "https://fastly.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-cn.srs",
+        RULE_SET_URL_GEOIP_CN,
         true,
     )
     .await;
@@ -721,13 +723,13 @@ async fn build_and_apply_config(
         download_rule_set(
             &config_dir,
             "geosite-cn",
-            "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs",
+            RULE_SET_URL_GEOSITE_CN,
             false,
         ),
         download_rule_set(
             &config_dir,
             "geoip-cn",
-            "https://fastly.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-cn.srs",
+            RULE_SET_URL_GEOIP_CN,
             false,
         ),
     );
