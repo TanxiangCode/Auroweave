@@ -288,3 +288,9 @@ export function parseProcessInfo(
   };
 }
 
+/** 判断图标字段是否为 emoji 字符 */
+export function isEmojiIcon(icon?: string): boolean {
+  if (!icon) return false;
+  return /\p{Extended_Pictographic}/u.test(icon);
+}
+

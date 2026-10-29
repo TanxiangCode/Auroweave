@@ -5,9 +5,13 @@
       <div class="drawer-header">
         <div class="header-main">
           <span class="app-icon">
-            <!-- emoji 图标直接渲染文本；lucide 图标名走 BaseIcon（此前直接
-                 输出图标名字符串，页面上显示的是乱码方块） -->
-            <template v-if="isEmojiIcon(record.appIcon)">{{ record.appIcon }}</template>
+            <img
+              v-if="getNativeAppIcon(record.processPath)"
+              :src="getNativeAppIcon(record.processPath)!"
+              class="drawer-real-icon"
+              alt=""
+            />
+            <template v-else-if="isEmojiIcon(record.appIcon)">{{ record.appIcon }}</template>
             <BaseIcon v-else :name="record.appIcon || 'Cpu'" :size="26" />
           </span>
           <div class="header-titles">
@@ -29,7 +33,7 @@
         <!-- 语义解说区 -->
         <div class="semantic-box" :class="record.type">
           <div class="semantic-title-row">
-            <span class="box-icon">{{ record.type === 'direct' ? '' : record.type === 'blocked' ? '' : '' }}</span>
+            <span class="box-icon">{{ record.type === 'direct' ? '⚡' : record.type === 'blocked' ? '🛡️' : '🚀' }}</span>
             <span class="box-title">{{ record.semanticTitle }}</span>
           </div>
           <p class="box-desc">{{ record.semanticDesc }}</p>
@@ -71,43 +75,70 @@
 
         <!-- 元数据网格 -->
         <div class="section">
-          <div class="section-title"> 详细网络元数据</div>
+          <div class="section-title">详细网络元数据</div>
           <div class="metadata-grid">
+            <!-- 块1: 连接 ID -->
             <div class="meta-item">
-              <span class="meta-label">连接 ID</span>
-              <div class="meta-val-row">
-                <span class="meta-val mono">{{ record.id }}</span>
-                <button class="btn-copy" @click="copyText(record.id)"></button>
+              <div class="meta-item-header">
+                <span class="meta-label">连接 ID</span>
+                <button class="btn-copy-action" @click="copyText(record.id)" title="复制连接 ID">
+                  <BaseIcon name="Copy" :size="11" />
+                </button>
               </div>
+              <span class="meta-val mono">{{ record.id }}</span>
             </div>
 
+            <!-- 块2: 目标主机 / IP -->
             <div class="meta-item">
-              <span class="meta-label">目标主机 / IP</span>
-              <div class="meta-val-row">
-                <span class="meta-val mono">{{ record.domain }}</span>
-                <button class="btn-copy" @click="copyText(record.domain)"></button>
+              <div class="meta-item-header">
+                <span class="meta-label">目标主机 / IP</span>
+                <button class="btn-copy-action" @click="copyText(record.domain)" title="复制目标主机">
+                  <BaseIcon name="Copy" :size="11" />
+                </button>
               </div>
+              <span class="meta-val mono" :title="record.domain">{{ record.domain }}</span>
             </div>
 
+            <!-- 块3: 目标解析 IP -->
             <div class="meta-item" v-if="record.destinationIP">
-              <span class="meta-label">目标解析 IP</span>
-              <div class="meta-val-row">
-                <span class="meta-val mono">{{ record.destinationIP }}:{{ record.port }}</span>
-                <button class="btn-copy" @click="copyText(`${record.destinationIP}:${record.port}`)"></button>
+              <div class="meta-item-header">
+                <span class="meta-label">目标解析 IP</span>
+                <button class="btn-copy-action" @click="copyText(`${record.destinationIP}:${record.port}`)" title="复制目标解析 IP:端口">
+                  <BaseIcon name="Copy" :size="11" />
+                </button>
               </div>
+              <span class="meta-val mono">{{ record.destinationIP }}:{{ record.port }}</span>
             </div>
 
+            <!-- 块4: 网络协议与端口 -->
             <div class="meta-item">
-              <span class="meta-label">网络协议</span>
+              <div class="meta-item-header">
+                <span class="meta-label">网络协议</span>
+                <button class="btn-copy-action" @click="copyText(`${(record.network || 'TCP').toUpperCase()}:${record.port}`)" title="复制协议与端口">
+                  <BaseIcon name="Copy" :size="11" />
+                </button>
+              </div>
               <span class="meta-val">{{ (record.network || 'TCP').toUpperCase() }} (Port: {{ record.port }})</span>
             </div>
 
+            <!-- 块5: 可执行文件绝对路径 (若存在) 或 出站方式 -->
             <div class="meta-item full-width" v-if="record.processPath">
-              <span class="meta-label">可执行文件绝对路径</span>
-              <div class="meta-val-row">
-                <span class="meta-val mono path-text" :title="record.processPath">{{ record.processPath }}</span>
-                <button class="btn-copy" @click="copyText(record.processPath)"></button>
+              <div class="meta-item-header">
+                <span class="meta-label">可执行文件绝对路径</span>
+                <button class="btn-copy-action" @click="copyText(record.processPath)" title="复制可执行文件绝对路径">
+                  <BaseIcon name="Copy" :size="11" />
+                </button>
               </div>
+              <span class="meta-val mono path-text" :title="record.processPath">{{ record.processPath }}</span>
+            </div>
+            <div class="meta-item" v-else>
+              <div class="meta-item-header">
+                <span class="meta-label">出站匹配节点</span>
+                <button class="btn-copy-action" @click="copyText(record.outbound)" title="复制出站名称">
+                  <BaseIcon name="Copy" :size="11" />
+                </button>
+              </div>
+              <span class="meta-val mono">{{ record.outbound }}</span>
             </div>
 
             <div class="meta-item">
@@ -133,23 +164,68 @@
         </div>
       </div>
 
+      <!-- 快速添加分流规则内嵌弹层 -->
+      <div v-if="showQuickRuleModal" class="quick-rule-popover glass-effect">
+        <div class="popover-header">
+          <span class="popover-title">一键添加分流规则</span>
+          <button class="btn-close-sm" @click="showQuickRuleModal = false"><BaseIcon name="X" :size="12" /></button>
+        </div>
+        <div class="popover-body">
+          <div class="form-group-sm">
+            <label>规则类型</label>
+            <select v-model="quickRuleForm.rule_type" class="input-sm">
+              <option value="domain_suffix">域名后缀通配 (domain_suffix)</option>
+              <option value="domain">精准完整域名 (domain)</option>
+              <option value="ip_cidr">IP 地址段 (ip_cidr)</option>
+            </select>
+          </div>
+          <div class="form-group-sm">
+            <label>匹配目标</label>
+            <input v-model="quickRuleForm.payload" type="text" class="input-sm" />
+          </div>
+          <div class="form-group-sm">
+            <label>分流出站策略</label>
+            <select v-model="quickRuleForm.outbound_tag" class="input-sm">
+              <option value="proxy">代理转发 (proxy)</option>
+              <option value="direct">本地直连 (direct)</option>
+              <option value="block">安全拦截 (block)</option>
+            </select>
+          </div>
+        </div>
+        <div class="popover-footer">
+          <button class="btn-sm cancel" @click="showQuickRuleModal = false">取消</button>
+          <button class="btn-sm submit" :disabled="isSavingRule" @click="handleSaveQuickRule">
+            {{ isSavingRule ? '保存中...' : '确认添加' }}
+          </button>
+        </div>
+      </div>
+
       <!-- 底部快捷动作 -->
       <div class="drawer-footer">
+        <button
+          class="btn-footer-action secondary"
+          @click="openQuickRuleModal"
+          title="为此域名或 IP 一键添加自定义分流规则"
+        >
+          <BaseIcon name="Plus" :size="12" /> 一键添加分流规则
+        </button>
+
         <button
           v-if="record.process"
           class="btn-footer-action primary"
           @click="handleAddAppMatrix(record.process)"
           title="将该应用添加到 App-Matrix 进程路由规则"
         >
-           添加至 App-Matrix 进程分流
+          进程分流
         </button>
 
         <button
           v-if="isActive"
           class="btn-footer-action danger"
           @click="handleClose(record.id)"
+          title="立即切断此网络连接"
         >
-           立即切断该连接
+          切断连接
         </button>
       </div>
     </div>
@@ -157,17 +233,20 @@
 </template>
 
 <script setup lang="ts">
+import { ref, reactive } from "vue";
 import BaseIcon from "@/components/common/BaseIcon.vue";
 import { formatBytes } from "@/utils/format";
 import { useRouter } from "vue-router";
 import type { SemanticAuditRecord } from "@/utils/semantic-translator";
+import { isEmojiIcon } from "@/utils/process-helper";
+import { getNativeAppIcon } from "@/utils/app-icon-cache";
+import { addCustomRule, type CustomRuleItem } from "@/api/ipc/routing";
 import { useToast } from "@/composables/useToast";
 
-defineProps<{
+const props = defineProps<{
   record: SemanticAuditRecord | null;
   isActive: boolean;
 }>();
-
 
 const emit = defineEmits<{
   (e: "close"): void;
@@ -177,15 +256,61 @@ const emit = defineEmits<{
 const router = useRouter();
 const toast = useToast();
 
+const showQuickRuleModal = ref(false);
+const isSavingRule = ref(false);
+const quickRuleForm = reactive<{
+  rule_type: CustomRuleItem["rule_type"];
+  payload: string;
+  outbound_tag: string;
+}>({
+  rule_type: "domain_suffix",
+  payload: "",
+  outbound_tag: "proxy",
+});
+
+function openQuickRuleModal() {
+  if (!props.record) return;
+  const target = props.record.domain.trim();
+  const isIp = /^(\d{1,3}\.){3}\d{1,3}$/.test(target) || target.includes(":");
+  
+  quickRuleForm.rule_type = isIp ? "ip_cidr" : "domain_suffix";
+  quickRuleForm.payload = isIp && !target.includes("/") ? `${target}/32` : target;
+  quickRuleForm.outbound_tag = props.record.type === "blocked" ? "block" : props.record.type === "direct" ? "direct" : "proxy";
+  showQuickRuleModal.value = true;
+}
+
+async function handleSaveQuickRule() {
+  if (!quickRuleForm.payload.trim()) {
+    toast.warning("请输入分流匹配目标");
+    return;
+  }
+  isSavingRule.value = true;
+  try {
+    const newRule: CustomRuleItem = {
+      id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+      rule_type: quickRuleForm.rule_type,
+      payload: quickRuleForm.payload.trim(),
+      outbound_tag: quickRuleForm.outbound_tag,
+      enabled: true,
+      description: `来自网络审计: ${props.record?.appDisplayName || props.record?.domain || '快捷添加'}`,
+    };
+    const res = await addCustomRule(newRule);
+    if (res.success) {
+      toast.success("分流规则已添加", `目标: ${newRule.payload} -> ${newRule.outbound_tag}`);
+      showQuickRuleModal.value = false;
+    } else {
+      toast.error("添加分流规则失败", res.error || "未知错误");
+    }
+  } catch (err) {
+    toast.error("保存失败", err instanceof Error ? err.message : String(err));
+  } finally {
+    isSavingRule.value = false;
+  }
+}
+
 function copyText(text: string) {
   navigator.clipboard.writeText(text);
   toast.success("已复制到剪贴板", text);
-}
-
-/** process-helper 的 icon 字段混用 lucide 图标名与 emoji 字符，据此分流渲染 */
-function isEmojiIcon(icon?: string): boolean {
-  if (!icon) return false;
-  return /\p{Extended_Pictographic}/u.test(icon);
 }
 
 function getDuration(startTime: number): string {
@@ -267,6 +392,14 @@ function handleClose(id: string) {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+}
+
+.drawer-real-icon {
+  width: 32px;
+  height: 32px;
+  object-fit: contain;
+  flex-shrink: 0;
+  border-radius: 6px;
 }
 
 .header-titles {
@@ -440,6 +573,33 @@ function handleClose(id: string) {
   background: var(--surface-inset);
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
+  position: relative;
+}
+
+.meta-item-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 2px;
+}
+
+.btn-copy-action {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  padding: 2px 4px;
+  cursor: pointer;
+  color: var(--text-tertiary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.2s;
+}
+
+.btn-copy-action:hover {
+  background: var(--surface-raised);
+  border-color: var(--border-subtle);
+  color: var(--accent-cyan-vivid);
 }
 
 .meta-item.full-width {
@@ -461,6 +621,9 @@ function handleClose(id: string) {
 .meta-val {
   font-size: 12px;
   color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .meta-val.mono {
@@ -470,6 +633,7 @@ function handleClose(id: string) {
 .path-text {
   font-size: 11px;
   word-break: break-all;
+  white-space: normal;
 }
 
 .btn-copy {
@@ -487,6 +651,92 @@ function handleClose(id: string) {
 .text-cyan { color: var(--accent-cyan-vivid); }
 .text-purple { color: var(--accent-purple); }
 
+.quick-rule-popover {
+  margin: 0 20px 14px 20px;
+  padding: 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-normal);
+  background: var(--surface-raised);
+  animation: fadeIn 0.2s ease;
+}
+
+.popover-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.popover-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent-cyan-vivid);
+}
+
+.btn-close-sm {
+  background: transparent;
+  border: none;
+  color: var(--text-tertiary);
+  cursor: pointer;
+}
+
+.form-group-sm {
+  margin-bottom: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.form-group-sm label {
+  font-size: 10px;
+  color: var(--text-secondary);
+}
+
+.input-sm {
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  background: var(--surface-inset);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  outline: none;
+}
+
+.input-sm:focus {
+  border-color: var(--accent-cyan-vivid);
+}
+
+.popover-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.btn-sm {
+  padding: 5px 12px;
+  border-radius: 6px;
+  font-size: 11px;
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+
+.btn-sm.cancel {
+  background: transparent;
+  border-color: var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.btn-sm.submit {
+  background: var(--accent-cyan-vivid);
+  color: #fff;
+}
+
+.btn-sm.submit:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .drawer-footer {
   padding: 14px 20px;
   border-top: 1px solid var(--border-normal);
@@ -503,6 +753,21 @@ function handleClose(id: string) {
   border: none;
   cursor: pointer;
   transition: all 0.2s;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.btn-footer-action.secondary {
+  background: color-mix(in srgb, var(--accent-green) 18%, transparent);
+  color: var(--accent-green);
+  border: 1px solid color-mix(in srgb, var(--accent-green) 35%, transparent);
+}
+
+.btn-footer-action.secondary:hover {
+  background: var(--accent-green);
+  color: #fff;
 }
 
 .btn-footer-action.primary {

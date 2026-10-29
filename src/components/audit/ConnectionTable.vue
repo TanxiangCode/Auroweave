@@ -40,7 +40,14 @@
             <!-- 应用进程 -->
             <td class="td-app">
               <div class="app-cell">
-                <BaseIcon :name="rec.appIcon || 'Cpu'" :size="16" class="table-app-icon" />
+                <img
+                  v-if="getNativeAppIcon(rec.processPath)"
+                  :src="getNativeAppIcon(rec.processPath)!"
+                  class="table-real-icon"
+                  alt=""
+                />
+                <span v-else-if="isEmojiIcon(rec.appIcon)" class="table-emoji-icon">{{ rec.appIcon }}</span>
+                <BaseIcon v-else :name="rec.appIcon || 'Cpu'" :size="16" class="table-app-icon" />
                 <div class="app-info">
 
                   <span class="app-name">{{ rec.appDisplayName }}</span>
@@ -66,10 +73,10 @@
             <td class="td-outbound">
               <div class="outbound-cell">
                 <span class="outbound-badge" :class="rec.type">
-                  {{ rec.type === 'direct' ? ' 直连' : rec.type === 'blocked' ? ' 阻断' : ' 代理' }}
+                  {{ rec.type === 'direct' ? '直连' : rec.type === 'blocked' ? '阻断' : '代理' }}
                 </span>
-                <span class="node-tag" :title="rec.chains?.join(' → ') || rec.outbound">
-                  {{ rec.outbound }}
+                <span class="node-tag" :title="rec.chains && rec.chains.length > 1 ? `完整链路: ${rec.chains.join(' → ')}` : `出站: ${rec.outbound}`">
+                  {{ getNodeDisplay(rec) }}
                 </span>
               </div>
             </td>
@@ -132,7 +139,8 @@ import EmptyState from "@/components/common/EmptyState.vue";
 import { ref, computed, onMounted, onUnmounted, watch } from "vue";
 import { formatBytes } from "@/utils/format";
 import type { SemanticAuditRecord } from "@/utils/semantic-translator";
-
+import { isEmojiIcon } from "@/utils/process-helper";
+import { getNativeAppIcon } from "@/utils/app-icon-cache";
 
 const props = defineProps<{
   records: SemanticAuditRecord[];
@@ -143,6 +151,15 @@ defineEmits<{
   (e: "select", record: SemanticAuditRecord): void;
   (e: "close", id: string): void;
 }>();
+
+function getNodeDisplay(rec: SemanticAuditRecord): string {
+  if (rec.type === "direct") return "直连 (Direct)";
+  if (rec.type === "blocked") return "已阻断";
+  if (rec.chains && rec.chains.length > 0) {
+    return rec.chains[rec.chains.length - 1];
+  }
+  return rec.outbound || "代理";
+}
 
 // ---- 窗口化虚拟滚动 ----
 // /connections WS 每秒推全量快照，历史+活跃最多 ~500 行原全量渲染 DOM。
@@ -332,6 +349,25 @@ td {
 
 .app-cell .table-app-icon {
   flex-shrink: 0;
+}
+
+.table-emoji-icon {
+  font-size: 16px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.table-real-icon {
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+  flex-shrink: 0;
+  border-radius: 4px;
 }
 
 .app-info {

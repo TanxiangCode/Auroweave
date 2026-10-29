@@ -7,7 +7,14 @@
     <!-- 左侧：应用图标与主体信息 -->
     <div class="card-left">
       <div class="app-icon-wrap" :title="record.process || record.appDisplayName">
-        <BaseIcon :name="record.appIcon || 'Cpu'" :size="18" class="semantic-app-icon" />
+        <img
+          v-if="getNativeAppIcon(record.processPath)"
+          :src="getNativeAppIcon(record.processPath)!"
+          class="real-native-icon"
+          alt=""
+        />
+        <span v-else-if="isEmojiIcon(record.appIcon)" class="semantic-emoji-icon">{{ record.appIcon }}</span>
+        <BaseIcon v-else :name="record.appIcon || 'Cpu'" :size="18" class="semantic-app-icon" />
       </div>
 
 
@@ -41,9 +48,9 @@
 
     <!-- 右侧：出站链路与流量速率元数据 -->
     <div class="card-right">
-      <div class="outbound-pill" :class="record.type">
-        <span class="outbound-icon">{{ record.type === 'direct' ? '' : record.type === 'blocked' ? '' : '' }}</span>
-        <span class="outbound-name">{{ record.outbound }}</span>
+      <div class="outbound-pill" :class="record.type" :title="outboundTooltip">
+        <span class="outbound-icon">{{ record.type === 'direct' ? '⚡' : record.type === 'blocked' ? '🛡️' : '🚀' }}</span>
+        <span class="outbound-name">{{ outboundDisplayName }}</span>
       </div>
 
       <div class="traffic-metrics" v-if="record.download_bytes > 0 || record.upload_bytes > 0">
@@ -57,18 +64,43 @@
 </template>
 
 <script setup lang="ts">
+import { computed } from "vue";
 import BaseIcon from "@/components/common/BaseIcon.vue";
 import { formatBytes } from "@/utils/format";
 import type { SemanticAuditRecord } from "@/utils/semantic-translator";
+import { isEmojiIcon } from "@/utils/process-helper";
+import { getNativeAppIcon } from "@/utils/app-icon-cache";
 
-
-defineProps<{
+const props = defineProps<{
   record: SemanticAuditRecord;
 }>();
 
 defineEmits<{
   (e: "select", record: SemanticAuditRecord): void;
 }>();
+
+/** 计算出站节点友好显示名称 */
+const outboundDisplayName = computed(() => {
+  const rec = props.record;
+  if (rec.type === "direct") return "直连 (Direct)";
+  if (rec.type === "blocked") return "已阻断 (Block)";
+  if (rec.chains && rec.chains.length > 0) {
+    // 若 chains 有多层（如 proxy -> 香港 01），优先显示最终承载流量的末端物理节点
+    return rec.chains[rec.chains.length - 1];
+  }
+  return rec.outbound || "代理";
+});
+
+/** 完整转发链 Tooltip 提示 */
+const outboundTooltip = computed(() => {
+  const rec = props.record;
+  if (rec.type === "direct") return "直连流量 (Direct)";
+  if (rec.type === "blocked") return "规则阻断连接";
+  if (rec.chains && rec.chains.length > 1) {
+    return `转发链路: ${rec.chains.join(" → ")}`;
+  }
+  return `出站节点: ${rec.outbound}`;
+});
 
 function getBadgeClass(badge: string): string {
   if (badge.includes("TLS") || badge.includes("加密") || badge.includes("防护")) return "safe";
@@ -135,6 +167,20 @@ function getBadgeClass(badge: string): string {
   justify-content: center;
   font-size: 18px;
   flex-shrink: 0;
+}
+
+.semantic-emoji-icon {
+  font-size: 18px;
+  line-height: 1;
+  user-select: none;
+}
+
+.real-native-icon {
+  width: 22px;
+  height: 22px;
+  object-fit: contain;
+  flex-shrink: 0;
+  border-radius: 4px;
 }
 
 .main-info {

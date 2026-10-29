@@ -54,9 +54,11 @@ export function useProxyGroups() {
     );
   });
 
-  /** 自定义分组当前是否被选中 */
+  /** 自定义分组当前是否被选中（包含 virtual 虚拟组 custom: 与内核真实组 custom-） */
   const isCustomGroup = computed(
-    () => selectedGroupTag.value.startsWith(CUSTOM_GROUP_PREFIX)
+    () =>
+      selectedGroupTag.value.startsWith(CUSTOM_GROUP_PREFIX) ||
+      selectedGroupTag.value.startsWith("custom-")
   );
 
   /**

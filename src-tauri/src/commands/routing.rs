@@ -108,6 +108,13 @@ pub async fn routing_get_processes() -> Result<ApiResponse<Vec<SystemProcess>>, 
     Ok(ApiResponse::ok(list))
 }
 
+/// 提取指定可执行文件的原生系统应用图标 (PNG Base64)
+#[tauri::command]
+pub fn routing_get_process_icon(process_path: String) -> ApiResponse<Option<String>> {
+    let icon = crate::system::process::get_native_app_icon(&process_path);
+    ApiResponse::ok(icon)
+}
+
 /// 获取 app-rules.json 持久化路径
 pub fn get_app_rules_path() -> std::path::PathBuf {
     crate::get_config_dir().join("app-rules.json")

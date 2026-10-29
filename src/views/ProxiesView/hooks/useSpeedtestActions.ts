@@ -44,12 +44,16 @@ export function useSpeedtestActions(options: UseSpeedtestActionsOptions) {
     }
     try {
       // 若当前处于 custom:* 虚拟筛选组视图，点击节点直接切换主选择器 proxy 的出站
-      const targetGroup = selectedGroupTag.value.startsWith("custom:")
-        ? "proxy"
-        : selectedGroupTag.value;
+      const isVirtualCustom = selectedGroupTag.value.startsWith("custom:");
+      const isRealCustom = selectedGroupTag.value.startsWith("custom-");
+      const targetGroup = isVirtualCustom ? "proxy" : selectedGroupTag.value;
+
       const res = await proxyStore.selectNode(targetGroup, nodeTag);
       if (res && res.success) {
-        toast.success("节点已切换", `当前出站: ${nodeTag}`);
+        // 自定义真实策略组（如 Selector 类型）仅更新该子策略组内部节点，不影响主出站，依规不提示“节点已切换”
+        if (!isRealCustom) {
+          toast.success("节点已切换", `当前出站: ${nodeTag}`);
+        }
       } else {
         toast.error("切换节点失败", res?.error || "未知错误");
       }

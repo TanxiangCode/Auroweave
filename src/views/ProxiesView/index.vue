@@ -189,32 +189,77 @@ async function saveGroupConfig() {
 
 // ==================== 定位当前节点 ====================
 
-/** 当前分组内被选中的节点 tag（selector 组的 now / urltest 组的 now；虚拟组映射为主选择器 proxy 的 now） */
-const activeNodeTag = computed(() => {
-  if (isCustomGroup.value) {
-    return groups.value.find((g) => g.tag === "proxy")?.now ?? "";
+/** 递归追溯策略组的叶子物理节点 */
+function resolveLeafNodeTag(startTag: string, allGroups: Array<{ tag: string; now?: string }>): string {
+  let curr = startTag;
+  let depth = 0;
+  while (depth < 6 && curr) {
+    const sub = allGroups.find((g) => g.tag === curr);
+    if (sub && sub.now && sub.now !== curr) {
+      curr = sub.now;
+      depth++;
+    } else {
+      break;
+    }
   }
-  return currentGroup.value?.now ?? "";
+  return curr;
+}
+
+/** 当前分组内应该定位的高亮节点 tag（精确支持子组递归与虚拟/物理回退） */
+const targetLocateNodeTag = computed(() => {
+  const all = groups.value;
+  const currentNow = currentGroup.value?.now;
+
+  // 1. 若当前组直接选中节点存在且在当前过滤列表中
+  if (currentNow && displayNodes.value.some((n) => n.tag === currentNow)) {
+    return currentNow;
+  }
+
+  // 2. 若当前组 now 是子策略组（如 auto、HK-auto 等），追溯其物理叶子节点
+  if (currentNow) {
+    const leaf = resolveLeafNodeTag(currentNow, all);
+    if (leaf && displayNodes.value.some((n) => n.tag === leaf)) {
+      return leaf;
+    }
+  }
+
+  // 3. 自定义组（虚拟视图或真实组未选）回退至主选择器 proxy 的工作节点
+  if (isCustomGroup.value || selectedGroupTag.value.startsWith("custom-")) {
+    const proxyNow = all.find((g) => g.tag === "proxy")?.now;
+    if (proxyNow) {
+      if (displayNodes.value.some((n) => n.tag === proxyNow)) {
+        return proxyNow;
+      }
+      const proxyLeaf = resolveLeafNodeTag(proxyNow, all);
+      if (proxyLeaf && displayNodes.value.some((n) => n.tag === proxyLeaf)) {
+        return proxyLeaf;
+      }
+    }
+  }
+
+  // 4. 兜底扫描当前展示列表中是否有 is_active 为 true 的节点
+  const activeNode = displayNodes.value.find((n) => n.is_active);
+  if (activeNode) {
+    return activeNode.tag;
+  }
+
+  return "";
 });
 
 /** 当前分组内是否有选中节点（定位按钮可用性） */
-const hasActiveNode = computed(() => {
-  if (!activeNodeTag.value) return false;
-  // 选中节点须在展示列表中（可能被搜索/筛选/订阅刷新移出）
-  return displayNodes.value.some((n) => n.tag === activeNodeTag.value);
-});
+const hasActiveNode = computed(() => !!targetLocateNodeTag.value);
 
 /** 定位：滚动到当前选中节点卡片并高亮闪烁一拍 */
 function handleLocateActive() {
-  const tag = activeNodeTag.value;
-  if (!tag) return;
-  // NodeListPanel 内卡片带 data-node-tag 标记；grid 布局的
-  // content-visibility 不影响 offsetParent 定位
+  const tag = targetLocateNodeTag.value;
+  if (!tag) {
+    toast.warning("当前节点不在展示列表中", "可能已被搜索或筛选条件排除，试试清除过滤");
+    return;
+  }
+  // NodeListPanel 内卡片带 data-node-tag 标记
   const el = document.querySelector<HTMLElement>(`[data-node-tag="${CSS.escape(tag)}"]`);
   if (!el) {
-    if (!hasActiveNode.value) {
-      toast.warning("当前节点不在展示列表中", "可能已被搜索或筛选条件排除，试试清除过滤");
-    }
+    toast.warning("未找到该节点元素", "可能已被过滤条件排除，试试清除搜索或筛选");
     return;
   }
   el.scrollIntoView({ behavior: "smooth", block: "center" });
