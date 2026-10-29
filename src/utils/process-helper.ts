@@ -28,7 +28,10 @@ const APP_SIGNATURES: AppSignature[] = [
   { pattern: /ollama|llama/i, displayName: "Ollama 本地大模型", category: "ai", icon: "Bot" },
   { pattern: /midjourney/i, displayName: "Midjourney", category: "ai", icon: "Palette" },
 
-  // 2. 现代主流浏览器
+  // 2. 现代主流浏览器及 Web 渲染核心
+  { pattern: /com\.apple\.webkit\.networking|webkit\.networking/i, displayName: "WebKit 网络服务 (Safari/系统内核)", category: "browser", icon: "Compass" },
+  { pattern: /com\.apple\.webkit\.webcontent|webkit\.webcontent/i, displayName: "WebKit 网页渲染 (Safari/系统内核)", category: "browser", icon: "Compass" },
+  { pattern: /com\.apple\.webkit|webkit/i, displayName: "Apple WebKit 内核", category: "browser", icon: "Compass" },
   { pattern: /google chrome|chrome|com\.google\.chrome/i, displayName: "Google Chrome", category: "browser", icon: "Globe" },
   { pattern: /msedge|microsoft edge|edge/i, displayName: "Microsoft Edge", category: "browser", icon: "Globe" },
   { pattern: /safari|com\.apple\.safari/i, displayName: "Apple Safari", category: "browser", icon: "Compass" },

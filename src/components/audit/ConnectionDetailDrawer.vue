@@ -33,10 +33,14 @@
         <!-- 语义解说区 -->
         <div class="semantic-box" :class="record.type">
           <div class="semantic-title-row">
-            <span class="box-icon">{{ record.type === 'direct' ? '⚡' : record.type === 'blocked' ? '🛡️' : '🚀' }}</span>
+            <span class="box-icon-wrap" :class="record.type">
+              <BaseIcon v-if="record.type === 'direct'" name="Zap" :size="15" />
+              <BaseIcon v-else-if="record.type === 'blocked'" name="ShieldAlert" :size="15" />
+              <BaseIcon v-else name="Send" :size="15" />
+            </span>
             <span class="box-title">{{ record.semanticTitle }}</span>
           </div>
-          <p class="box-desc">{{ record.semanticDesc }}</p>
+          <p class="box-desc">{{ formattedSemanticDesc }}</p>
           <div class="box-badges">
             <span v-for="(b, idx) in record.securityBadges" :key="idx" class="badge">
               {{ b }}
@@ -46,30 +50,18 @@
 
         <!-- 转发链路可视化 -->
         <div class="section">
-          <div class="section-title"> 分流路由拓扑链</div>
+          <div class="section-title">分流路由拓扑链</div>
           <div class="chain-flow">
-            <div class="node-step">
-              <span class="step-icon">
-                <template v-if="isEmojiIcon(record.appIcon)">{{ record.appIcon }}</template>
-                <BaseIcon v-else :name="record.appIcon || 'Cpu'" :size="13" />
-              </span>
-              <span class="step-name">{{ record.appDisplayName }}</span>
-            </div>
-            <span class="arrow-right">→</span>
-            <div class="node-step">
-              <span class="step-icon"></span>
-              <span class="step-name">{{ record.ruleMatched }}</span>
-            </div>
-            <span class="arrow-right">→</span>
-            <div class="node-step highlight">
-              <span class="step-icon"></span>
-              <span class="step-name">{{ record.outbound }}</span>
-            </div>
-            <span class="arrow-right">→</span>
-            <div class="node-step">
-              <span class="step-icon"></span>
-              <span class="step-name">{{ record.domain }}</span>
-            </div>
+            <template v-for="(step, sIdx) in topologySteps" :key="sIdx">
+              <span v-if="sIdx > 0" class="arrow-right">→</span>
+              <div class="node-step" :class="{ highlight: step.highlight }">
+                <span class="step-icon">
+                  <template v-if="sIdx === 0 && isEmojiIcon(record.appIcon)">{{ record.appIcon }}</template>
+                  <BaseIcon v-else :name="step.icon" :size="12" />
+                </span>
+                <span class="step-name" :title="step.title || step.label">{{ step.label }}</span>
+              </div>
+            </template>
           </div>
         </div>
 
@@ -85,7 +77,7 @@
                   <BaseIcon name="Copy" :size="11" />
                 </button>
               </div>
-              <span class="meta-val mono">{{ record.id }}</span>
+              <span class="meta-val mono" :title="record.id">{{ record.id }}</span>
             </div>
 
             <!-- 块2: 目标主机 / IP -->
@@ -99,7 +91,39 @@
               <span class="meta-val mono" :title="record.domain">{{ record.domain }}</span>
             </div>
 
-            <!-- 块3: 目标解析 IP -->
+            <!-- 块3: 实际出口节点 (突出高亮) -->
+            <div class="meta-item egress-card">
+              <div class="meta-item-header">
+                <span class="meta-label">实际出口节点</span>
+                <button class="btn-copy-action" @click="copyText(actualEgressNode)" title="复制出口节点名称">
+                  <BaseIcon name="Copy" :size="11" />
+                </button>
+              </div>
+              <div class="egress-val-row">
+                <BaseIcon
+                  :name="record.type === 'direct' ? 'Zap' : record.type === 'blocked' ? 'ShieldAlert' : 'Server'"
+                  :size="13"
+                  class="egress-icon"
+                  :class="record.type"
+                />
+                <span class="meta-val egress-name" :title="actualEgressNode">{{ actualEgressNode }}</span>
+              </div>
+            </div>
+
+            <!-- 块4: 出站策略 / 分流规则 -->
+            <div class="meta-item">
+              <div class="meta-item-header">
+                <span class="meta-label">出站策略 / 规则</span>
+                <button class="btn-copy-action" @click="copyText(`${record.outbound} (${record.ruleMatched})`)" title="复制出站策略与规则">
+                  <BaseIcon name="Copy" :size="11" />
+                </button>
+              </div>
+              <span class="meta-val mono" :title="`${record.outbound} (规则: ${record.ruleMatched})`">
+                {{ record.outbound }} <span class="rule-hint">({{ record.ruleMatched }})</span>
+              </span>
+            </div>
+
+            <!-- 块5: 目标解析 IP -->
             <div class="meta-item" v-if="record.destinationIP">
               <div class="meta-item-header">
                 <span class="meta-label">目标解析 IP</span>
@@ -110,7 +134,7 @@
               <span class="meta-val mono">{{ record.destinationIP }}:{{ record.port }}</span>
             </div>
 
-            <!-- 块4: 网络协议与端口 -->
+            <!-- 块6: 网络协议与端口 -->
             <div class="meta-item">
               <div class="meta-item-header">
                 <span class="meta-label">网络协议</span>
@@ -119,26 +143,6 @@
                 </button>
               </div>
               <span class="meta-val">{{ (record.network || 'TCP').toUpperCase() }} (Port: {{ record.port }})</span>
-            </div>
-
-            <!-- 块5: 可执行文件绝对路径 (若存在) 或 出站方式 -->
-            <div class="meta-item full-width" v-if="record.processPath">
-              <div class="meta-item-header">
-                <span class="meta-label">可执行文件绝对路径</span>
-                <button class="btn-copy-action" @click="copyText(record.processPath)" title="复制可执行文件绝对路径">
-                  <BaseIcon name="Copy" :size="11" />
-                </button>
-              </div>
-              <span class="meta-val mono path-text" :title="record.processPath">{{ record.processPath }}</span>
-            </div>
-            <div class="meta-item" v-else>
-              <div class="meta-item-header">
-                <span class="meta-label">出站匹配节点</span>
-                <button class="btn-copy-action" @click="copyText(record.outbound)" title="复制出站名称">
-                  <BaseIcon name="Copy" :size="11" />
-                </button>
-              </div>
-              <span class="meta-val mono">{{ record.outbound }}</span>
             </div>
 
             <div class="meta-item">
@@ -159,6 +163,17 @@
             <div class="meta-item">
               <span class="meta-label">持续时长</span>
               <span class="meta-val">{{ getDuration(record.start) }}</span>
+            </div>
+
+            <!-- 块11: 可执行文件绝对路径 (全宽完整项) -->
+            <div class="meta-item full-width" v-if="record.processPath">
+              <div class="meta-item-header">
+                <span class="meta-label">可执行文件绝对路径</span>
+                <button class="btn-copy-action" @click="copyText(record.processPath)" title="复制可执行文件绝对路径">
+                  <BaseIcon name="Copy" :size="11" />
+                </button>
+              </div>
+              <div class="path-text mono" :title="record.processPath">{{ record.processPath }}</div>
             </div>
           </div>
         </div>
@@ -233,7 +248,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive } from "vue";
+import { ref, reactive, computed } from "vue";
 import BaseIcon from "@/components/common/BaseIcon.vue";
 import { formatBytes } from "@/utils/format";
 import { useRouter } from "vue-router";
@@ -242,6 +257,7 @@ import { isEmojiIcon } from "@/utils/process-helper";
 import { getNativeAppIcon } from "@/utils/app-icon-cache";
 import { addCustomRule, type CustomRuleItem } from "@/api/ipc/routing";
 import { useToast } from "@/composables/useToast";
+import { useProxyStore } from "@/stores/proxy.store";
 
 const props = defineProps<{
   record: SemanticAuditRecord | null;
@@ -255,6 +271,122 @@ const emit = defineEmits<{
 
 const router = useRouter();
 const toast = useToast();
+const proxyStore = useProxyStore();
+
+/** 递归追溯策略组叶子物理节点 */
+function resolveLeafTag(startTag: string): string {
+  let curr = startTag;
+  let depth = 0;
+  while (depth < 6 && curr) {
+    const grp = proxyStore.groups.find((g) => g.tag === curr);
+    if (grp && grp.now && grp.now !== curr) {
+      curr = grp.now;
+      depth++;
+    } else {
+      break;
+    }
+  }
+  return curr;
+}
+
+/** 计算当前连接最终生效的实际物理节点名称 */
+const actualEgressNode = computed(() => {
+  if (!props.record) return "";
+  const rec = props.record;
+  if (rec.type === "direct") return "本地直连 (Direct)";
+  if (rec.type === "blocked") return "规则阻断 (Block)";
+
+  // 1. 若 chains 包含了具体节点
+  if (rec.chains && rec.chains.length > 0) {
+    const last = rec.chains[rec.chains.length - 1];
+    if (last && last !== "direct" && last !== "block") {
+      const leaf = resolveLeafTag(last);
+      return leaf || last;
+    }
+  }
+
+  // 2. 从当前代理组中获取当前活跃节点
+  const baseOutbound = rec.outbound || "proxy";
+  const leaf = resolveLeafTag(baseOutbound);
+  if (leaf && leaf !== baseOutbound) {
+    return leaf;
+  }
+
+  return rec.outbound || "代理转发";
+});
+
+/** 动态计算语义解说中的具体出口节点 */
+const formattedSemanticDesc = computed(() => {
+  if (!props.record) return "";
+  const desc = props.record.semanticDesc || "";
+  if (actualEgressNode.value && props.record.type === "proxied") {
+    return desc.replace(/经\s*\[.*?\]\s*节点/, `经 [${actualEgressNode.value}] 节点`);
+  }
+  return desc;
+});
+
+/** 完整的动态拓扑链列表 */
+const topologySteps = computed(() => {
+  if (!props.record) return [];
+  const rec = props.record;
+  const steps: Array<{ label: string; icon: string; highlight?: boolean; title?: string }> = [];
+
+  // 第 1 步：发起应用
+  steps.push({
+    label: rec.appDisplayName || rec.process || "应用",
+    icon: rec.appIcon || "Cpu",
+    title: rec.processPath || rec.appDisplayName,
+  });
+
+  // 第 2 步：命中分流规则
+  steps.push({
+    label: rec.ruleMatched || "分流规则",
+    icon: "GitFork",
+    title: rec.rulePayload ? `${rec.ruleMatched} (${rec.rulePayload})` : rec.ruleMatched,
+  });
+
+  // 第 3 步：出站方式
+  if (rec.type === "direct") {
+    steps.push({
+      label: "直连 (Direct)",
+      icon: "Zap",
+      highlight: true,
+      title: "出站方式: 本地直连",
+    });
+  } else if (rec.type === "blocked") {
+    steps.push({
+      label: "安全阻断",
+      icon: "ShieldAlert",
+      highlight: true,
+      title: "出站方式: 规则阻断",
+    });
+  } else {
+    // 代理出站策略组
+    steps.push({
+      label: rec.outbound || "proxy",
+      icon: "Send",
+      title: `出站策略组: ${rec.outbound}`,
+    });
+    // 实际物理节点
+    if (actualEgressNode.value && actualEgressNode.value !== rec.outbound) {
+      steps.push({
+        label: actualEgressNode.value,
+        icon: "Server",
+        highlight: true,
+        title: `最终出口节点: ${actualEgressNode.value}`,
+      });
+    }
+  }
+
+  // 最终目的端
+  steps.push({
+    label: rec.domain,
+    icon: "Globe",
+    title: `目标地址: ${rec.domain}${rec.port ? ':' + rec.port : ''}`,
+  });
+
+  return steps;
+});
 
 const showQuickRuleModal = ref(false);
 const isSavingRule = ref(false);
@@ -472,6 +604,7 @@ function handleClose(id: string) {
   flex: 1;
   padding: 20px;
   overflow-y: auto;
+  overflow-x: hidden;
   display: flex;
   flex-direction: column;
   gap: 20px;
@@ -491,11 +624,36 @@ function handleClose(id: string) {
 .semantic-title-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   font-size: 14px;
   font-weight: 600;
   color: var(--text-primary);
   margin-bottom: 6px;
+}
+
+.box-icon-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  flex-shrink: 0;
+}
+
+.box-icon-wrap.proxied {
+  background: color-mix(in srgb, var(--accent-cyan-vivid) 15%, transparent);
+  color: var(--accent-cyan-vivid);
+}
+
+.box-icon-wrap.direct {
+  background: rgba(16, 185, 129, 0.15);
+  color: var(--accent-green);
+}
+
+.box-icon-wrap.blocked {
+  background: rgba(239, 68, 68, 0.15);
+  color: #f87171;
 }
 
 .box-desc {
@@ -530,39 +688,62 @@ function handleClose(id: string) {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 12px;
+  padding: 10px 12px;
   background: var(--surface-inset);
   border: 1px solid var(--border-subtle);
   border-radius: 10px;
   overflow-x: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-subtle) transparent;
+}
+
+.chain-flow::-webkit-scrollbar {
+  height: 4px;
+}
+
+.chain-flow::-webkit-scrollbar-thumb {
+  background: var(--border-subtle);
+  border-radius: 2px;
 }
 
 .node-step {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 10px;
+  padding: 5px 9px;
   background: var(--surface-raised);
+  border: 1px solid var(--border-subtle);
   border-radius: 8px;
   font-size: 11px;
+  white-space: nowrap;
+  max-width: 150px;
+  flex-shrink: 0;
+}
+
+.node-step .step-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .node-step.highlight {
   background: color-mix(in srgb, var(--accent-cyan-vivid) 15%, transparent);
-  border: 1px solid color-mix(in srgb, var(--accent-cyan-vivid) 30%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent-cyan-vivid) 35%, transparent);
   color: var(--accent-cyan-vivid);
+  font-weight: 600;
 }
 
 .arrow-right {
   color: var(--text-tertiary);
   font-size: 10px;
+  flex-shrink: 0;
 }
 
 .metadata-grid {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
+  min-width: 0;
 }
 
 .meta-item {
@@ -574,6 +755,39 @@ function handleClose(id: string) {
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
   position: relative;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.egress-card {
+  border-color: color-mix(in srgb, var(--accent-cyan-vivid) 35%, transparent);
+  background: color-mix(in srgb, var(--accent-cyan-vivid) 6%, var(--surface-inset));
+}
+
+.egress-val-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.egress-name {
+  font-weight: 600;
+  color: var(--accent-cyan-vivid);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.egress-icon.proxied { color: var(--accent-cyan-vivid); }
+.egress-icon.direct { color: var(--accent-green); }
+.egress-icon.blocked { color: #f87171; }
+
+.rule-hint {
+  font-size: 10px;
+  color: var(--text-tertiary);
+  font-family: inherit;
+  font-weight: normal;
 }
 
 .meta-item-header {
@@ -633,7 +847,11 @@ function handleClose(id: string) {
 .path-text {
   font-size: 11px;
   word-break: break-all;
+  overflow-wrap: anywhere;
   white-space: normal;
+  line-height: 1.45;
+  user-select: text;
+  color: var(--text-secondary);
 }
 
 .btn-copy {

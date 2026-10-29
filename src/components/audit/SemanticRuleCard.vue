@@ -49,7 +49,11 @@
     <!-- 右侧：出站链路与流量速率元数据 -->
     <div class="card-right">
       <div class="outbound-pill" :class="record.type" :title="outboundTooltip">
-        <span class="outbound-icon">{{ record.type === 'direct' ? '⚡' : record.type === 'blocked' ? '🛡️' : '🚀' }}</span>
+        <span class="outbound-icon">
+          <BaseIcon v-if="record.type === 'direct'" name="Zap" :size="12" />
+          <BaseIcon v-else-if="record.type === 'blocked'" name="ShieldAlert" :size="12" />
+          <BaseIcon v-else name="Send" :size="12" />
+        </span>
         <span class="outbound-name">{{ outboundDisplayName }}</span>
       </div>
 
