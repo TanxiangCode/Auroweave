@@ -1219,12 +1219,18 @@ pub fn build_full_route_rules_filtered(
     valid_tags: Option<&std::collections::HashSet<String>>,
 ) -> Vec<Value> {
     let mut rules = vec![
-        // P2 优化：限定嗅探协议范围。默认 `{"action":"sniff"}` 会启用全部
-        // 嗅探器（route/sniff.md 共 11 种，含 bittorrent/rdp/ssh/dtls/ntp/stun），
-        // 对本项目的分流需求（域名识别 + QUIC 识别）没有额外贡献，却是每连接
-        // 的固定 CPU 开销。只保留实际会用到 的四种。
+        // P2 优化：限定嗅探协议范围。
         json!({ "action": "sniff", "sniffer": ["http", "tls", "quic", "dns"] }),
         json!({ "protocol": "dns", "action": "hijack-dns" }),
+        // 防御 GFW DNS 投毒黑洞：直接 reject 经典伪造 IP，促使客户端 Happy Eyeballs
+        // 算法在 0ms 内瞬间降级到 IPv4 Fake-IP，避免向代理出站死等握手超时（context deadline exceeded）
+        json!({
+            "ip_cidr": [
+                "2001::1/128",
+                "2001::/128"
+            ],
+            "action": "reject"
+        }),
     ];
     let has_tag = |tag: &str| valid_tags.map_or(true, |tags| tags.contains(tag));
     // Direct 模式全量直连（clash_mode 单一真相源：运行时 PATCH mode 与

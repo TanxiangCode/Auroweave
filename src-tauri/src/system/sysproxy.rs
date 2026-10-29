@@ -1006,7 +1006,7 @@ mod mac_sysproxy {
     #[cfg(test)]
     mod tests {
         use super::{
-            build_backup_query, build_batch_script, build_proxy_query, parse_autoproxy_state,
+            build_backup_query, build_batch_script, build_proxy_query,
             parse_backup_output, parse_proxy_entries, run_networksetup_batch,
             summarize_batch_failure, ServiceProxyState, SysProxyBackup, BACKUP_MARKER, BATCH_LOG,
             QUERY_MARKER,

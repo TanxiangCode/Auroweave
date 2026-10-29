@@ -74,6 +74,22 @@ pub async fn full_suspend(app: &tauri::AppHandle) -> scheduler::SuspendHandle {
     }
 }
 
+/// 用户手选节点通知：通知 selector 记录 pin，并通知 guard 复位连续失败与窗口，
+/// 避免旧节点的连续失败污染新手选节点
+pub async fn notify_user_selection(app: &tauri::AppHandle, group_tag: &str, node_tag: &str) {
+    if let Some(sch) = app
+        .try_state::<std::sync::Arc<scheduler::ProbeScheduler>>()
+        .map(|s| s.inner().clone())
+    {
+        sch.notify_user_selection(group_tag, node_tag).await;
+    }
+    if let Some(slot) = app.try_state::<GuardSlot>() {
+        if let Some(guard) = slot.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            guard.reset_observation();
+        }
+    }
+}
+
 /// 投递一次探测面刷新（fire-and-forget；`ensure_pipeline` 幂等且有入口锁）
 ///
 /// 订阅切换/内核拉起等「节点集或配置刚变化」的路径统一调这里。探测面（轻平面）

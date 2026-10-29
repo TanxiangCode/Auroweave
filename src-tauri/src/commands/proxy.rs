@@ -104,15 +104,8 @@ pub async fn proxy_select_node(
     let client = ClashApiClient::default();
     match client.select_node(&group_tag, &node_tag).await {
         Ok(()) => {
-            // 手选保护：用户显式选择必须通知选点器记录 pin，否则 AutoSelector
-            // 会在 1~2 个探测 tick 内把「比最优慢/未探测」的手选节点覆盖掉。
-            // 仅 auto（被控组）需要——其他 selector 组本就无自动切换。
-            if let Some(sch) = app_handle
-                .try_state::<std::sync::Arc<crate::probe::scheduler::ProbeScheduler>>()
-                .map(|s| s.inner().clone())
-            {
-                sch.notify_user_selection(&group_tag, &node_tag).await;
-            }
+            // 手选保护：通知选点器记录 pin 并重置守卫观测窗口，避免旧节点失败污染新手选节点
+            crate::probe::notify_user_selection(&app_handle, &group_tag, &node_tag).await;
             // LB 手选协同感知：若用户在 balance 组内手选节点，通知 LB 重置倒计时赋予静默保护期
             if group_tag == "balance" {
                 if let Some(slot) = app_handle.try_state::<crate::probe::LbSlot>() {

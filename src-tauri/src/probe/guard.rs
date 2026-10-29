@@ -296,6 +296,16 @@ impl ActiveHealthGuard {
         }
     }
 
+    /// 用户手选节点或手动切换时调用：复位连续失败计数与滑动窗口，
+    /// 确保新选择的节点获得完全干净的观察窗口，绝不被前一个节点的历史失败误判
+    pub fn reset_observation(&self) {
+        self.fails.store(0, Ordering::Relaxed);
+        self.no_candidate_logged.store(false, Ordering::Relaxed);
+        if let Ok(mut w) = self.window.lock() {
+            w.clear();
+        }
+    }
+
     /// 注册故障转移切换监听器（如与负载均衡管理器协同感知）
     pub fn set_switch_listener<F>(&self, listener: F)
     where
@@ -591,57 +601,21 @@ impl ActiveHealthGuard {
             }
         }
 
-        // 4c. 地区组无健康成员 / 裸节点直挂顶层：把顶层切回被控组，
-        //     优选将在下一 tick 接管（其 emergency / 立即切换负责选点）。
-        //
-        //     手选保护：顶层当前选择是用户驻留窗口内的手选时，禁止静默
-        //     重指——「用户显式选的路」优先于「守卫认为更好的路」。
-        //     窗口过后（hold_ms，默认 5min）才允许回退，给用户留出反应时间。
+        // 4c. 地区组无健康成员 / 裸节点直挂顶层：
+        //     绝对尊重用户的显式意图，严禁静默把顶层 proxy 切回 auto！
+        //     用户手选节点是最高意图。哪怕当前节点断开，也绝不自动将顶层切回 auto，
+        //     避免跨区跳变导致流媒体跨区、网银/游戏断线与会话丢失。
         let root_now = root_group_now(path);
-        if self
-            .selector
-            .is_pinned(&self.cfg.root_group, &root_now, now_ms())
-            .await
         {
-            log::warn!(
-                "[guard] 顶层 {} 当前选择 {} 为用户手选（驻留期内），不回退 {}，保持当前（{}）",
-                self.cfg.root_group, root_now, selector_group, reason
-            );
-            return GuardOutcome::UserPinned {
-                node: root_now,
-            };
+            let mut t = self.table.write().await;
+            t.demote_failed_active(&from, class, now_ms());
         }
-        match self
-            .client
-            .select_node(&self.cfg.root_group, &selector_group)
-            .await
-        {
-            Ok(()) => {
-                // 顶层选择已变，旧手选 pin 失去对象
-                self.selector.clear_pin(&self.cfg.root_group).await;
-                self.no_candidate_logged.store(false, Ordering::Relaxed);
-                {
-                    let mut t = self.table.write().await;
-                    t.demote_failed_active(&from, class, now_ms());
-                }
-                log::warn!(
-                    "[guard] {} 无健康候选，顶层 {} -> {}，交由优选接管（{}）",
-                    host, self.cfg.root_group, selector_group, reason
-                );
-                GuardOutcome::Failover {
-                    from,
-                    to: selector_group,
-                }
-            }
-            Err(e) => {
-                if !self.no_candidate_logged.swap(true, Ordering::Relaxed) {
-                    log::error!(
-                        "[guard] 节点 {} 已失效，回退 {} 失败: {}（网络不可用）",
-                        from, selector_group, e
-                    );
-                }
-                GuardOutcome::NoCandidate { node: from }
-            }
+        log::warn!(
+            "[guard] 顶层当前为用户手选节点 {}（{}），保持当前选择，绝不静默回退 {}",
+            root_now, reason, selector_group
+        );
+        GuardOutcome::UserPinned {
+            node: root_now,
         }
     }
 
