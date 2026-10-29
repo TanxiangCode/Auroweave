@@ -364,6 +364,8 @@ export interface AppSettings {
   // TUN 进阶（sing-box 1.14.0）
   /** TUN DNS 模式：hijack（默认劫持接口 DNS）/ disabled（不接管系统 DNS） */
   tun_dns_mode?: string;
+  /** 切换节点时断开存量活跃连接（默认 true，避免长连接复用卡顿） */
+  close_connections_on_switch?: boolean;
   /** UDP NAT 会话上限，0 = 内核按内存自适应 */
   udp_nat_max?: number;
 

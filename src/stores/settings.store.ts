@@ -62,6 +62,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   dns_timeout_secs: 5,
   dns_optimistic_cache: true,
   tun_dns_mode: "hijack",
+  close_connections_on_switch: true,
   udp_nat_max: 0,
   core: {
 

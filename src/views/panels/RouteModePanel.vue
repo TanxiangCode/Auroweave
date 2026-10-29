@@ -41,6 +41,19 @@
           @change="save"
         />
       </div>
+
+      <div class="setting-item">
+        <div class="item-label">
+          <span>切换节点时断开存量连接</span>
+          <span class="sub-label">切换代理节点时主动中断现有连接，防止浏览器复用旧长连接造成加载卡顿（推荐开启）</span>
+        </div>
+        <input
+          type="checkbox"
+          v-model="settingsStore.settings.close_connections_on_switch"
+          class="switch"
+          @change="save"
+        />
+      </div>
     </div>
 
     <h2><BaseIcon name="Database" :size="20" class="panel-header-icon" /> 分流规则集 (Rule-Set)</h2>
