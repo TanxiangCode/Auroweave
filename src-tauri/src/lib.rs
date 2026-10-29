@@ -185,6 +185,7 @@ pub fn run() {
             commands::unlock_check::unlock_check_cancel,
             commands::unlock_check::unlock_check_get_latest,
             commands::routing::routing_get_processes,
+            commands::routing::routing_get_process_icon,
             commands::routing::routing_get_app_rules,
             commands::routing::routing_save_app_rule,
             commands::routing::routing_get_custom_rules,
@@ -272,16 +273,9 @@ pub fn run() {
                     log::error!("[app] 核心自愈与拉起发生错误: {}", e);
                 }
 
-                // 探测面启动：与主实例完全隔离的第二进程，探测流量不与用户流量
-                // 抢连接资源（旧架构下 805 次/轮脉冲导致用户请求 15s 超时）。
-                // 放在核心拉起之后：探测面消费的是订阅节点池，与主实例无依赖，
-                // 但先让主实例出网可保证「网络先可用、测量后进行」。
-                // ensure_pipeline 幂等：refresh + 选点器 + 调度循环 + 守卫按需
-                // 补建（启动 refresh 失败后，订阅刷新会经同一入口补齐管线）。
-                // 「分组测速设置」的 interval/tolerance/url 也在此注入探测面。
-                if let Err(e) = probe::ensure_pipeline(&app_handle, true).await {
-                    log::warn!("[probe] 探测面启动失败（不影响主实例代理，订阅刷新时将重试）: {}", e);
-                }
+                // 探测面按需调度：若用户处于纯手动单节点模式且未开负载均衡，保持休眠不拉起第二进程；
+                // 仅在主选择器为 auto/地区组或开启负载均衡时拉起探测面
+                probe::sync_probe_lifecycle(&app_handle).await;
 
                 // 若开启了开机自启静默启动，隐藏窗口
                 let settings = commands::settings::settings_get_internal(&app_handle);
@@ -315,22 +309,8 @@ pub fn run() {
                 // shutdown 就是全部退出清理；曾在此额外 stop 一个游离的
                 // TestCoreManager 实例，它从未 .manage、也没有生产者，是对空
                 // 实例的 no-op，注释却宣称"清理短命测试内核"（已删）
-                // 探测面是常驻进程（非短命），退出时必须显式回收，
-                // 否则会残留一个持有 40040+ 端口段的 sing-box
-                {
-                    let probe = probe_scheduler_for_exit.clone();
-                    tauri::async_runtime::block_on(async move {
-                        probe.shutdown().await;
-                    });
-                }
-                // 重平面：停止吞吐专属内核并释放端口段（kill_on_drop 兜不住
-                // block_on 之外的子进程，显式 stop 保证退出无残留）
-                {
-                    let plane = throughput_plane_for_exit.clone();
-                    tauri::async_runtime::block_on(async move {
-                        plane.stop().await;
-                    });
-                }
+                let settings = commands::settings::settings_get_internal(app_handle);
+
                 // 健康守卫：停止循环（其依赖的主实例此时尚未停止）
                 if let Some(slot) = app_handle.try_state::<probe::GuardSlot>() {
                     slot.0
@@ -347,21 +327,33 @@ pub fn run() {
                         .as_ref()
                         .map(|m| m.stop());
                 }
-                let settings = commands::settings::settings_get_internal(app_handle);
-                if settings.core.run_mode == "service" {
-                    log::info!("[app] 服务模式退出：停止系统服务");
-                    let _ = system::service_control::stop_service();
-                    std::thread::sleep(std::time::Duration::from_millis(1500));
-                } else {
-                    log::info!("[app] 直接运行模式退出：停止 sing-box");
-                    // Windows: 停止计划任务 TUN；macOS/Linux: 仅停止 sidecar
-                    #[cfg(target_os = "windows")]
-                    let _ = system::service_control::stop_direct_tun_task();
+
+                // 测试内核与代理进程退出清理：统一注入 1.5s 硬超时并发回收，防止子进程管道假死导致退出卡顿
+                {
+                    let probe = probe_scheduler_for_exit.clone();
+                    let plane = throughput_plane_for_exit.clone();
+                    let is_service = settings.core.run_mode == "service";
                     let sidecar_manager = app_handle.state::<std::sync::Arc<SidecarManager>>().inner().clone();
-                    // 使用静默停止：macOS TUN 模式下不弹出密码框，
-                    // root 进程可能继续运行但会在下次启动时自动清理
+
+                    #[cfg(target_os = "windows")]
+                    if !is_service {
+                        let _ = system::service_control::stop_direct_tun_task();
+                    }
+
                     tauri::async_runtime::block_on(async move {
-                        let _ = sidecar_manager.stop_silent().await;
+                        let _ = tokio::time::timeout(std::time::Duration::from_millis(1500), async {
+                            tokio::join!(
+                                async { probe.shutdown().await; },
+                                async { plane.stop().await; },
+                                async {
+                                    if is_service {
+                                        let _ = system::service_control::stop_service();
+                                    } else {
+                                        let _ = sidecar_manager.stop_silent().await;
+                                    }
+                                }
+                            );
+                        }).await;
                     });
                 }
             }

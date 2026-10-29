@@ -306,6 +306,35 @@ pub async fn ensure_pipeline(
     Ok(())
 }
 
+/// 根据用户当前选择和系统设置，协调探测面内核的生命周期（按需拉起 vs 空闲休眠关闭）
+pub async fn sync_probe_lifecycle(app: &tauri::AppHandle) {
+    let settings = crate::commands::settings::settings_get_internal(app);
+    // 1. 若开启了全局负载均衡，必须保持探测面运行以提供健康成员池
+    if settings.load_balance_enabled {
+        let _ = ensure_pipeline(app, false).await;
+        return;
+    }
+
+    // 2. 检查主代理组当前选中的节点是否为自动优选类
+    let client = crate::core::clash_api::ClashApiClient::default();
+    if let Ok(data) = client.get_proxies().await {
+        if let Some(proxy_val) = data.get("proxies").and_then(|p| p.get("proxy")) {
+            let now = proxy_val.get("now").and_then(|n| n.as_str()).unwrap_or("");
+            let is_auto_mode = now == "auto" || now.ends_with("-auto") || now == "balance";
+            if is_auto_mode {
+                let _ = ensure_pipeline(app, false).await;
+                return;
+            }
+        }
+    }
+
+    // 3. 处于纯手选节点模式且未开负载均衡：回收常驻探测内核，保持单进程极简运行
+    if let Some(probe) = app.try_state::<std::sync::Arc<ProbeScheduler>>() {
+        probe.inner().shutdown().await;
+        log::info!("[probe] 用户处于纯手动单节点模式，探测面内核已按需休眠回收");
+    }
+}
+
 #[cfg(test)]
 mod pipeline_config_tests {
     use super::pipeline_configs_from_settings;

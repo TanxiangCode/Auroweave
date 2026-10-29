@@ -114,6 +114,11 @@ pub async fn proxy_select_node(
                     }
                 }
             }
+            // 协调探测面内核生命周期（切到 auto 拉起探测，切回手选单节点则休眠回收第二进程）
+            let handle_clone = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                crate::probe::sync_probe_lifecycle(&handle_clone).await;
+            });
             ApiResponse::ok(())
         }
         Err(e) => ApiResponse::err(e, 500),
