@@ -39,10 +39,10 @@ use tokio::sync::RwLock;
 /// 2000 与 `PROBE_PLANE_MAX_NODES` 同量级，远超现实规模（实测 355~389 节点）。
 pub const HEAVY_PLANE_MAX_NODES: usize = 2000;
 
-/// 空闲多久回收（秒）
-const IDLE_TEARDOWN_SECS: u64 = 300;
-/// 空闲巡检间隔（秒）
-const REAPER_TICK_SECS: u64 = 60;
+/// 空闲多久回收（秒）：由 300s 优化为 60s，既保留连续单节点测速的零冷启动窗口，又避免长达 5 分钟的进程残留疑惑
+const IDLE_TEARDOWN_SECS: u64 = 60;
+/// 空闲巡检间隔（秒）：由 60s 优化为 15s，确保空闲达到 60s 后在 15s 内迅速响应回收
+const REAPER_TICK_SECS: u64 = 15;
 
 pub struct ThroughputPlane {
     core: Arc<TestCoreManager>,
