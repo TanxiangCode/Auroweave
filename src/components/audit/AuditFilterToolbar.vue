@@ -86,25 +86,29 @@
         </button>
       </div>
 
-      <!-- 排序方式选择器：全自绘下拉（原生 select 在 WebView 内点击区异常，
-           嵌套按钮点不中；参照 OutboundSelector 的 Teleport 弹层模式重写） -->
-      <div class="sort-picker" ref="sortPickerRef">
+      <!-- 排序控制组：一体化连体控件，消除分离割裂感 -->
+      <div class="sort-control-group">
+        <div class="sort-picker" ref="sortPickerRef">
+          <button
+            class="sort-trigger"
+            :class="{ 'has-order-btn': sortMode !== 'default' }"
+            title="选择记录排序方式"
+            @click="toggleSortMenu"
+          >
+            <BaseIcon name="ArrowUpDown" :size="12" class="sort-prefix-icon" />
+            <span class="sort-trigger-label">{{ SORT_OPTIONS[sortMode].label }}</span>
+            <BaseIcon name="ChevronDown" :size="12" class="sort-trigger-arrow" :class="{ rotated: sortMenuOpen }" />
+          </button>
+        </div>
         <button
-          class="sort-trigger"
-          title="选择记录排序方式"
-          @click="toggleSortMenu"
+          v-if="sortMode !== 'default'"
+          class="sort-order-btn"
+          :title="sortAscending ? '当前升序，点击切换为降序' : '当前降序，点击切换为升序'"
+          @click="$emit('update:sortAscending', !sortAscending)"
         >
-          <span class="sort-trigger-label">{{ SORT_OPTIONS[sortMode].label }}</span>
-          <BaseIcon name="ChevronDown" :size="12" class="sort-trigger-arrow" :class="{ rotated: sortMenuOpen }" />
+          <BaseIcon :name="sortAscending ? 'ChevronUp' : 'ChevronDown'" :size="13" />
         </button>
       </div>
-      <button
-        class="sort-order-btn"
-        :title="sortAscending ? '当前升序，点击切换为降序' : '当前降序，点击切换为升序'"
-        @click="$emit('update:sortAscending', !sortAscending)"
-      >
-        <BaseIcon :name="sortAscending ? 'ChevronUp' : 'ChevronDown'" :size="13" />
-      </button>
 
       <!-- 活跃/历史显示开关 -->
       <label
@@ -456,20 +460,37 @@ onUnmounted(() => {
   color: var(--text-primary);
 }
 
-/* 排序选择器：自绘触发按钮 */
-.sort-picker {
+/* 排序控制组：一体化连体按钮组 */
+.sort-control-group {
+  display: inline-flex;
+  align-items: center;
+  background: var(--surface-raised);
+  border: 1px solid var(--border-normal);
+  border-radius: 8px;
+  height: 26px;
   flex-shrink: 0;
+  transition: border-color 0.15s;
+}
+
+.sort-control-group:hover {
+  border-color: var(--text-tertiary);
+}
+
+.sort-picker {
+  display: flex;
+  align-items: center;
+  height: 100%;
 }
 
 .sort-trigger {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 26px;
+  height: 100%;
   padding: 0 8px;
-  background: var(--surface-raised);
-  border: 1px solid var(--border-normal);
-  border-radius: 8px;
+  background: transparent;
+  border: none;
+  border-radius: 7px;
   color: var(--text-primary);
   font-size: 11.5px;
   cursor: pointer;
@@ -477,10 +498,19 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
+.sort-trigger.has-order-btn {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
 .sort-trigger:hover {
   background: var(--surface-hover);
-  border-color: var(--text-tertiary);
   color: var(--text-primary);
+}
+
+.sort-prefix-icon {
+  opacity: 0.55;
+  flex-shrink: 0;
 }
 
 .sort-trigger-arrow {
@@ -492,16 +522,18 @@ onUnmounted(() => {
   transform: rotate(180deg);
 }
 
-/* 升降序切换按钮（独立控件，点击区完整） */
+/* 升降序切换按钮：与左侧一体化融合 */
 .sort-order-btn {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
-  background: var(--surface-raised);
-  border: 1px solid var(--border-normal);
-  border-radius: 8px;
+  width: 24px;
+  height: 100%;
+  background: transparent;
+  border: none;
+  border-left: 1px solid var(--border-subtle);
+  border-top-right-radius: 7px;
+  border-bottom-right-radius: 7px;
   color: var(--text-secondary);
   cursor: pointer;
   transition: all 0.15s;
