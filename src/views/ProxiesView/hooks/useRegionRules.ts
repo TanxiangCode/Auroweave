@@ -21,6 +21,8 @@ const showRegionModal = ref(false);
 const editingRule = ref<CustomGroupRule | null>(null);
 /** 是否为新增规则（vs 编辑已有规则） */
 const isNewRule = ref(false);
+/** 是否从侧栏卡片直接点击编辑进入（取消或保存时应直接关闭弹窗，而非退回列表） */
+const isDirectCardEdit = ref(false);
 
 /**
  * 自定义区域规则管理 Hook
@@ -31,11 +33,13 @@ export function useRegionRules() {
 
   /** 打开区域管理弹窗 */
   function openRegionModal() {
+    isDirectCardEdit.value = false;
     showRegionModal.value = true;
   }
 
   /** 开始新增规则 */
   function addNewRule() {
+    isDirectCardEdit.value = false;
     editingRule.value = {
       id: "",
       name: "",
@@ -88,7 +92,12 @@ export function useRegionRules() {
     } else {
       await proxyStore.updateCustomGroupRule(editingRule.value);
     }
+    const directClose = isDirectCardEdit.value;
     editingRule.value = null;
+    if (directClose) {
+      showRegionModal.value = false;
+      isDirectCardEdit.value = false;
+    }
     toast.success("区域规则已保存");
     await rebuildIfRealGroups();
   }
@@ -200,13 +209,25 @@ export function useRegionRules() {
       toast.warning("未找到对应规则，可能已被删除");
       return;
     }
+    isDirectCardEdit.value = true;
     editRule(rule);
     showRegionModal.value = true;
+  }
+
+  /** 取消编辑：若从卡片直接跳转进入，则直接关闭弹窗；若从管理弹窗进入，则退回规则列表 */
+  function cancelEdit() {
+    editingRule.value = null;
+    if (isDirectCardEdit.value) {
+      showRegionModal.value = false;
+      isDirectCardEdit.value = false;
+    }
   }
 
   /** 关闭区域管理弹窗 */
   function closeRegionModal() {
     showRegionModal.value = false;
+    editingRule.value = null;
+    isDirectCardEdit.value = false;
   }
 
   return {
@@ -214,12 +235,14 @@ export function useRegionRules() {
     showRegionModal,
     editingRule,
     isNewRule,
+    isDirectCardEdit,
     builtinRegions,
     // 方法
     openRegionModal,
     addNewRule,
     editRule,
     editRuleByTag,
+    cancelEdit,
     applyBuiltinRegion,
     saveRule,
     deleteRule,

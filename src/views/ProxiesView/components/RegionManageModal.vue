@@ -50,6 +50,7 @@ const {
   isNewRule,
   addNewRule,
   editRule,
+  cancelEdit,
   applyBuiltinRegion,
   saveRule,
   deleteRule,
@@ -170,7 +171,7 @@ const {
           </div>
 
           <div class="modal-actions">
-            <button class="btn text" @click="editingRule = null">取消</button>
+            <button class="btn text" @click="cancelEdit">取消</button>
             <button class="btn primary" @click="saveRule">保存规则</button>
           </div>
         </div>

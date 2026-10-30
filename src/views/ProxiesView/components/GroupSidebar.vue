@@ -158,6 +158,26 @@ function getGroupTypeLabel(tag: string, type: string): string {
   return type.toUpperCase();
 }
 
+/** 自定义分组类型标签：基于类型显示为“手动选择”、“自动优选”、“负载均衡”、“虚拟组” */
+function getCustomGroupBadge(group: ProxyGroup): { label: string; cls: string } {
+  const name = group.tag.replace(/^custom[:-]/, "");
+  const rule = proxyStore.customGroupRules.find((r) => r.name === name);
+  const gt = rule?.group_type;
+
+  if (gt === "virtual" || group.tag.startsWith("custom:")) {
+    return { label: "虚拟组", cls: "virtual" };
+  }
+
+  const rawType = (gt || group.type || "").toLowerCase();
+  if (rawType === "urltest") {
+    return { label: "自动优选", cls: "auto" };
+  }
+  if (rawType === "loadbalance" || rawType === "balance") {
+    return { label: "负载均衡", cls: "balance" };
+  }
+  return { label: "手动选择", cls: "proxy" };
+}
+
 /** 获取卡片底部显示的当前节点/状态文案 */
 function getGroupCurrentNodeText(group: ProxyGroup): string {
   if (group.tag === "balance") {
@@ -392,11 +412,10 @@ function regionName(code: string): string {
                   title="当前活跃出口链路成员"
                 ></span>
               </div>
-              <!-- 与地区分组复用同一徽章视觉，仅保留类型文案差异 -->
-              <span v-if="group.tag.startsWith('custom-')" class="group-type-badge region">
-                {{ group.type === 'urltest' ? '优选' : group.type === 'selector' ? '选择' : group.type }}
+              <!-- 自定义分组类型标签：手动选择、自动优选、负载均衡、虚拟组 -->
+              <span class="group-type-badge" :class="getCustomGroupBadge(group).cls">
+                {{ getCustomGroupBadge(group).label }}
               </span>
-              <span v-else class="group-type-badge region">本地</span>
             </div>
             <div class="group-footer-info">
               <span
@@ -735,6 +754,12 @@ function regionName(code: string): string {
   background: rgba(245, 158, 11, 0.1);
   color: var(--accent-orange);
   border-color: rgba(245, 158, 11, 0.3);
+}
+
+.group-type-badge.virtual {
+  background: rgba(168, 85, 247, 0.1);
+  color: #c084fc;
+  border-color: rgba(168, 85, 247, 0.3);
 }
 
 .group-footer-info {
