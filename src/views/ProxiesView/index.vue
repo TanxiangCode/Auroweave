@@ -256,14 +256,14 @@ function handleLocateActive() {
     toast.warning("当前节点不在展示列表中", "可能已被搜索或筛选条件排除，试试清除过滤");
     return;
   }
-  // NodeListPanel 内卡片带 data-node-tag 标记
+  // NodeListPanel 内卡片带 data-node-tag 标记（因插槽容器可能为 display:contents，必须滚动实际卡片元素）
   const el = document.querySelector<HTMLElement>(`[data-node-tag="${CSS.escape(tag)}"]`);
   if (!el) {
     toast.warning("未找到该节点元素", "可能已被过滤条件排除，试试清除搜索或筛选");
     return;
   }
-  el.scrollIntoView({ behavior: "smooth", block: "center" });
-  const card = el.querySelector<HTMLElement>(".node-card") ?? el;
+  const card = el.classList.contains("node-card") ? el : (el.querySelector<HTMLElement>(".node-card") ?? el);
+  card.scrollIntoView({ behavior: "smooth", block: "center" });
   card.classList.add("locate-flash");
   setTimeout(() => card.classList.remove("locate-flash"), 1200);
 }

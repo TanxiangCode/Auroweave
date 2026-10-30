@@ -134,7 +134,7 @@ const speedtestStore = useSpeedtestStore();
 /* Grid 网格布局 */
 .nodes-container.grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(275px, 1fr));
   gap: 10px;
   align-content: start;
 }

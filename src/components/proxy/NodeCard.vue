@@ -266,6 +266,7 @@ function getLatencyColor(ms?: number): string {
   cursor: pointer;
   transition: all var(--duration-fast) cubic-bezier(0.16, 1, 0.3, 1);
   user-select: none;
+  overflow: hidden;
 }
 
 .node-card:hover {
@@ -336,6 +337,33 @@ function getLatencyColor(ms?: number): string {
   justify-content: space-between;
   border-top: 1px solid var(--border-subtle);
   padding-top: 6px;
+  min-width: 0;
+  width: 100%;
+  gap: 6px;
+}
+
+.node-card.grid .metrics-left {
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+
+.node-card.grid .card-actions {
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.node-card.grid .card-action-btn {
+  width: 20px;
+  height: 20px;
+}
+
+.node-card.grid .speed-box {
+  max-width: 72px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* ==================== List 紧凑行布局形态 ==================== */

@@ -7,7 +7,7 @@ import BaseIcon from "@/components/common/BaseIcon.vue";
  * 第一行：分组标题 + 节点数（左） / 搜索框（右）
  * 第二行：排序/视图/筛选收纳为 3 个控件，主测速按钮置右，定位与刷新改图标按钮
  */
-import { ref } from "vue";
+import { ref, onMounted, onUnmounted } from "vue";
 import SvgIcon from "@/components/common/SvgIcon.vue";
 import type { NodeSortConfig } from "@/types";
 import { groupDisplayName } from "@/utils/region";
@@ -87,6 +87,23 @@ function onSortChange(event: Event) {
 function closeFilterMenu() {
   filterMenu.value?.removeAttribute("open");
 }
+
+function handleClickOutside(event: MouseEvent) {
+  if (filterMenu.value && filterMenu.value.hasAttribute("open")) {
+    const target = event.target as Node;
+    if (!filterMenu.value.contains(target)) {
+      filterMenu.value.removeAttribute("open");
+    }
+  }
+}
+
+onMounted(() => {
+  document.addEventListener("pointerdown", handleClickOutside);
+});
+
+onUnmounted(() => {
+  document.removeEventListener("pointerdown", handleClickOutside);
+});
 </script>
 
 <template>
