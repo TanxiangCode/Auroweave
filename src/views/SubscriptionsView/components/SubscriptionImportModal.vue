@@ -34,6 +34,7 @@ const subName = ref("");
 const subUrl = ref("");
 const clipboardText = ref("");
 const localFileName = ref("");
+const localFilePath = ref<string | undefined>(undefined);
 const localFileContent = ref("");
 /** 自动按地区分类并生成地区优选组——仅当次导入生效；打开弹窗时取设置页
  *  的默认值（auto_group_on_import），不回写设置、不影响既有分组结构 */
@@ -48,6 +49,7 @@ watch(
       subUrl.value = "";
       clipboardText.value = "";
       localFileName.value = "";
+      localFilePath.value = undefined;
       localFileContent.value = "";
       activeMode.value = "url";
       // 打开时取设置页的默认值（auto_group_on_import 仅是导入默认项）
@@ -80,6 +82,11 @@ function handleFileChange(event: Event) {
   if (!target.files || target.files.length === 0) return;
   const file = target.files[0];
   localFileName.value = file.name;
+  // 在支持的环境下尝试读取文件的绝对路径；若环境不暴露绝对路径则保持 undefined
+  const possiblePath = (file as any).path;
+  localFilePath.value =
+    typeof possiblePath === "string" && possiblePath.trim() ? possiblePath.trim() : undefined;
+
   if (!subName.value) {
     subName.value = file.name.replace(/\.[^/.]+$/, "");
   }
@@ -156,7 +163,7 @@ async function handleSubmit() {
         name,
         localFileContent.value.trim(),
         "local_file",
-        localFileName.value,
+        localFilePath.value,
         autoGroup.value
       );
       if (res.success) {

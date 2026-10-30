@@ -205,10 +205,26 @@ fn read_local_subscription_file(sub: &Subscription) -> Result<String, AppError> 
                 None
             }
         })
-        .ok_or_else(|| AppError::Subscription("本地文件订阅缺少文件路径".to_string()))?;
+        .ok_or_else(|| AppError::Subscription("本地文件订阅缺少关联的绝对文件路径，无法自动刷新。请重新导入该文件".to_string()))?;
 
-    fs::read_to_string(&path_str)
-        .map_err(|e| AppError::Io(format!("读取本地订阅文件 {:?} 失败: {}", path_str, e)))
+    let path = std::path::Path::new(&path_str);
+    // 安全校验：严禁使用相对路径在当前工作目录下相对查找，杜绝越权或读错无关同名文件
+    if !path.is_absolute() {
+        return Err(AppError::Subscription(format!(
+            "本地文件订阅缺少绝对路径（当前路径: {}），无法自动刷新。请重新选择文件导入",
+            path_str
+        )));
+    }
+
+    if !path.exists() {
+        return Err(AppError::Subscription(format!(
+            "本地订阅文件不存在或已被移动: {:?}",
+            path
+        )));
+    }
+
+    fs::read_to_string(path)
+        .map_err(|e| AppError::Io(format!("读取本地订阅文件 {:?} 失败: {}", path, e)))
 }
 
 /// 提取客户端构造。`no_proxy=true` 时显式禁用一切代理
@@ -1560,7 +1576,13 @@ pub async fn subscription_import_content(
         name: name.clone(),
         url: file_path
             .clone()
-            .unwrap_or_else(|| "clipboard://local".to_string()),
+            .unwrap_or_else(|| {
+                if source_type == "local_file" {
+                    "local://file".to_string()
+                } else {
+                    "clipboard://local".to_string()
+                }
+            }),
         format: format_str.clone(),
         source_type: source_type.clone(),
         local_file_path: file_path.clone(),
@@ -2050,5 +2072,35 @@ mod tests {
         let (display, original) = decode_raw_for_display(garbage, SubscriptionFormat::Base64Uri);
         assert_eq!(display, garbage);
         assert!(original.is_none());
+    }
+
+    /// 本地订阅刷新：必须拒绝相对路径，防止读错同名文件
+    #[test]
+    fn test_read_local_subscription_file_security() {
+        let mut sub = Subscription {
+            id: "test-sub".to_string(),
+            name: "本地文件".to_string(),
+            url: "local://file".to_string(),
+            format: "clash".to_string(),
+            source_type: "local_file".to_string(),
+            local_file_path: Some("relative_file.yaml".to_string()),
+            user_agent: None,
+            auto_update_interval_hours: None,
+            last_updated: None,
+            node_count: None,
+            is_active: false,
+            user_info: None,
+            filter_rule: None,
+            auto_group: false,
+        };
+
+        // 相对路径应当直接被安全拦截
+        let err = read_local_subscription_file(&sub).unwrap_err();
+        assert!(err.to_string().contains("缺少绝对路径"));
+
+        // 不存在的绝对路径应当提示不存在
+        sub.local_file_path = Some("/nonexistent/path/to/sub.yaml".to_string());
+        let err2 = read_local_subscription_file(&sub).unwrap_err();
+        assert!(err2.to_string().contains("不存在"));
     }
 }

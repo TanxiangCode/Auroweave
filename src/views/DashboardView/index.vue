@@ -46,11 +46,13 @@ useCoreStatus({ proxyActive, coreStarting, operating, recentToggleUntil });
 // === 首页出口与节点信息 ===
 
 // 当前工作节点（含负载均衡/自动组递归解析）
-const { workingNodeName } = storeToRefs(proxyStore);
+const { workingNodeName, workingNodeTag } = storeToRefs(proxyStore);
 
-// 当前节点延迟：测速 store 的 latencyMap（用户点过测延迟/批量测延迟后缓存）
+// 当前节点延迟：测速 store 的 latencyMap（优先用底层真实节点 tag 查询，兼顾直接节点）
 const currentNodeLatency = computed(
-  () => speedtestStore.latencyMap[workingNodeName.value] ?? undefined
+  () => (workingNodeTag.value ? speedtestStore.latencyMap[workingNodeTag.value] : undefined)
+    ?? speedtestStore.latencyMap[workingNodeName.value]
+    ?? undefined
 );
 
 // 出口 IP + 归属地 + 国旗（激活时探测一次，节点切换防抖重探）

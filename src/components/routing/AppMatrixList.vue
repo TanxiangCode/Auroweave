@@ -82,6 +82,12 @@
       </button>
     </div>
 
+    <!-- 规则语义说明 -->
+    <div class="semantic-hint-banner">
+      <BaseIcon name="Info" :size="13" />
+      <span>应用分流规则按进程名（process_name）生效，保存后将自动应用至该程序的所有前后台实例。</span>
+    </div>
+
     <!-- 进程列表区 -->
     <div class="matrix-body">
       <div v-if="loading && processes.length === 0" class="state-box glass-effect">
@@ -97,9 +103,9 @@
       <div v-else class="process-grid">
         <div
           v-for="item in filteredProcesses"
-          :key="item.proc.pid"
+          :key="item.processName"
           class="process-card glass-effect"
-          :class="{ 'has-custom-rule': Boolean(appRules[item.proc.name]) }"
+          :class="{ 'has-custom-rule': Boolean(appRules[item.processName]) }"
         >
           <!-- 左侧：应用图标与名称信息 -->
           <div class="card-left">
@@ -118,14 +124,20 @@
               />
             </div>
 
-
             <div class="app-details">
               <div class="name-row">
                 <span class="display-name">{{ item.appInfo.displayName }}</span>
-                <span class="raw-name" v-if="item.appInfo.displayName !== item.proc.name">
-                  ({{ item.proc.name }})
+                <span class="raw-name" v-if="item.appInfo.displayName !== item.processName">
+                  ({{ item.processName }})
                 </span>
-                <span class="pid-badge">PID {{ item.proc.pid }}</span>
+                <span
+                  v-if="item.instanceCount > 1"
+                  class="pid-badge instance-badge"
+                  :title="`共 ${item.instanceCount} 个运行实例 (PIDs: ${item.pids.slice(0, 10).join(', ')}${item.pids.length > 10 ? '...' : ''})`"
+                >
+                  {{ item.instanceCount }} 个实例
+                </span>
+                <span v-else class="pid-badge">PID {{ item.pids[0] }}</span>
               </div>
               <div class="path-row" :title="item.proc.exe_path">
                 {{ item.proc.exe_path || '系统常驻后台进程' }}
@@ -142,8 +154,8 @@
           <!-- 右侧：出站绑定器 -->
           <div class="card-right">
             <OutboundSelector
-              :model-value="appRules[item.proc.name]"
-              @change="val => handleRuleChange(item.proc.name, val)"
+              :model-value="appRules[item.processName]"
+              @change="val => handleRuleChange(item.processName, val)"
             />
           </div>
         </div>
@@ -166,9 +178,12 @@ import { useToast } from "@/composables/useToast";
 import { useSettingsStore } from "@/stores/settings.store";
 import OutboundSelector from "./OutboundSelector.vue";
 
-interface EnhancedProcess {
+interface GroupedAppProcess {
+  processName: string;
   proc: SystemProcessItem;
   appInfo: ParsedAppInfo;
+  pids: number[];
+  instanceCount: number;
 }
 
 const processes = ref<SystemProcessItem[]>([]);
@@ -187,16 +202,38 @@ const tunEnabled = computed(() => settingsStore.settings.tun_enabled);
 
 const customCount = computed(() => Object.keys(appRules.value).length);
 
-const enhancedList = computed<EnhancedProcess[]>(() => {
-  return processes.value.map((proc) => ({
-    proc,
-    appInfo: parseProcessInfo(proc.name, proc.exe_path),
-  }));
+/** 按应用进程名聚合进程，合并多实例避免界面刷屏，保持与 sing-box process_name 规则语义统一 */
+const enhancedList = computed<GroupedAppProcess[]>(() => {
+  const map = new Map<string, GroupedAppProcess>();
+
+  for (const proc of processes.value) {
+    const existing = map.get(proc.name);
+    if (existing) {
+      existing.pids.push(proc.pid);
+      existing.instanceCount++;
+      if (!existing.proc.icon_base64 && proc.icon_base64) {
+        existing.proc.icon_base64 = proc.icon_base64;
+      }
+      if (!existing.proc.exe_path && proc.exe_path) {
+        existing.proc.exe_path = proc.exe_path;
+      }
+    } else {
+      map.set(proc.name, {
+        processName: proc.name,
+        proc: { ...proc },
+        appInfo: parseProcessInfo(proc.name, proc.exe_path),
+        pids: [proc.pid],
+        instanceCount: 1,
+      });
+    }
+  }
+
+  return Array.from(map.values());
 });
 
-function isSystemDaemon(item: EnhancedProcess): boolean {
+function isSystemDaemon(item: GroupedAppProcess): boolean {
   // 若用户已经为该进程绑定了规则，始终保留展示
-  if (Boolean(appRules.value[item.proc.name])) {
+  if (Boolean(appRules.value[item.processName])) {
     return false;
   }
 
@@ -210,13 +247,13 @@ function isSystemDaemon(item: EnhancedProcess): boolean {
     p.startsWith("/system/") ||
     p.startsWith("/usr/libexec/") ||
     p.startsWith("/usr/sbin/") ||
-    p.includes("c:\windows\system32") ||
-    p.includes("c:\windows\syswow64")
+    p.includes("c:\\windows\\system32") ||
+    p.includes("c:\\windows\\syswow64")
   ) {
     return true;
   }
 
-  const name = item.proc.name.toLowerCase();
+  const name = item.processName.toLowerCase();
   if (
     name.endsWith("d") &&
     !item.appInfo.isKnownApp &&
@@ -238,7 +275,7 @@ const filteredProcesses = computed(() => {
 
   // 2. 仅看已配置规则
   if (filterCustomOnly.value) {
-    list = list.filter((item) => Boolean(appRules.value[item.proc.name]));
+    list = list.filter((item) => Boolean(appRules.value[item.processName]));
   }
 
   // 3. 分类过滤
@@ -252,8 +289,8 @@ const filteredProcesses = computed(() => {
     list = list.filter((item) => {
       return (
         item.appInfo.displayName.toLowerCase().includes(q) ||
-        item.proc.name.toLowerCase().includes(q) ||
-        item.proc.pid.toString().includes(q) ||
+        item.processName.toLowerCase().includes(q) ||
+        item.pids.some((pid) => pid.toString().includes(q)) ||
         item.proc.exe_path.toLowerCase().includes(q)
       );
     });
@@ -341,6 +378,20 @@ onMounted(() => {
 
 .mode-hint-banner strong {
   color: var(--status-warning);
+}
+
+.semantic-hint-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  background: color-mix(in srgb, var(--accent-cyan-vivid) 6%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent-cyan-vivid) 18%, transparent);
+  border-radius: 8px;
+  flex-shrink: 0;
 }
 
 .search-box {
@@ -579,6 +630,13 @@ onMounted(() => {
   border-radius: 4px;
   color: var(--text-tertiary);
   font-family: monospace;
+}
+
+.pid-badge.instance-badge {
+  background: color-mix(in srgb, var(--accent-cyan-vivid) 14%, transparent);
+  color: var(--accent-cyan-vivid);
+  font-weight: 500;
+  cursor: help;
 }
 
 .path-row {

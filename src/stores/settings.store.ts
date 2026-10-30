@@ -144,14 +144,17 @@ export const useSettingsStore = defineStore("settings", () => {
   }
 
   // 监听系统主题变化（仅在 theme = system 时生效）
+  // 必须使用 onCleanup 注册注销清理函数，避免切换主题时 matchMedia 监听器重复叠加泄漏
   watch(
     () => settings.value.theme,
-    (theme) => {
+    (theme, _oldTheme, onCleanup) => {
       if (theme === "system") {
         const mq = window.matchMedia("(prefers-color-scheme: dark)");
         const handler = () => applyTheme("system");
         mq.addEventListener("change", handler);
-        return () => mq.removeEventListener("change", handler);
+        onCleanup(() => {
+          mq.removeEventListener("change", handler);
+        });
       }
     },
     { immediate: true }

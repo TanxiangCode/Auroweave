@@ -111,17 +111,16 @@ export const useConnectionStore = defineStore("connection", () => {
     }
   }
 
+  // ---- 内核统计基准值（用于增量累加，避免速度累加漂移） ----
+  let lastCoreDownload = 0;
+  let lastCoreUpload = 0;
+
   // ---- WebSocket 订阅监听 ----
   subscribeTraffic((snapshot: TrafficSnapshot) => {
     ensureDailyReset();
 
     rawDownloadSpeed.value = snapshot.download_speed;
     rawUploadSpeed.value = snapshot.upload_speed;
-
-    // 累计数据内存累加，节流落盘（不再每秒写 localStorage）
-    totalDownload.value += snapshot.download_speed;
-    totalUpload.value += snapshot.upload_speed;
-    persistTotalsThrottled();
 
     // EMA 平滑算法 (α=0.15)
     smoothDownloadSpeed.value =
@@ -146,6 +145,38 @@ export const useConnectionStore = defineStore("connection", () => {
   subscribeConnections((payload) => {
     connections.value = payload.connections || [];
     activeConnectionCount.value = connections.value.length;
+
+    // 采用内核官方 downloadTotal/uploadTotal 增量累加，摆脱瞬时速度加和导致的累积漂移
+    if (typeof payload.downloadTotal === "number" && payload.downloadTotal > 0) {
+      if (lastCoreDownload === 0) {
+        lastCoreDownload = payload.downloadTotal;
+      } else if (payload.downloadTotal >= lastCoreDownload) {
+        const delta = payload.downloadTotal - lastCoreDownload;
+        totalDownload.value += delta;
+        lastCoreDownload = payload.downloadTotal;
+        persistTotalsThrottled();
+      } else {
+        // 内核重启或计数重置
+        totalDownload.value += payload.downloadTotal;
+        lastCoreDownload = payload.downloadTotal;
+        persistTotalsThrottled();
+      }
+    }
+
+    if (typeof payload.uploadTotal === "number" && payload.uploadTotal > 0) {
+      if (lastCoreUpload === 0) {
+        lastCoreUpload = payload.uploadTotal;
+      } else if (payload.uploadTotal >= lastCoreUpload) {
+        const delta = payload.uploadTotal - lastCoreUpload;
+        totalUpload.value += delta;
+        lastCoreUpload = payload.uploadTotal;
+        persistTotalsThrottled();
+      } else {
+        totalUpload.value += payload.uploadTotal;
+        lastCoreUpload = payload.uploadTotal;
+        persistTotalsThrottled();
+      }
+    }
   });
 
   // WebSocket 订阅已升级为常驻生命周期，解决页面切换后的流量漏记和图形凝固Bug

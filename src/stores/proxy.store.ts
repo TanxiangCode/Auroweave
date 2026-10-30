@@ -216,15 +216,15 @@ export const useProxyStore = defineStore("proxy", () => {
     groups.value.find((g) => g.type === "selector")
   );
 
-  /** 递归物理工作节点追溯计算属性，解决独立优选与自动组的显示盲区 */
-  const workingNodeName = computed(() => {
+  /** 递归解析当前链路末端的叶子节点 tag 与分组路径（公共解析函数，避免重复遍历） */
+  const resolvedWorkingNode = computed(() => {
     const mainGroup = groups.value.find((g) => g.tag === "proxy");
-    if (!mainGroup) return "直连";
+    if (!mainGroup) return { leafTag: "direct", path: [] as string[] };
 
     let currentTag = mainGroup.now;
-    if (!currentTag) return "直连";
+    if (!currentTag) return { leafTag: "direct", path: [] as string[] };
 
-    if (currentTag.toLowerCase() === "direct") return "直连";
+    if (currentTag.toLowerCase() === "direct") return { leafTag: "direct", path: [] as string[] };
 
     let depth = 0;
     const path: string[] = [];
@@ -240,6 +240,22 @@ export const useProxyStore = defineStore("proxy", () => {
       }
     }
 
+    return {
+      leafTag: currentTag || "",
+      path,
+    };
+  });
+
+  /** 最终物理工作节点的纯净 tag（用于测速 latencyMap 查询及底层接口交互） */
+  const workingNodeTag = computed(() => {
+    return resolvedWorkingNode.value.leafTag || "direct";
+  });
+
+  /** 递归物理工作节点追溯计算属性，解决独立优选与自动组的显示盲区（UI 友好格式） */
+  const workingNodeName = computed(() => {
+    const { leafTag, path } = resolvedWorkingNode.value;
+    if (leafTag === "direct" && path.length === 0) return "直连";
+
     if (path.length > 0) {
       // balance 为「节点聚合」组（selector）：聚合 auto + 各地区组 + 全部节点，
       // 文案与 GroupSidebar / utils/region 保持一致。
@@ -249,11 +265,11 @@ export const useProxyStore = defineStore("proxy", () => {
         ? "自动选择"
         : path[0];
       // 追溯到链路末端仍无节点名：说明该组尚未选出节点，如实显示"未知节点"
-      const leafName = currentTag ? currentTag : "未知节点";
+      const leafName = leafTag ? leafTag : "未知节点";
       return `${groupLabel} (${leafName})`;
     }
 
-    return currentTag;
+    return leafTag;
   });
 
   // ---- 动作 ----
@@ -575,6 +591,7 @@ export const useProxyStore = defineStore("proxy", () => {
     fetchPipelineStatus,
     activeGroup,
     workingNodeName,
+    workingNodeTag,
     recentGroups,
     customGroupRules,
     fetchGroups,

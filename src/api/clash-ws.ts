@@ -235,7 +235,11 @@ function getDynamicWsUrl(path: string, extraParams: Record<string, string> = {})
 // 单例管理
 // ------------------------------------------------------------
 type TrafficCallback = (data: TrafficSnapshot) => void;
-type ConnectionsCallback = (data: { connections: Connection[] }) => void;
+type ConnectionsCallback = (data: {
+  connections: Connection[];
+  downloadTotal?: number;
+  uploadTotal?: number;
+}) => void;
 type LogCallback = (line: string) => void;
 
 let trafficCallbacks: TrafficCallback[] = [];
@@ -392,7 +396,16 @@ export function subscribeConnections(cb: ConnectionsCallback): () => void {
         });
 
 
-        connectionsCallbacks.forEach((fn) => fn({ connections: normalizedConns }));
+        const downloadTotal = Number(data.downloadTotal || 0);
+        const uploadTotal = Number(data.uploadTotal || 0);
+
+        connectionsCallbacks.forEach((fn) =>
+          fn({
+            connections: normalizedConns,
+            downloadTotal,
+            uploadTotal,
+          })
+        );
       },
     });
     connectionsClient.connect();

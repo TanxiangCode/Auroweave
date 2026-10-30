@@ -25,7 +25,7 @@ export type ProxyProtocol =
   | "shadowsocks"
   | "hysteria2"
   | "tuic"
-  | "wireguard"
+  | "wireguard" // 注：sing-box 1.13+ 已迁移为 endpoint，保留类型兼容历史数据
   | "direct"
   | "block"
   | "dns"
