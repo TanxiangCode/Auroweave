@@ -1104,6 +1104,44 @@ pub fn canonical_remote_doh_server_value(addr: &str, detour_tag: Option<&str>) -
     obj
 }
 
+/// 判断倒数第二级是否属于常见的国家二级顶级域（如 com.cn, net.cn, co.uk, com.hk 等）
+fn is_multi_part_tld(second_last: &str, last: &str) -> bool {
+    let common_second = [
+        "com", "net", "org", "edu", "gov", "co", "ac", "ne", "or", "biz", "info", "mil",
+    ];
+    last.len() == 2 && common_second.contains(&second_last)
+}
+
+/// 提取域名的顶级可注册主域（Apex Domain），防止二级公共后缀（如 com.cn、co.uk）
+/// 被误作为主域名注入通配规则，导致巨量正常公网请求被误劫持
+pub fn extract_registrable_parent_suffix(domain: &str) -> Option<String> {
+    let domain = domain.trim().trim_end_matches('.');
+    let parts: Vec<&str> = domain.split('.').filter(|p| !p.is_empty()).collect();
+    let len = parts.len();
+    if len < 2 {
+        return None;
+    }
+
+    let last = parts[len - 1].to_ascii_lowercase();
+    let second_last = parts[len - 2].to_ascii_lowercase();
+
+    if is_multi_part_tld(&second_last, &last) {
+        if len >= 3 {
+            Some(format!(
+                "{}.{}.{}",
+                parts[len - 3].to_ascii_lowercase(),
+                second_last,
+                last
+            ))
+        } else {
+            // 如裸 "com.cn"，不能作为通配主域
+            None
+        }
+    } else {
+        Some(format!("{}.{}", second_last, last))
+    }
+}
+
 /// 构建 dns.rules 规则列表（公共函数，供 ConfigBuilder::build 与
 /// rebuild_config_from_settings 统一调用——两条生成路径共用同一实现防漂移）
 ///
@@ -1177,9 +1215,7 @@ pub fn build_dns_rules(
         // match_response 链能检查 DoH 应答）。
         let mut parent_suffixes: Vec<String> = Vec::new();
         for d in server_domains {
-            let parts: Vec<&str> = d.split('.').collect();
-            if parts.len() >= 2 {
-                let suffix = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+            if let Some(suffix) = extract_registrable_parent_suffix(d) {
                 if !parent_suffixes.contains(&suffix) {
                     parent_suffixes.push(suffix);
                 }
@@ -1395,6 +1431,42 @@ pub fn build_full_route_rules_filtered(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_extract_registrable_parent_suffix() {
+        // 普通两级域名
+        assert_eq!(
+            extract_registrable_parent_suffix("sub.example.com").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            extract_registrable_parent_suffix("example.com").as_deref(),
+            Some("example.com")
+        );
+
+        // 多级国家二级域名（如 com.cn, co.uk, com.hk）
+        assert_eq!(
+            extract_registrable_parent_suffix("node1.hk.example.com.cn").as_deref(),
+            Some("example.com.cn")
+        );
+        assert_eq!(
+            extract_registrable_parent_suffix("hk.node.co.uk").as_deref(),
+            Some("node.co.uk")
+        );
+        assert_eq!(
+            extract_registrable_parent_suffix("trojan.fast.com.hk").as_deref(),
+            Some("fast.com.hk")
+        );
+
+        // 纯二级公共后缀不应被提取为有效主域
+        assert_eq!(extract_registrable_parent_suffix("com.cn"), None);
+        assert_eq!(extract_registrable_parent_suffix("co.uk"), None);
+        assert_eq!(extract_registrable_parent_suffix("net.cn"), None);
+
+        // 单段或空
+        assert_eq!(extract_registrable_parent_suffix("localhost"), None);
+        assert_eq!(extract_registrable_parent_suffix(""), None);
+    }
 
     // ---- build_dns_rules（智能分流 v2 共享函数）四象限 ----
 

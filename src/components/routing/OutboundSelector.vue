@@ -54,7 +54,7 @@
               :class="{ active: modelValue === 'proxy' }"
               @click="selectOption('proxy')"
             >
-              <span class="opt-icon text-cyan"></span>
+              <span class="opt-icon text-cyan"><BaseIcon name="Compass" :size="14" /></span>
               <span class="opt-name">PROXY · 节点池代理加速</span>
               <span class="check-icon" v-if="modelValue === 'proxy'"><BaseIcon name="Check" :size="13" /></span>
             </div>
@@ -64,7 +64,7 @@
               :class="{ active: modelValue === 'block' }"
               @click="selectOption('block')"
             >
-              <span class="opt-icon text-red"></span>
+              <span class="opt-icon text-red"><BaseIcon name="Ban" :size="14" /></span>
               <span class="opt-name">BLOCK · 阻断联网访问</span>
               <span class="check-icon" v-if="modelValue === 'block'"><BaseIcon name="Check" :size="13" /></span>
             </div>
@@ -81,10 +81,10 @@
                 :class="{ active: modelValue === node.tag }"
                 @click="selectOption(node.tag)"
               >
-                <span class="opt-icon"></span>
+                <span class="opt-icon"><BaseIcon name="Globe" :size="14" /></span>
                 <span class="opt-name mono">{{ node.tag }}</span>
                 <span class="node-delay" v-if="node.latency?.latency && node.latency.latency > 0">{{ node.latency.latency }} ms</span>
-                <span class="check-icon" v-if="modelValue === node.tag"></span>
+                <span class="check-icon" v-if="modelValue === node.tag"><BaseIcon name="Check" :size="13" /></span>
               </div>
 
             </div>
@@ -147,12 +147,36 @@ const currentIcon = computed(() => {
 
 const MENU_WIDTH = 240;
 
+/** 模块级节点缓存与共享拉取 Promise，防止 AppMatrixList 等海量卡片挂载时瞬间产生几十上百次并发 IPC */
+let cachedNodesPromise: Promise<ProxyNode[]> | null = null;
+let lastFetchAt = 0;
+const CACHE_TTL_MS = 8000;
+
+async function fetchSharedProxyNodes(forceRefresh = false): Promise<ProxyNode[]> {
+  const now = Date.now();
+  if (!forceRefresh && cachedNodesPromise && (now - lastFetchAt < CACHE_TTL_MS)) {
+    return cachedNodesPromise;
+  }
+  lastFetchAt = now;
+  cachedNodesPromise = (async () => {
+    try {
+      const res = await getGroupNodes("proxy");
+      if (res.success && res.data) {
+        return res.data.filter((n) => n.tag !== "auto" && n.tag !== "balance" && n.tag !== "direct");
+      }
+    } catch {}
+    return [];
+  })();
+  return cachedNodesPromise;
+}
+
 /** 打开弹层：下一帧计算触发按钮位置（等 DOM 更新完成再量测） */
 async function toggleOpen() {
   if (isOpen.value) {
     isOpen.value = false;
     return;
   }
+  nodes.value = await fetchSharedProxyNodes();
   isOpen.value = true;
   await nextTick();
   updateMenuPosition();
@@ -207,12 +231,7 @@ onMounted(async () => {
   document.addEventListener("click", handleClickOutside);
   window.addEventListener("scroll", handleReposition, true);
   window.addEventListener("resize", handleReposition);
-  try {
-    const res = await getGroupNodes("proxy");
-    if (res.success && res.data) {
-      nodes.value = res.data.filter((n) => n.tag !== "auto" && n.tag !== "balance" && n.tag !== "direct");
-    }
-  } catch {}
+  nodes.value = await fetchSharedProxyNodes();
 });
 
 onUnmounted(() => {

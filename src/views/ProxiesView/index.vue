@@ -12,8 +12,8 @@ import { useSpeedtestStore } from "@/stores/speedtest.store";
 import { useUnlockStore } from "@/stores/unlock.store";
 import { useSettingsStore } from "@/stores/settings.store";
 import { useToast } from "@/composables/useToast";
+import { useConfirm } from "@/composables/useConfirm";
 import { applyRegionExclusions } from "@/api/ipc/subscription";
-import ConfirmDialog from "@/components/common/ConfirmDialog.vue";
 import SvgIcon from "@/components/common/SvgIcon.vue";
 import BatchTaskDock from "@/components/speedtest/BatchTaskDock.vue";
 
@@ -83,17 +83,18 @@ const {
 } = useRegionRules();
 
 // ==================== 地区分组手动删除 ====================
-/** 待删除的地区组 tag（确认弹窗用）；确认后写入排除列表并触发重建 */
-const pendingRegionDelete = ref<string>("");
+const confirm = useConfirm();
 
-function requestRegionDelete(tag: string) {
-  pendingRegionDelete.value = tag;
-}
-
-async function confirmRegionDelete() {
-  const tag = pendingRegionDelete.value;
-  pendingRegionDelete.value = "";
+async function requestRegionDelete(tag: string) {
   if (!tag) return;
+  const ok = await confirm.ask({
+    title: "删除地区分组",
+    message: `确定删除地区分组「${groupDisplayName(tag)}」吗？重建后该组不再生成，可在自定义区域管理中恢复。`,
+    confirmText: "删除",
+    level: "danger",
+  });
+  if (!ok) return;
+
   const cur = settingsStore.settings.region_group_exclusions ?? [];
   if (cur.includes(tag)) return;
   const res = await applyRegionExclusions([...cur, tag]);
@@ -454,17 +455,6 @@ onDeactivated(() => {
       :excluded-groups="settingsStore.settings.region_group_exclusions ?? []"
       @close="closeRegionModal"
       @restore-region="restoreRegionGroup"
-    />
-
-    <!-- 删除地区分组确认 -->
-    <ConfirmDialog
-      :visible="!!pendingRegionDelete"
-      title="删除地区分组"
-      :message="`确定删除地区分组「${groupDisplayName(pendingRegionDelete)}」吗？重建后该组不再生成，可在自定义区域管理中恢复。`"
-      confirm-text="删除"
-      level="danger"
-      @confirm="confirmRegionDelete"
-      @cancel="pendingRegionDelete = ''"
     />
   </div>
 </template>
