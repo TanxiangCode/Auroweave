@@ -289,33 +289,6 @@ export function setProxyActiveStatus(active: boolean) {
 export function subscribeTraffic(cb: TrafficCallback): () => void {
   trafficCallbacks.push(cb);
   if (!trafficClient) {
-    // 托盘推送节流：traffic 事件每秒一次，托盘刷新 3 秒一次足够
-    const TRAY_THROTTLE_MS = 3000;
-    let lastTrayPushAt = 0;
-    // 连续失败计数：托盘 IPC 连续失败 3 次后停推，避免每秒吞错刷日志
-    const TRAY_MAX_CONSECUTIVE_FAILURES = 3;
-    let trayFailures = 0;
-    let trayPushPending = false;
-
-    const pushToTray = (up: number, down: number, active: boolean) => {
-      const now = Date.now();
-      if (now - lastTrayPushAt < TRAY_THROTTLE_MS && !trayPushPending) return;
-      if (trayPushPending) return;
-      trayPushPending = true;
-      lastTrayPushAt = now;
-      invoke("tray_update_traffic", { up, down, active })
-        .then(() => {
-          // 成功即恢复推送资格
-          trayFailures = 0;
-        })
-        .catch(() => {
-          trayFailures++;
-        })
-        .finally(() => {
-          trayPushPending = false;
-        });
-    };
-
     trafficClient = new WsClient<any>({
       url: () => getDynamicWsUrl("/traffic"),
       onMessage: (raw) => {
@@ -328,15 +301,6 @@ export function subscribeTraffic(cb: TrafficCallback): () => void {
           active_connections: raw.active_connections ?? 0,
         };
         trafficCallbacks.forEach((fn) => fn(snapshot));
-
-        // 同步通知 Rust 系统托盘 / 菜单栏实时网速 (代理未激活时自动不显示)
-        // 连续失败达到上限后跳过推送，直到下一条有效流量数据到来时重置计数再重试
-        if (trayFailures < TRAY_MAX_CONSECUTIVE_FAILURES) {
-          pushToTray(snapshot.upload_speed, snapshot.download_speed, isProxyActive);
-        } else {
-          // 数据流仍在到达（说明 WS 已恢复），给推送重置计数的机会
-          trayFailures = 0;
-        }
       },
     });
     trafficClient.connect();

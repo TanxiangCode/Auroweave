@@ -9,10 +9,26 @@ use crate::commands::settings::settings_get_internal;
 
 pub const TRAY_ID: &str = "auroweave-tray";
 
-/// 托盘设置 TTL 缓存：避免每次流量刷新（最高频 2s/次）都重读 settings.json
+/// 托盘设置 TTL 缓存：避免每次流量刷新（最高频 1s/次）都重读 settings.json
 ///
 /// 结构: (show_tray_speed 是否显示, clash_api_port 端口, 缓存写入时刻)
 static TRAY_SETTINGS_CACHE: Mutex<Option<(bool, u16, std::time::Instant)>> = Mutex::new(None);
+
+/// 上一次状态栏渲染参数缓存，用于避免相同网速下的冗余重绘
+/// 结构: (up_bps, down_bps, is_active, show_tray_speed)
+static LAST_TRAY_RENDER_STATE: Mutex<Option<(u64, u64, bool, bool)>> = Mutex::new(None);
+
+/// 清除托盘设置缓存和渲染状态缓存（供配置保存后即时生效）
+pub fn invalidate_tray_settings_cache() {
+    let mut cache = TRAY_SETTINGS_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *cache = None;
+    let mut state = LAST_TRAY_RENDER_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *state = None;
+}
 
 /// TTL 缓存有效期：30 秒（设置变更最多延迟 30 秒反映到托盘，换来高频路径免读盘）
 const TRAY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
@@ -252,25 +268,47 @@ extern "C" {
     fn macos_set_tray_attributed_title(text: *const std::os::raw::c_char);
 }
 
-/// 状态栏双排标题中单个速率槽位的固定宽度：4 字符数值 + 1 字符单位。
-const TRAY_SPEED_SLOT_WIDTH: usize = 5;
+/// 状态栏双排标题中单行速率槽位宽度：5 字符数值 + 1 字符空格 + 1 字符单位 = 7 字符。
+#[cfg_attr(not(test), allow(dead_code))]
+const TRAY_SPEED_SLOT_WIDTH: usize = 7;
 
 /// 刷新托盘网速显示核心逻辑
 pub fn update_tray_speed_display(app_handle: &AppHandle, up_bps: u64, down_bps: u64, is_active: bool) {
-    // 使用 30s TTL 缓存读取（show_tray_speed, 端口），避免 1~2s 高频读盘
+    // 使用 TTL 缓存读取（show_tray_speed, 端口），避免高频读盘
     let (show_tray_speed, _) = tray_settings_cached(app_handle);
+
+    // 状态去重：若速率数值、激活状态和显示配置均未改变，直接跳过，零开销消灭冗余重绘
+    {
+        let mut last_state = LAST_TRAY_RENDER_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((l_up, l_down, l_active, l_show)) = *last_state {
+            if l_up == up_bps && l_down == down_bps && l_active == is_active && l_show == show_tray_speed {
+                return;
+            }
+        }
+        *last_state = Some((up_bps, down_bps, is_active, show_tray_speed));
+    }
+
     if let Some(tray) = app_handle.tray_by_id(TRAY_ID) {
         if show_tray_speed && is_active {
+            let title_text = format_status_bar_speed(up_bps, down_bps);
+
             #[cfg(target_os = "macos")]
             {
-                // 双排固定槽位：第一行上行、第二行下行。每行等宽且总高度固定，
-                // 既节省菜单栏水平空间，也避免单位/位数变化造成宽度抖动。
-                let title_text = format_status_bar_speed(up_bps, down_bps);
-                let _ = tray.set_title(Some(&title_text));
+                // macOS 下禁止调用 tray.set_title(...)！
+                // Tauri 底层实现会先调用系统 [button setTitle:...] 用 14pt 默认大字体撑大按钮，
+                // 接着异步富文本又将其缩回，引发剧烈闪烁和图标跳动。
+                // 此处完全由原生 macos_set_tray_attributed_title 原子维护 NSAttributedString 并锁定定宽。
                 let c_text = std::ffi::CString::new(title_text).unwrap_or_default();
                 unsafe {
                     macos_set_tray_attributed_title(c_text.as_ptr());
                 }
+            }
+
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = tray.set_title(Some(&title_text));
             }
 
             let tooltip_text = format!(
@@ -282,12 +320,15 @@ pub fn update_tray_speed_display(app_handle: &AppHandle, up_bps: u64, down_bps: 
         } else {
             #[cfg(target_os = "macos")]
             {
-                // tray-icon 的 set_title(None) 不会主动清空 macOS 标题，
-                // 交给原生渲染函数同时清除普通标题和富文本标题。
+                // 清除原生富文本标题并恢复状态栏正方形单图标宽度
                 let c_empty = std::ffi::CString::new("").unwrap_or_default();
                 unsafe {
                     macos_set_tray_attributed_title(c_empty.as_ptr());
                 }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = tray.set_title(None);
             }
             let _ = tray.set_tooltip(Some("Auroweave - 下一代极简跨平台代理客户端"));
         }
@@ -296,8 +337,8 @@ pub fn update_tray_speed_display(app_handle: &AppHandle, up_bps: u64, down_bps: 
 
 /// 格式化 macOS 状态栏双排标题。
 ///
-/// 上行在第一行、下行在第二行；两行使用相同宽度的槽位。单位缩写为 B/K/M/G/T/P/E，
-/// 完整单位只在 tooltip 中展示。标题宽度和高度均固定，单位或位数切换不会抖动。
+/// 上行在第一行、下行在第二行；每行固定 9 字符：箭头(1) + 空格(1) + 数值(5) + 空格(1) + 单位(1)。
+/// 在 SF Mono 等宽字体下，箭头、数值和单位绝对垂直对齐，排版严密稳定，绝不随数值变化位移。
 fn format_status_bar_speed(up_bps: u64, down_bps: u64) -> String {
     format!(
         "↑ {}\n↓ {}",
@@ -306,7 +347,8 @@ fn format_status_bar_speed(up_bps: u64, down_bps: u64) -> String {
     )
 }
 
-/// 将速率格式化为固定 5 字符的状态栏槽位，例如 `  1.0K`、` 512B`、`12.3M`。
+/// 将速率格式化为固定 7 字符的状态栏槽位：`{number:>5} {unit:<1}`
+/// 例如：`    0 B`、`  512 B`、`  1.5 K`、`  100 K`、` 12.3 M`。
 fn format_speed_slot(bytes_per_sec: u64) -> String {
     let mut value = bytes_per_sec as f64;
     let mut unit = "B";
@@ -318,15 +360,18 @@ fn format_speed_slot(bytes_per_sec: u64) -> String {
         unit = next_unit;
     }
 
-    // 100 以下保留一位小数，100 及以上使用整数；先按显示精度舍入，避免
-    // 99.99 被格式化成六字符的 "100.0M"。B 级速率始终使用整数。
-    let rounded_tenths = (value * 10.0).round() / 10.0;
-    let number = if unit != "B" && rounded_tenths > 0.0 && rounded_tenths < 100.0 {
-        format!("{rounded_tenths:.1}")
+    if unit == "B" {
+        format!("{:>5} B", bytes_per_sec)
     } else {
-        format!("{value:.0}")
-    };
-    format!("{number:>width$}{unit}", width = TRAY_SPEED_SLOT_WIDTH - 1)
+        // 100 以下保留一位小数，100 及以上使用整数；先按显示精度舍入，避免 99.99 溢出。
+        let rounded_tenths = (value * 10.0).round() / 10.0;
+        let number = if rounded_tenths < 100.0 {
+            format!("{rounded_tenths:.1}")
+        } else {
+            format!("{value:.0}")
+        };
+        format!("{number:>5} {unit}")
+    }
 }
 
 /// Tooltip 使用的完整紧凑网速格式（带空格和 `/s`）。
@@ -374,8 +419,7 @@ fn start_tray_traffic_ticker(app_handle: AppHandle) {
             // 连接长连接 stream
             if let Ok(mut resp) = client.get(&url).send().await {
                 let mut buffer = String::new();
-                // 节流：流每秒推一拍，NSStatusItem 每秒 set_title 有主线程成本
-                // （前端 IPC 路为 3s 节流；此处对齐 3s，双路节奏一致且降 2/3 更新量）
+                // 1秒节流：与内核 traffic 流节奏自然同步，配合状态去重实现 0 闪烁低负载刷新
                 let mut last_update = std::time::Instant::now() - std::time::Duration::from_secs(10);
                 while let Ok(Some(chunk)) = resp.chunk().await {
                     if let Ok(text) = std::str::from_utf8(&chunk) {
@@ -391,7 +435,7 @@ fn start_tray_traffic_ticker(app_handle: AppHandle) {
                                     down: u64,
                                 }
                                 if let Ok(traffic) = serde_json::from_str::<TrafficItem>(&line) {
-                                    if last_update.elapsed() >= std::time::Duration::from_secs(3) {
+                                    if last_update.elapsed() >= std::time::Duration::from_millis(1000) {
                                         last_update = std::time::Instant::now();
                                         update_tray_speed_display(&app_handle, traffic.up, traffic.down, true);
                                     }
@@ -411,17 +455,19 @@ fn start_tray_traffic_ticker(app_handle: AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_speed_compact, format_speed_slot, format_status_bar_speed};
+    use super::{
+        format_speed_compact, format_speed_slot, format_status_bar_speed, TRAY_SPEED_SLOT_WIDTH,
+    };
 
     #[test]
     fn status_bar_speed_uses_fixed_direction_order() {
         assert_eq!(
             format_status_bar_speed(512, 1536),
-            "↑  512B\n↓  1.5K"
+            "↑   512 B\n↓   1.5 K"
         );
         assert_eq!(
             format_status_bar_speed(0, 12 * 1024 * 1024),
-            "↑    0B\n↓ 12.0M"
+            "↑     0 B\n↓  12.0 M"
         );
     }
 
@@ -441,18 +487,18 @@ mod tests {
         for bytes_per_sec in samples {
             assert_eq!(
                 format_speed_slot(bytes_per_sec).chars().count(),
-                5,
+                TRAY_SPEED_SLOT_WIDTH,
                 "unexpected slot width for {bytes_per_sec}"
             );
         }
 
-        assert_eq!(format_speed_slot(0), "   0B");
-        assert_eq!(format_speed_slot(1536), " 1.5K");
-        assert_eq!(format_speed_slot(5 * 1024 * 1024), " 5.0M");
-        assert_eq!(format_speed_slot(102_390), " 100K");
-        assert_eq!(format_speed_slot(100 * 1024), " 100K");
-        assert_eq!(format_speed_slot(3 * 1024 * 1024 * 1024), " 3.0G");
-        assert_eq!(format_speed_slot(u64::MAX), "16.0E");
+        assert_eq!(format_speed_slot(0), "    0 B");
+        assert_eq!(format_speed_slot(1536), "  1.5 K");
+        assert_eq!(format_speed_slot(5 * 1024 * 1024), "  5.0 M");
+        assert_eq!(format_speed_slot(102_390), "  100 K");
+        assert_eq!(format_speed_slot(100 * 1024), "  100 K");
+        assert_eq!(format_speed_slot(3 * 1024 * 1024 * 1024), "  3.0 G");
+        assert_eq!(format_speed_slot(u64::MAX), " 16.0 E");
     }
 
     #[test]

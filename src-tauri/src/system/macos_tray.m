@@ -26,38 +26,54 @@ static NSButton *find_auroweave_tray_button(NSView *view) {
     return nil;
 }
 
+/// 上一次渲染的状态栏标题缓存，用于消除重复渲染导致的视图闪烁
+static NSString *s_last_rendered_title = nil;
+
 /// 设置 macOS 状态栏网速为双排定宽布局。
 ///
-/// 上、下行各自使用固定宽度槽位，并以 7.5pt 系统等宽字体和 8pt 固定行高呈现。
-/// 总高度 16pt，可与 18pt 托盘图标一起稳定地垂直居中，不依赖负基线偏移。
+/// 布局与防抖策略：
+/// 1. 内容去重防抖：若新文本与上次完全相同，直接跳过，零开销避免重排。
+/// 2. 状态栏总宽度锁定：通过宿主 NSStatusItem.length 严格锁定为固定宽度 (76.0pt)，
+///    无论网速数值由 0 变至 100M，在状态栏所占宽度分毫不差，彻底解决速度变化挤压左侧其他图标的问题。
+/// 3. 当网速关闭或代理停用时，将 NSStatusItem.length 恢复为 NSSquareStatusItemLength，仅保留标准图标。
+/// 4. 采用 8.0pt 等宽字体搭配 9.0pt 行高，上下行垂直对齐且自然居中，彻底消除闪烁。
 void macos_set_tray_attributed_title(const char *text) {
-    // dispatch 会复制 Block 并保留 Objective-C 对象；使用 alloc/init 避免
-    // 跨线程调用时把自动释放对象交给无 pool 的 Rust 工作线程。
-    NSString *title = text && strlen(text) > 0
+    NSString *title = (text && strlen(text) > 0)
         ? [[NSString alloc] initWithUTF8String:text]
-        : @"";
+        : nil;
 
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
+            NSString *effectiveTitle = title ? title : @"";
+
+            // 1. 文本内容去重：若和上次完全相同，立即返回，消灭不必要的重绘
+            if (s_last_rendered_title && [s_last_rendered_title isEqualToString:effectiveTitle]) {
+                [title release];
+                return;
+            }
+            [s_last_rendered_title release];
+            s_last_rendered_title = [effectiveTitle copy];
+
+            BOOL hasText = ([effectiveTitle length] > 0);
             NSAttributedString *attributedTitle = nil;
-            if ([title length] > 0) {
+            if (hasText) {
                 NSMutableParagraphStyle *paragraphStyle =
                     [[[NSMutableParagraphStyle alloc] init] autorelease];
                 paragraphStyle.alignment = NSTextAlignmentLeft;
-                paragraphStyle.minimumLineHeight = 8.0;
-                paragraphStyle.maximumLineHeight = 8.0;
+                paragraphStyle.minimumLineHeight = 9.0;
+                paragraphStyle.maximumLineHeight = 9.0;
                 paragraphStyle.lineBreakMode = NSLineBreakByClipping;
                 paragraphStyle.lineSpacing = 0.0;
                 paragraphStyle.paragraphSpacing = 0.0;
                 paragraphStyle.hyphenationFactor = 0.0;
 
                 NSDictionary *attributes = @{
-                    NSFontAttributeName: [NSFont monospacedSystemFontOfSize:7.5
-                                                                    weight:NSFontWeightRegular],
+                    NSFontAttributeName: [NSFont monospacedSystemFontOfSize:8.0
+                                                                    weight:NSFontWeightMedium],
                     NSParagraphStyleAttributeName: paragraphStyle,
-                    NSKernAttributeName: @0.0,
+                    NSForegroundColorAttributeName: [NSColor labelColor],
                 };
-                attributedTitle = [[[NSAttributedString alloc] initWithString:title
+                attributedTitle = [[[NSAttributedString alloc] initWithString:effectiveTitle
                                                                    attributes:attributes] autorelease];
             }
 
@@ -66,11 +82,37 @@ void macos_set_tray_attributed_title(const char *text) {
                 NSButton *button = find_auroweave_tray_button(window.contentView);
                 if (!button) continue;
 
-                // Tauri 在 title=None 时不会主动清空 NSButton，这里显式清空普通标题，
-                // 防止旧文本在富文本样式变化或系统回退时重新出现。
-                [button setTitle:@""];
-                [button setAttributedTitle:attributedTitle];
+                // 获取宿主 NSStatusItem 并锁定宽度，彻底防止网速变化时推挤左侧其他菜单栏图标
+                NSStatusItem *statusItem = nil;
+                @try {
+                    if ([button respondsToSelector:@selector(statusItem)]) {
+                        statusItem = [button performSelector:@selector(statusItem)];
+                    } else {
+                        statusItem = [button valueForKey:@"statusItem"];
+                    }
+                } @catch (NSException *e) {
+                    statusItem = nil;
+                }
+
+                if (hasText) {
+                    if (statusItem) {
+                        // 锁定状态栏总宽度（固定 76.0pt，容纳 18pt 图标 + 边距 + 44.5pt 等宽文字）
+                        // 宽度严格恒定，无论网速如何变动，其左侧所有图标绝对纹丝不动
+                        statusItem.length = 76.0;
+                    }
+                    [button setTitle:@""];
+                    [button setAttributedTitle:attributedTitle];
+                } else {
+                    if (statusItem) {
+                        // 无文本时恢复标准单图标正方形宽度
+                        statusItem.length = NSSquareStatusItemLength;
+                    }
+                    [button setTitle:@""];
+                    [button setAttributedTitle:[[[NSAttributedString alloc] initWithString:@""] autorelease]];
+                }
             }
+
+            [title release];
         }
     });
 }

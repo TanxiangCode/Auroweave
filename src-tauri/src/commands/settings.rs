@@ -1413,6 +1413,12 @@ pub async fn settings_save(
         }
     }
 
+    // 同步刷新托盘状态缓存：保证托盘设置变更（如网速开关）即时生效
+    crate::system::tray::invalidate_tray_settings_cache();
+    if old_settings.show_tray_speed != new_settings.show_tray_speed {
+        crate::system::tray::update_tray_speed_display(&app_handle, 0, 0, false);
+    }
+
     ApiResponse::ok(())
 }
 
