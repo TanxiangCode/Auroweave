@@ -227,14 +227,39 @@ fn read_local_subscription_file(sub: &Subscription) -> Result<String, AppError> 
         .map_err(|e| AppError::Io(format!("读取本地订阅文件 {:?} 失败: {}", path, e)))
 }
 
-/// 提取客户端构造。`no_proxy=true` 时显式禁用一切代理
-/// （含 http_proxy 环境变量与 macOS 系统代理设置）。
+/// 读取当前配置中的 mixed_port（若内核未配置则默认 8890）
+fn get_configured_mixed_port() -> u16 {
+    let config_path = crate::get_config_dir().join("config.json");
+    if let Ok(content) = fs::read_to_string(&config_path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+            if let Some(inbounds) = val.get("inbounds").and_then(|i| i.as_array()) {
+                for ib in inbounds {
+                    if ib.get("type").and_then(|t| t.as_str()) == Some("mixed") {
+                        if let Some(p) = ib.get("listen_port").and_then(|p| p.as_u64()) {
+                            return p as u16;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    8890
+}
+
+/// 提取客户端构造。
+/// - `no_proxy=true`：显式禁用一切代理（含 http_proxy 环境变量与系统代理），直连目标。
+/// - `no_proxy=false`：若内核正在运行，显式将本地 mixed 代理注入 reqwest，确保在 TUN 模式下流量确实经由当前代理节点抓取。
 fn build_fetch_client(ua: &str, no_proxy: bool) -> Result<reqwest::Client, reqwest::Error> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .user_agent(ua);
     if no_proxy {
         builder = builder.no_proxy();
+    } else {
+        let mixed_port = get_configured_mixed_port();
+        if let Ok(proxy) = reqwest::Proxy::all(format!("http://127.0.0.1:{}", mixed_port)) {
+            builder = builder.proxy(proxy);
+        }
     }
     builder.build()
 }
@@ -372,7 +397,13 @@ async fn fetch_and_parse(
                 let direct = build_fetch_client(ua, true)
                     .map_err(|e2| AppError::Network(format!("创建网络客户端失败: {}", e2)))?;
                 match direct.get(url).send().await {
-                    Ok(r) => r,
+                    Ok(r) => {
+                        log::info!(
+                            "[subscription] 经代理抓取失败，回退直连重试成功: {}",
+                            sanitize_subscription_url(url)
+                        );
+                        r
+                    }
                     Err(e2) => {
                         let chain2 = error_chain(&e2);
                         log::error!(

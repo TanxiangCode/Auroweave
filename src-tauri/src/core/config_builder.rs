@@ -1335,7 +1335,7 @@ pub fn build_full_route_rules_filtered(
     let app_rules = crate::commands::routing::load_app_rules_internal();
     let mut app_rules: Vec<_> = app_rules.into_iter().collect();
     app_rules.sort_by(|a, b| a.0.cmp(&b.0));
-    for (proc_name, outbound) in app_rules {
+    for (proc_name, outbound) in &app_rules {
         let outbound = outbound.trim();
         if proc_name.trim().is_empty()
             || outbound.is_empty()
@@ -1348,6 +1348,34 @@ pub fn build_full_route_rules_filtered(
             "process_name": [proc_name],
             "outbound": outbound
         }));
+    }
+
+    // 1.1 注入应用自身进程直连保护规则（若用户未在 App-Matrix 中显式覆盖）：
+    // Auroweave 自身发出的普通出站请求（如订阅拉取回退直连、连通性直连基线检测、应用更新检测等）
+    // 在 TUN 模式下应直接走物理直连，避免被 TUN 截获并送入可能已失效的 proxy 出站导致死锁
+    if has_tag("direct") {
+        let mut self_proc_names = vec![
+            "Auroweave".to_string(),
+            "auroweave".to_string(),
+            "Auroweave.exe".to_string(),
+            "auroweave.exe".to_string(),
+        ];
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(name) = exe_path.file_name().and_then(|n| n.to_str()) {
+                if !self_proc_names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                    self_proc_names.push(name.to_string());
+                }
+            }
+        }
+        let user_configured = app_rules.iter().any(|(p, _)| {
+            self_proc_names.iter().any(|n| n.eq_ignore_ascii_case(p))
+        });
+        if !user_configured {
+            rules.push(json!({
+                "process_name": self_proc_names,
+                "outbound": "direct"
+            }));
+        }
     }
 
     // 2. 注入自定义分流规则 (先处理域名规则，IP规则暂存后续注入)
