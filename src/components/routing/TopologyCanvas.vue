@@ -9,16 +9,26 @@
       </div>
 
       <div class="toolbar-actions">
-        <button class="btn-tool" @click="zoomIn" title="放大画布"></button>
-        <button class="btn-tool" @click="zoomOut" title="缩小画布">-</button>
-        <button class="btn-tool" @click="resetView" title="重置居中视角">居中</button>
+        <button class="btn-tool" @click="zoomIn" title="放大画布 (支持滚轮缩放)">
+          <BaseIcon name="ZoomIn" :size="13" />
+          <span>放大</span>
+        </button>
+        <button class="btn-tool" @click="zoomOut" title="缩小画布 (支持滚轮缩放)">
+          <BaseIcon name="ZoomOut" :size="13" />
+          <span>缩小</span>
+        </button>
+        <button class="btn-tool" @click="resetView" title="重置居中视角">
+          <BaseIcon name="Focus" :size="13" />
+          <span>居中</span>
+        </button>
         <button
           class="btn-tool"
           :class="{ active: enableParticles }"
           @click="enableParticles = !enableParticles"
           title="开启/关闭极光粒子流光动效"
         >
-           流光
+          <BaseIcon name="Sparkles" :size="13" />
+          <span>流光</span>
         </button>
       </div>
     </div>
@@ -265,7 +275,7 @@
 
 <script setup lang="ts">
 import BaseIcon from "@/components/common/BaseIcon.vue";
-import { ref, computed, onMounted } from "vue";
+import { ref, computed, onMounted, onActivated } from "vue";
 import { getAppRules, getCustomRules } from "@/api/ipc/routing";
 import { getProxyGroups } from "@/api/ipc/proxy";
 
@@ -396,7 +406,7 @@ function endPan() {
   isDragging.value = false;
 }
 
-onMounted(async () => {
+async function fetchData() {
   const [appRes, customRes, groupsRes] = await Promise.all([
     getAppRules(),
     getCustomRules(),
@@ -417,6 +427,14 @@ onMounted(async () => {
       currentProxyNodeName.value = proxyGroup.proxies[0];
     }
   }
+}
+
+onMounted(() => {
+  fetchData();
+});
+
+onActivated(() => {
+  fetchData();
 });
 
 </script>
@@ -485,6 +503,9 @@ onMounted(async () => {
 }
 
 .btn-tool {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   padding: 4px 8px;
   background: var(--surface-raised);
   border: 1px solid var(--border-normal);

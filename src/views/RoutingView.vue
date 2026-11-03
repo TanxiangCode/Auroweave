@@ -6,7 +6,7 @@ import BaseIcon from "@/components/common/BaseIcon.vue";
  *
  * 职责：应用级进程分流 (App-Matrix)、自定义域名/IP 规则分流、交互式拓扑画布 (Topology Canvas)
  */
-import { ref, onMounted } from "vue";
+import { ref, onMounted, onActivated } from "vue";
 import AppMatrixList from "@/components/routing/AppMatrixList.vue";
 import CustomRulesList from "@/components/routing/CustomRulesList.vue";
 import TopologyCanvas from "@/components/routing/TopologyCanvas.vue";
@@ -31,6 +31,10 @@ async function refreshStats() {
 }
 
 onMounted(() => {
+  refreshStats();
+});
+
+onActivated(() => {
   refreshStats();
 });
 </script>

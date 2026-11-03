@@ -166,7 +166,7 @@
 
 <script setup lang="ts">
 import BaseIcon from "@/components/common/BaseIcon.vue";
-import { ref, computed, onMounted } from "vue";
+import { ref, computed, onMounted, onActivated } from "vue";
 import {
   getSystemProcesses,
   getAppRules,
@@ -338,6 +338,10 @@ async function handleRuleChange(processName: string, outboundTag: string) {
 }
 
 onMounted(() => {
+  fetchData();
+});
+
+onActivated(() => {
   fetchData();
 });
 </script>

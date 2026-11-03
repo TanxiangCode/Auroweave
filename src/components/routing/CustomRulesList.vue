@@ -235,7 +235,7 @@
 
 <script setup lang="ts">
 import BaseIcon from "@/components/common/BaseIcon.vue";
-import { ref, computed, onMounted } from "vue";
+import { ref, computed, onMounted, onActivated } from "vue";
 import {
   getCustomRules,
   addCustomRule,
@@ -416,6 +416,10 @@ async function handleDeleteRule(id: string) {
 }
 
 onMounted(() => {
+  fetchData();
+});
+
+onActivated(() => {
   fetchData();
 });
 </script>
