@@ -45,6 +45,7 @@ pub fn core_get_clash_secret() -> ApiResponse<String> {
     ApiResponse::ok(get_clash_api_secret().to_string())
 }
 
+#[derive(Clone)]
 pub struct ClashApiClient {
     client: Client,
     /// 显式指定的 base URL（测试注入受控内核实例时使用）。
@@ -440,6 +441,87 @@ impl ClashApiClient {
         }
 
         Ok(())
+    }
+
+    /// 获取当前所有活跃连接
+    pub async fn get_connections(&self) -> Result<serde_json::Value, AppError> {
+        let url = format!("{}/connections", self.base_url());
+        let resp = self.client.get(&url).send().await
+            .map_err(|e| AppError::Network(format!("获取连接列表失败: {}", e)))?;
+
+        if !resp.status().is_success() {
+            return Err(AppError::Network(format!("获取连接列表返回错误状态: {}", resp.status())));
+        }
+
+        let body: serde_json::Value = resp.json().await
+            .map_err(|e| AppError::Network(format!("解析连接列表失败: {}", e)))?;
+
+        Ok(body)
+    }
+
+    /// 仅切断经过代理节点的活跃连接（保留直连）
+    pub async fn close_proxied_connections(&self) -> Result<usize, AppError> {
+        let data = match self.get_connections().await {
+            Ok(d) => d,
+            Err(e) => {
+                log::warn!("[clash_api] 获取连接列表失败，跳过切断连接: {}", e);
+                return Ok(0);
+            }
+        };
+
+        let empty_vec = Vec::new();
+        let connections = data
+            .get("connections")
+            .and_then(|c| c.as_array())
+            .unwrap_or(&empty_vec);
+
+        let mut to_close = Vec::new();
+
+        for conn in connections {
+            let id = match conn.get("id").and_then(|id| id.as_str()) {
+                Some(id) => id,
+                None => continue,
+            };
+
+            // 判断是否是直连连接：
+            // sing-box 在 clash API 的 chains 字段记录连接经过的 outbound 标签链，例如 ["direct"]。
+            // 若 chains 仅包含 "direct" 或 "dns-out"，或 chains 为空且 rule 明确为 direct，则为直连；
+            // 否则（经过 proxy 或具体代理节点）为代理连接，需要打断。
+            let chains: Vec<&str> = conn
+                .get("chains")
+                .and_then(|c| c.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+
+            let is_pure_direct = if chains.is_empty() {
+                let rule = conn.get("rule").and_then(|r| r.as_str()).unwrap_or("");
+                rule.to_lowercase().contains("direct")
+            } else {
+                chains.iter().all(|tag| tag.eq_ignore_ascii_case("direct") || tag.eq_ignore_ascii_case("dns-out"))
+            };
+
+            if !is_pure_direct {
+                to_close.push(id.to_string());
+            }
+        }
+
+        let count = to_close.len();
+        if count == 0 {
+            return Ok(0);
+        }
+
+        log::info!("[clash_api] 切换节点: 正在切断 {} 条经过代理的旧连接（保留直连）", count);
+
+        let mut set = tokio::task::JoinSet::new();
+        for id in to_close {
+            let client = self.clone();
+            set.spawn(async move {
+                let _ = client.close_connection(&id).await;
+            });
+        }
+        while set.join_next().await.is_some() {}
+
+        Ok(count)
     }
 }
 

@@ -92,6 +92,11 @@ export async function closeAllConnections(): Promise<ApiResponse<void>> {
   return invokeWithTimeout<ApiResponse<void>>("proxy_close_all_connections");
 }
 
+/** 仅切断经过代理节点的活跃连接（保留 direct 直连） */
+export async function closeProxiedConnections(): Promise<ApiResponse<number>> {
+  return invokeWithTimeout<ApiResponse<number>>("proxy_close_proxied_connections");
+}
+
 /**
  * 获取当前使用的 sing-box 版本号
  *

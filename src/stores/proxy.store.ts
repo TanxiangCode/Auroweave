@@ -5,7 +5,7 @@
 import { defineStore } from "pinia";
 import { ref, computed } from "vue";
 import type { ApiResponse, ProxyGroup, ProxyNode, CustomGroupRule } from "@/types";
-import { getProxyGroups, getGroupNodes, selectGroupNode, setProxyMode, getProxyMode, updateGroupConfig as updateGroupConfigApi, getPipelineStatus, closeAllConnections } from "@/api/ipc/proxy";
+import { getProxyGroups, getGroupNodes, selectGroupNode, setProxyMode, getProxyMode, updateGroupConfig as updateGroupConfigApi, getPipelineStatus, closeProxiedConnections } from "@/api/ipc/proxy";
 import type { PipelineStatus } from "@/api/ipc/proxy";
 import { RECENT_GROUPS_MAX } from "@/constants";
 import { useToast } from "@/composables/useToast";
@@ -507,9 +507,9 @@ export const useProxyStore = defineStore("proxy", () => {
       // 记录使用频次
       recordGroupUsage(groupTag);
 
-      // 根据设置决定是否切断旧连接（默认开，避免浏览器复用旧长连接挂起等待导致卡顿）
+      // 根据设置决定是否切断旧连接（默认开，仅切断经过代理节点的旧长连接，保留直连连接）
       if (settingsStore.settings.close_connections_on_switch !== false) {
-        closeAllConnections().catch(() => {});
+        closeProxiedConnections().catch(() => {});
       }
 
       // 异步从后端重新拉取节点，以同步真实的 is_active 状态

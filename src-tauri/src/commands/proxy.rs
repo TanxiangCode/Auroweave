@@ -488,6 +488,16 @@ pub async fn proxy_close_all_connections() -> ApiResponse<()> {
     }
 }
 
+/// 仅切断经过代理节点的活跃连接（保留直连）
+#[tauri::command]
+pub async fn proxy_close_proxied_connections() -> ApiResponse<usize> {
+    let client = ClashApiClient::default();
+    match client.close_proxied_connections().await {
+        Ok(count) => ApiResponse::ok(count),
+        Err(e) => ApiResponse::err(e.to_string(), 500),
+    }
+}
+
 
 /// 连通性检测单条路径结果
 #[derive(Debug, Serialize)]
