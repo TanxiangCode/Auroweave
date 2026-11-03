@@ -1250,7 +1250,10 @@ pub fn build_dns_rules(
             rules.push(json!({
                 "query_type": ["A", "AAAA"],
                 "action": "route",
-                "server": "fakeip"
+                "server": "fakeip",
+                // 重写 Fake-IP 响应的 TTL 为 1 秒（sing-box 官方核心推荐）：
+                // 杜绝客户端与系统长期缓存过期 Fake-IP，确保每次新建连接即时触发内核映射刷新，根除 missing fakeip record
+                "rewrite_ttl": 1
             }));
         } else {
             rules.push(json!({ "action": "route", "server": "remote" }));
@@ -1272,7 +1275,9 @@ pub fn build_dns_rules(
         rules.push(json!({
             "query_type": ["A", "AAAA"],
             "action": "route",
-            "server": "fakeip"
+            "server": "fakeip",
+            // 重写 Fake-IP 响应的 TTL 为 1 秒，根除 missing fakeip record
+            "rewrite_ttl": 1
         }));
     }
 

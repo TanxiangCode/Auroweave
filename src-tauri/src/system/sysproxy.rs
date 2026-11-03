@@ -2053,7 +2053,7 @@ fn set_system_proxy_silent_impl(enabled: bool, port: u16) -> Result<(), String> 
 }
 
 /// 刷新操作系统本地 DNS 解析缓存（环境自洁）
-/// - macOS: 执行 dscacheutil -flushcache（普通用户权限即可，清除残留 Fake-IP 映射，杜绝 15 秒假死）
+/// - macOS: 执行 dscacheutil -flushcache 并通知 mDNSResponder 重载，彻底清除残留 Fake-IP 映射，杜绝假死与 missing fakeip
 /// - Windows: 执行 ipconfig /flushdns
 /// - Linux: 若使用 systemd-resolved 则尝试 resolvectl flush-caches
 pub fn flush_system_dns_cache() {
@@ -2062,7 +2062,10 @@ pub fn flush_system_dns_cache() {
         let _ = std::process::Command::new("dscacheutil")
             .arg("-flushcache")
             .output();
-        log::debug!("[sysproxy] macOS 本地 DNS 缓存已刷新 (dscacheutil -flushcache)");
+        let _ = std::process::Command::new("killall")
+            .args(["-HUP", "mDNSResponder"])
+            .output();
+        log::debug!("[sysproxy] macOS 本地 DNS 缓存已刷新 (dscacheutil + killall -HUP mDNSResponder)");
     }
     #[cfg(target_os = "windows")]
     {
