@@ -166,6 +166,8 @@ pub fn run() {
             commands::settings::settings_save,
             commands::settings::settings_inject_terminal_proxy,
             commands::settings::settings_export_diagnostic_log,
+            commands::settings::inbound_mode_set,
+            commands::settings::system_get_lan_ip,
             commands::settings::tun_set_enabled,
             commands::settings::service_query_status,
             commands::settings::service_install,
@@ -357,6 +359,9 @@ pub fn run() {
                         }).await;
                     });
                 }
+
+                log::info!("[app] 退出清理完成，安全终止主进程");
+                std::process::exit(0);
             }
         });
 }

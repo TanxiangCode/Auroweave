@@ -309,6 +309,8 @@ export interface AppSettings {
   language: AppLanguage;
   proxy_mode: ProxyMode;
   auto_start: boolean;
+  /** 流量接管模式："none"（仅代理/不接管系统） | "system"（系统代理） | "tun"（TUN 网卡） */
+  inbound_mode?: "none" | "system" | "tun";
   tun_enabled: boolean;
   /** TUN 虚拟网卡名称，显示在 Windows 网络适配器列表中，默认 "Auroweave" */
   tun_interface_name: string;

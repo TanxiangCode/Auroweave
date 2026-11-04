@@ -349,6 +349,11 @@ pub async fn apply_core_mode_with_fallback(
         let final_settings = crate::commands::settings::settings_get_internal(app_handle);
         if final_settings.tun_enabled {
             enforce_tun_invariant(app_handle);
+        } else if final_settings.inbound_mode == "none" {
+            // 仅代理模式（none）：仅作为代理端口服务，不接管系统网络
+            crate::system::sysproxy::restore_macos_tun_dns_silent();
+            let _ = crate::system::sysproxy::ensure_system_proxy_disabled(app_handle);
+            info!("[app] 服务模式处于仅代理模式 (none)，系统代理保持关闭");
         } else {
             crate::system::sysproxy::restore_macos_tun_dns_silent();
             if let Err(e) = crate::system::sysproxy::set_system_proxy_with_backup(
@@ -435,7 +440,12 @@ pub async fn apply_core_mode_with_fallback(
                 return Err(format!("启动内核进程失败: {}", e));
             } else {
                 info!("[app] sing-box 进程已拉起");
-                if let Err(e) =
+                if settings.inbound_mode == "none" {
+                    // 仅代理模式（none）：仅监听代理端口，不修改系统代理
+                    crate::system::sysproxy::restore_macos_tun_dns_silent();
+                    let _ = crate::system::sysproxy::ensure_system_proxy_disabled(app_handle);
+                    info!("[app] 处于仅代理模式 (none)，系统代理保持关闭");
+                } else if let Err(e) =
                     crate::system::sysproxy::set_system_proxy_with_backup(app_handle, true, port)
                 {
                     error!("[app] 设置系统代理失败（内核已运行但流量未接管）: {}", e);

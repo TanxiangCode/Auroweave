@@ -99,6 +99,8 @@ watch(proxyActive, (active) => {
         :inbound-mode="inboundMode"
         :proxy-mode="proxyStore.proxyMode"
         :operating="operating"
+        :mixed-port="settingsStore.settings.mixed_port"
+        :allow-lan="settingsStore.settings.allow_lan"
         @update:inbound-mode="inboundMode = $event as any"
         @change-mode="changeMode"
       />

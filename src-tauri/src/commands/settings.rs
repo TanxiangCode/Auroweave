@@ -82,6 +82,10 @@ fn default_false() -> bool {
     false
 }
 
+fn default_inbound_mode() -> String {
+    "none".to_string()
+}
+
 fn default_dns_remote_doh() -> String {
     "8.8.8.8".to_string()
 }
@@ -112,6 +116,11 @@ fn default_import_auto_aggregate() -> bool {
 
 fn apply_settings_migrations(settings: &mut AppSettings) {
     settings.load_balance_interval_secs = settings.load_balance_interval_secs.clamp(10, 600);
+
+    // 若历史配置已开启 TUN，但 inbound_mode 仍为默认 none，迁移对齐为 tun
+    if settings.tun_enabled && settings.inbound_mode == "none" {
+        settings.inbound_mode = "tun".to_string();
+    }
 
     if !settings.migrated_auto_group_v1 {
         if !settings.auto_group_on_import {
@@ -178,6 +187,9 @@ pub struct AppSettings {
     /// 导致守护放手不管、残留代理永久断网。见 sysproxy::AppliedEndpoint。
     #[serde(default)]
     pub sysproxy_applied: Option<crate::system::sysproxy::AppliedEndpoint>,
+    /// 流量接管模式："none"（仅代理/不接管系统） | "system"（系统代理） | "tun"（TUN 网卡）
+    #[serde(default = "default_inbound_mode")]
+    pub inbound_mode: String,
     pub tun_enabled: bool,
     /// TUN 虚拟网卡名称，显示 in Windows 网络适配器列表中，默认 Auroweave
     pub tun_interface_name: String,
@@ -364,6 +376,7 @@ impl Default for AppSettings {
             sysproxy_backup: None,
             // 从未写入过系统代理，无端点归属记录
             sysproxy_applied: None,
+            inbound_mode: default_inbound_mode(),
             tun_enabled: false,
 
             tun_interface_name: "Auroweave".to_string(),
@@ -1468,6 +1481,69 @@ pub async fn settings_export_diagnostic_log(app_handle: tauri::AppHandle) -> Api
     }
 }
 
+/// 流量接管模式切换命令："none"（仅代理/不接管系统） | "system"（系统代理） | "tun"（TUN 网卡）
+#[tauri::command]
+pub async fn inbound_mode_set(
+    app_handle: tauri::AppHandle,
+    mode: String,
+    proxy_mode: Option<String>,
+) -> ApiResponse<()> {
+    if !["none", "system", "tun"].contains(&mode.as_str()) {
+        return ApiResponse::err(format!("非法的流量接管模式: {}", mode), 400);
+    }
+
+    log::info!(
+        "[settings] 切换流量接管模式: mode={}, proxy_mode={:?}",
+        mode,
+        proxy_mode
+    );
+
+    let mut current_settings = settings_get_internal(&app_handle);
+    current_settings.inbound_mode = mode.clone();
+    current_settings.tun_enabled = mode == "tun";
+
+    // 若提供了 proxy_mode 且合法，一并更新，避免前端二次调用 proxy_set_mode 导致二次重启
+    if let Some(ref p_mode) = proxy_mode {
+        if ["global", "rule", "direct"].contains(&p_mode.as_str()) {
+            current_settings.proxy_mode = p_mode.clone();
+        }
+    }
+
+    let patch = match serde_json::to_value(current_settings) {
+        Ok(v) => v,
+        Err(e) => return ApiResponse::err(format!("序列化设置失败: {}", e), 500),
+    };
+    if let Err(e) = update_settings_internal(&app_handle, patch) {
+        return ApiResponse::err(format!("保存设置失败: {}", e), 500);
+    }
+
+    // 统一通过自愈恢复逻辑应用配置和重载内核
+    if let Err(e) = crate::system::startup::apply_core_mode_with_fallback(&app_handle).await {
+        return ApiResponse::err(e, 500);
+    }
+
+    ApiResponse::ok(())
+}
+
+/// 获取当前主机的局域网 IPv4 地址
+#[tauri::command]
+pub fn system_get_lan_ip() -> ApiResponse<String> {
+    let lan_ip = get_local_lan_ip().unwrap_or_else(|| "127.0.0.1".to_string());
+    ApiResponse::ok(lan_ip)
+}
+
+fn get_local_lan_ip() -> Option<String> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("223.5.5.5:80").ok()?;
+    let local_addr = socket.local_addr().ok()?;
+    let ip = local_addr.ip();
+    if ip.is_loopback() || ip.is_unspecified() {
+        None
+    } else {
+        Some(ip.to_string())
+    }
+}
+
 /// 专用 TUN 模式切换命令 (同步等待进程启动结果并将失败透传前端)
 ///
 /// 可选 proxy_mode 参数：若提供，会同时更新代理模式，避免前端需要
@@ -1486,6 +1562,13 @@ pub async fn tun_set_enabled(
 
     let mut current_settings = settings_get_internal(&app_handle);
     current_settings.tun_enabled = enabled;
+    current_settings.inbound_mode = if enabled {
+        "tun".to_string()
+    } else if current_settings.inbound_mode == "tun" {
+        "system".to_string()
+    } else {
+        current_settings.inbound_mode
+    };
 
     // 若提供了 proxy_mode 且合法，一并更新，避免前端二次调用 proxy_set_mode
     if let Some(ref mode) = proxy_mode {
@@ -1954,5 +2037,16 @@ mod tests {
 
         let remote_with_proxy = canonical_remote_dns_server("dns.example", Some("proxy"));
         assert_eq!(remote_with_proxy["detour"], "proxy");
+    }
+
+    #[test]
+    fn test_inbound_mode_defaults_to_none_and_lan_ip_never_panics() {
+        let settings = AppSettings::default();
+        assert_eq!(settings.inbound_mode, "none");
+
+        let res = system_get_lan_ip();
+        assert!(res.success);
+        let ip = res.data.expect("应该返回有效IP字符串");
+        assert!(!ip.is_empty());
     }
 }

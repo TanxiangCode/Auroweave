@@ -23,6 +23,19 @@ export async function saveSettings(
   return invokeWithTimeout<ApiResponse<void>>("settings_save", { patch });
 }
 
+/** 切换流量接管模式："none"（仅代理） | "system"（系统代理） | "tun"（TUN网卡） */
+export async function inboundModeSet(
+  mode: "none" | "system" | "tun",
+  proxyMode?: string
+): Promise<ApiResponse<void>> {
+  return invokeWithTimeout<ApiResponse<void>>("inbound_mode_set", { mode, proxyMode }, 15000);
+}
+
+/** 获取本机局域网 IPv4 地址 */
+export async function systemGetLanIp(): Promise<ApiResponse<string>> {
+  return invokeWithTimeout<ApiResponse<string>>("system_get_lan_ip");
+}
+
 /** 注入终端代理环境变量（开发者工具箱） */
 export async function injectTerminalProxy(
   host: string,

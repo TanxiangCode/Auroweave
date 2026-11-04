@@ -2252,6 +2252,12 @@ pub fn restore_macos_tun_dns_silent() {
     #[cfg(target_os = "macos")]
     {
         let backup_path = tun_dns_backup_path();
+        // 关键优化：若备份文件不存在，说明本应用未曾接管过系统 TUN DNS，直接秒级短路返回，
+        // 杜绝退出或切模式时对系统中十余个网络服务串行调用 networksetup 带来的数秒卡顿
+        if !backup_path.exists() {
+            return;
+        }
+
         let backup_map: Option<std::collections::HashMap<String, Vec<String>>> =
             std::fs::read_to_string(&backup_path)
                 .ok()
