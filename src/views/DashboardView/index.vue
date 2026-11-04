@@ -152,7 +152,7 @@ watch(proxyActive, (active) => {
 
 .top-panel-row {
   display: grid;
-  grid-template-columns: 320px 1fr 280px;
+  grid-template-columns: 280px 1fr 280px;
   gap: 24px;
   align-items: center;
   width: 100%;

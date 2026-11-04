@@ -119,7 +119,7 @@ async function handleCopyEndpoint() {
 .control-wing {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 12px;
   justify-content: flex-end;
   height: 100%;
   padding-bottom: 10px;
@@ -129,12 +129,13 @@ async function handleCopyEndpoint() {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 18px;
+  padding: 6px 16px;
   background: var(--layer-1);
   backdrop-filter: var(--blur-panel);
   border: 1px solid var(--border-normal);
   border-radius: var(--radius-full);
-  height: 48px;
+  min-height: 42px;
+  height: 42px;
   transition: all var(--duration-fast) var(--ease-out);
 }
 
@@ -152,19 +153,12 @@ async function handleCopyEndpoint() {
   padding: 2px;
   border-radius: var(--radius-full);
   gap: 2px;
-}
-
-.inbound-selector {
-  width: 210px;
-}
-
-.rule-selector {
-  width: 140px;
+  width: 172px;
 }
 
 .mode-btn {
   flex: 1;
-  padding: 4px 0;
+  padding: 3px 0;
   background: transparent;
   border: none;
   color: var(--text-tertiary);
