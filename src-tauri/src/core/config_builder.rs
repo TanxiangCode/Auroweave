@@ -799,12 +799,12 @@ pub fn make_region_group_tag(region: &str) -> String {
         let mut dns_servers = Vec::new();
         dns_servers.push(canonical_remote_doh_server_value(&self.dns_remote_doh, Some("proxy")));
         if is_fake_ip {
-            // sing-box 1.14 规范的 Fake-IP DNS 服务器配置
+            // sing-box 1.14 规范的 Fake-IP DNS 服务器配置（仅分配标准 IPv4 Fake-IP 池）
+            // 避免因客户端未对方括号转义的 IPv6 地址走 HTTP 代理导致 parse 失败与 missing fakeip
             dns_servers.push(json!({
                 "tag": "fakeip",
                 "type": "fakeip",
-                "inet4_range": "198.18.0.0/15",
-                "inet6_range": "2001:2::/48"
+                "inet4_range": "198.18.0.0/15"
             }));
         }
         dns_servers.push(canonical_bootstrap_server(&self.dns_bootstrap_doh));
@@ -1376,7 +1376,10 @@ pub fn build_full_route_rules_filtered(
             self_proc_names.iter().any(|n| n.eq_ignore_ascii_case(p))
         });
         if !user_configured {
+            // 严格限定仅对来自 TUN 入站（tun-in）的自身流量直连，避免在 TUN 模式下订阅更新/回退死锁；
+            // 绝不能对 mixed 代理端口（mixed-in）生效，否则客户端内部测出口 IP 的探测请求会被误判直连导致永远显示本地 IP
             rules.push(json!({
+                "inbound": ["tun-in"],
                 "process_name": self_proc_names,
                 "outbound": "direct"
             }));
@@ -2755,5 +2758,26 @@ mod tests {
             .expect("hy2-node 应该在 outbounds 中");
         assert_eq!(node_out["server_ports"][0], "30000:40000");
         assert!(node_out.get("server_port").is_none());
+    }
+
+    #[test]
+    fn test_self_process_rule_scoped_to_tun_inbound() {
+        let rules = build_full_route_rules_filtered(true, true, None);
+        let self_rule = rules
+            .iter()
+            .find(|r| {
+                r.get("process_name")
+                    .and_then(|p| p.as_array())
+                    .map(|arr| arr.iter().any(|name| name == "Auroweave"))
+                    .unwrap_or(false)
+            })
+            .expect("必须存在 Auroweave 自身进程保护规则");
+
+        assert_eq!(
+            self_rule.get("inbound").and_then(|i| i.as_array()),
+            Some(&vec![json!("tun-in")]),
+            "自身进程保护规则必须严格限定在 tun-in 入站，绝不能拦截 mixed 代理"
+        );
+        assert_eq!(self_rule["outbound"], "direct");
     }
 }

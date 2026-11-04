@@ -23,6 +23,7 @@ vi.mock("@/api/ipc/proxy", () => ({
   getProxyMode: vi.fn(async () => ({ success: true, data: "rule" })),
   updateGroupConfig: vi.fn(async () => ({ success: true })),
   closeAllConnections: vi.fn(async () => ({ success: true })),
+  closeProxiedConnections: vi.fn(async () => ({ success: true })),
 }));
 
 vi.mock("@/composables/useToast", () => ({

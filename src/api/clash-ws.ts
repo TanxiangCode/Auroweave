@@ -312,14 +312,21 @@ export function subscribeTraffic(cb: TrafficCallback): () => void {
 
 
 
+/** 连接瞬时速率跟踪器：记录上一采样点的字节与时间戳，用于计算 delta 速率 */
+const connSpeedTracker = new Map<string, { upload: number; download: number; timestamp: number }>();
+
 export function subscribeConnections(cb: ConnectionsCallback): () => void {
   connectionsCallbacks.push(cb);
   if (!connectionsClient) {
     connectionsClient = new WsClient({
       url: () => getDynamicWsUrl("/connections"),
       onMessage: (data: any) => {
+        const rawConns = data.connections || [];
+        const currentConnIds = new Set<string>();
+        const now = Date.now();
+
         // 归一化转换 Clash / Sing-box 的原始 Connection 数据结构，匹配前端 interface Connection 定义
-        const normalizedConns = (data.connections || []).map((conn: any) => {
+        const normalizedConns = rawConns.map((conn: any) => {
           const metadata = conn.metadata || {};
           const chains: string[] = Array.isArray(conn.chains) ? conn.chains : [];
           const destHost = metadata.host || metadata.destinationIP || "未知主机";
@@ -333,12 +340,36 @@ export function subscribeConnections(cb: ConnectionsCallback): () => void {
           const connType = metadata.type || "";
           const rule = conn.rule || "Match";
           const rulePayload = conn.rulePayload || "";
-          const upload_speed = Number(conn.curUploadSpeed || conn.uploadSpeed || 0);
-          const download_speed = Number(conn.curDownloadSpeed || conn.downloadSpeed || 0);
+          const connId = String(conn.id);
+          currentConnIds.add(connId);
+
+          const upload_bytes = Number(conn.upload || 0);
+          const download_bytes = Number(conn.download || 0);
+
+          let upload_speed = Number(conn.curUploadSpeed || conn.uploadSpeed || 0);
+          let download_speed = Number(conn.curDownloadSpeed || conn.downloadSpeed || 0);
+
+          // 若内核未直接下发瞬时速率字段，通过前后采样点字节增量与时间差计算 (Bytes/s)
+          if (!upload_speed && !download_speed) {
+            const prev = connSpeedTracker.get(connId);
+            if (prev) {
+              const dt = (now - prev.timestamp) / 1000;
+              if (dt >= 0.3) {
+                upload_speed = Math.max(0, Math.round((upload_bytes - prev.upload) / dt));
+                download_speed = Math.max(0, Math.round((download_bytes - prev.download) / dt));
+                connSpeedTracker.set(connId, { upload: upload_bytes, download: download_bytes, timestamp: now });
+              }
+            } else {
+              connSpeedTracker.set(connId, { upload: upload_bytes, download: download_bytes, timestamp: now });
+            }
+          } else {
+            connSpeedTracker.set(connId, { upload: upload_bytes, download: download_bytes, timestamp: now });
+          }
+
           const dnsMode = metadata.dnsMode || "";
 
           return {
-            id: String(conn.id),
+            id: connId,
             process: processName,
             processPath,
             destination: destHost,
@@ -350,14 +381,23 @@ export function subscribeConnections(cb: ConnectionsCallback): () => void {
             chains,
             rule,
             rulePayload,
-            upload_bytes: Number(conn.upload || 0),
-            download_bytes: Number(conn.download || 0),
+            upload_bytes,
+            download_bytes,
             upload_speed,
             download_speed,
             start: conn.start ? new Date(conn.start).getTime() : Date.now(),
             dnsMode,
           } as Connection;
         });
+
+        // 定期清理已关闭连接的跟踪缓存，防止内存泄漏
+        if (connSpeedTracker.size > 2000) {
+          for (const id of connSpeedTracker.keys()) {
+            if (!currentConnIds.has(id)) {
+              connSpeedTracker.delete(id);
+            }
+          }
+        }
 
 
         const downloadTotal = Number(data.downloadTotal || 0);

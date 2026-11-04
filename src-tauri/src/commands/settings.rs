@@ -1112,8 +1112,7 @@ pub fn rebuild_config_from_settings(
                 servers.push(serde_json::json!({
                     "tag": "fakeip",
                     "type": "fakeip",
-                    "inet4_range": "198.18.0.0/15",
-                    "inet6_range": "2001:2::/48"
+                    "inet4_range": "198.18.0.0/15"
                 }));
                 modified = true;
             } else if !is_fake_ip && has_fakeip {

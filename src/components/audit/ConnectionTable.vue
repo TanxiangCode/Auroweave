@@ -11,6 +11,7 @@
             <th class="th-dest">目标主机 / IP</th>
             <th class="th-outbound">出站节点 / 转发链</th>
             <th class="th-rule">匹配规则</th>
+            <th class="th-speed">实时速率</th>
             <th class="th-traffic">累计传输</th>
             <th class="th-duration">持续时长</th>
             <th class="th-actions">操作</th>
@@ -19,7 +20,7 @@
         <tbody>
           <!-- 虚拟滚动：窗口外上占位（撑起滚动高度） -->
           <tr v-if="topPadPx > 0" :style="{ height: topPadPx + 'px' }" aria-hidden="true">
-            <td colspan="8" class="pad-cell"></td>
+            <td colspan="9" class="pad-cell"></td>
           </tr>
           <tr
             v-for="rec in visibleRecords"
@@ -88,6 +89,15 @@
               </span>
             </td>
 
+            <!-- 实时速率 -->
+            <td class="td-speed">
+              <div v-if="isActive(rec.id)" class="speed-cell" :class="{ 'is-active': (rec.download_speed || 0) > 0 || (rec.upload_speed || 0) > 0 }">
+                <span class="speed-down" title="下行实时速率">↓ {{ formatSpeed(rec.download_speed || 0) }}</span>
+                <span class="speed-up" title="上行实时速率">↑ {{ formatSpeed(rec.upload_speed || 0) }}</span>
+              </div>
+              <span v-else class="speed-closed-tag">-</span>
+            </td>
+
             <!-- 累计传输：下行/上行各占一行，行内不折行 -->
             <td class="td-traffic">
               <div class="traffic-cell">
@@ -125,7 +135,7 @@
           </tr>
           <!-- 虚拟滚动：窗口外下占位 -->
           <tr v-if="bottomPadPx > 0" :style="{ height: bottomPadPx + 'px' }" aria-hidden="true">
-            <td colspan="8" class="pad-cell"></td>
+            <td colspan="9" class="pad-cell"></td>
           </tr>
         </tbody>
       </table>
@@ -137,7 +147,7 @@
 import BaseIcon from "@/components/common/BaseIcon.vue";
 import EmptyState from "@/components/common/EmptyState.vue";
 import { ref, computed, onMounted, onUnmounted, watch } from "vue";
-import { formatBytes } from "@/utils/format";
+import { formatBytes, formatSpeed } from "@/utils/format";
 import type { SemanticAuditRecord } from "@/utils/semantic-translator";
 import { isEmojiIcon } from "@/utils/process-helper";
 import { getNativeAppIcon } from "@/utils/app-icon-cache";
@@ -271,6 +281,8 @@ function getDuration(startTime: number): string {
 .th-outbound, .td-outbound { width: auto; min-width: 180px; }
 /* 匹配规则列 */
 .th-rule, .td-rule { width: auto; min-width: 130px; }
+/* 实时速率列 */
+.th-speed, .td-speed { width: 105px; }
 /* 累计传输列 */
 .th-traffic, .td-traffic { width: 90px; }
 /* 持续时长列 */
@@ -477,6 +489,41 @@ td {
   padding: 2px 6px;
   background: var(--surface-raised);
   border-radius: 4px;
+}
+
+.speed-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.speed-down {
+  color: var(--text-tertiary);
+  transition: color 0.15s ease;
+}
+
+.speed-up {
+  color: var(--text-tertiary);
+  transition: color 0.15s ease;
+}
+
+.speed-cell.is-active .speed-down {
+  color: var(--accent-cyan-vivid);
+  font-weight: 500;
+}
+
+.speed-cell.is-active .speed-up {
+  color: var(--accent-purple);
+  font-weight: 500;
+}
+
+.speed-closed-tag {
+  color: var(--text-tertiary);
+  font-size: 11px;
+  padding-left: 2px;
 }
 
 .traffic-cell {

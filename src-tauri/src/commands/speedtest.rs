@@ -92,11 +92,6 @@ pub async fn speedtest_run_latency(
     // 重置取消标志
     LATENCY_CANCELLED.store(false, Ordering::Relaxed);
 
-    // 测速前轻量刷新本地系统 DNS 缓存（环境自洁，杜绝旧客户端 Fake-IP 残留导致 15 秒假死）
-    // 走 spawn_blocking：其内部是 Command::output() 同步等子进程退出，直接在 async
-    // 命令里调用会占住一个 tokio worker。await 保住「刷新先于探测发出」的顺序。
-    let _ = tokio::task::spawn_blocking(crate::system::sysproxy::flush_system_dns_cache).await;
-
     // 平面必须就绪且覆盖本批 tag：否则整批节点都拿不到端口，全部记失败。
     // 「就绪」只看进程活着，快照可能停在旧订阅（排他切换时内核未运行），
     // ensure_plane_covering 会在零交集时自动刷新探测管线重试一次。

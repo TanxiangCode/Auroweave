@@ -57,6 +57,12 @@
         <span class="outbound-name">{{ outboundDisplayName }}</span>
       </div>
 
+      <!-- 实时速率（活跃传输时高亮显示） -->
+      <div class="speed-metrics" v-if="hasSpeed" title="当前会话实时传输速率">
+        <span class="speed-text down">↓ {{ formatSpeed(record.download_speed || 0) }}</span>
+        <span class="speed-text up">↑ {{ formatSpeed(record.upload_speed || 0) }}</span>
+      </div>
+
       <div class="traffic-metrics" v-if="record.download_bytes > 0 || record.upload_bytes > 0">
         <span class="traffic-text down">↓ {{ formatBytes(record.download_bytes) }}</span>
         <span class="traffic-text up">↑ {{ formatBytes(record.upload_bytes) }}</span>
@@ -70,7 +76,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import BaseIcon from "@/components/common/BaseIcon.vue";
-import { formatBytes } from "@/utils/format";
+import { formatBytes, formatSpeed } from "@/utils/format";
 import type { SemanticAuditRecord } from "@/utils/semantic-translator";
 import { isEmojiIcon } from "@/utils/process-helper";
 import { getNativeAppIcon } from "@/utils/app-icon-cache";
@@ -82,6 +88,9 @@ const props = defineProps<{
 defineEmits<{
   (e: "select", record: SemanticAuditRecord): void;
 }>();
+
+/** 是否具备瞬时速率 */
+const hasSpeed = computed(() => (props.record.download_speed || 0) > 0 || (props.record.upload_speed || 0) > 0);
 
 /** 计算出站节点友好显示名称 */
 const outboundDisplayName = computed(() => {
@@ -313,6 +322,22 @@ function getBadgeClass(badge: string): string {
   font-size: 10px;
   font-variant-numeric: tabular-nums;
 }
+
+.speed-metrics {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border-subtle);
+}
+
+.speed-text.down { color: var(--accent-cyan-vivid); }
+.speed-text.up { color: var(--accent-purple); }
 
 .traffic-text.down { color: var(--accent-cyan-vivid); }
 .traffic-text.up { color: var(--accent-purple); }

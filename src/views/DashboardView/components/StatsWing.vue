@@ -102,6 +102,9 @@ const latencyColor = computed(() => {
           <span v-if="flagSvg" class="flag-badge" v-html="flagSvg"></span>
         </template>
         <span v-else-if="egressLoading" class="ip-text muted">探测中...</span>
+        <span v-else-if="egressInfo && !egressInfo.ok" class="ip-text danger" :title="egressInfo.error || egressInfo.location || '当前代理节点无法连接'">
+          {{ egressInfo.error || '节点不可达' }}
+        </span>
         <span v-else class="ip-text muted">点击探测</span>
       </span>
     </div>
@@ -226,6 +229,11 @@ const latencyColor = computed(() => {
 .ip-text.muted {
   color: var(--text-tertiary);
   font-weight: var(--weight-regular);
+}
+
+.ip-text.danger {
+  color: var(--color-danger, #f43f5e);
+  font-weight: var(--weight-medium);
 }
 
 .ip-loc {

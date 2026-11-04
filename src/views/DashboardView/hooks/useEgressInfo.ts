@@ -17,6 +17,7 @@ export interface EgressInfo {
   countryCode: string;
   /** 是否取得成功（失败时展示 fallback 文案） */
   ok: boolean;
+  error?: string;
 }
 
 /** 连通检测报告（后端 proxy_connectivity_check 的 data 结构） */
@@ -26,6 +27,7 @@ interface ConnectivityReport {
     egress_ip: string;
     location: string;
     country_code: string;
+    error?: string;
   };
   kernel_running: boolean;
 }
@@ -51,12 +53,13 @@ export function useEgressInfo(currentNode: Ref<string | undefined>) {
           location: p.location,
           countryCode: p.country_code,
           ok: p.ok,
+          error: p.error || (p.ok ? undefined : "节点不可达"),
         };
       } else {
-        egress.value = { ip: "", location: "", countryCode: "", ok: false };
+        egress.value = { ip: "", location: "", countryCode: "", ok: false, error: "探测失败" };
       }
     } catch {
-      egress.value = { ip: "", location: "", countryCode: "", ok: false };
+      egress.value = { ip: "", location: "", countryCode: "", ok: false, error: "探测超时" };
     } finally {
       loading.value = false;
     }
