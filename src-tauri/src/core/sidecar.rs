@@ -62,6 +62,7 @@ async fn is_clash_api_ready(port: u16) -> bool {
 }
 
 /// 等待端口不再被监听（孤儿内核清理后确认端口真正释放再拉起新内核）
+#[allow(dead_code)]
 async fn wait_port_released(port: u16, timeout: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
@@ -356,6 +357,12 @@ impl SidecarManager {
         } else {
             false
         }
+    }
+
+    /// 非 macOS 平台（Windows / Linux）无需 SUID root 权限标记，固定返回 false
+    #[cfg(not(target_os = "macos"))]
+    pub fn is_privileged_binary(_path: &std::path::Path) -> bool {
+        false
     }
 
     /// 校验二进制路径是否包含 shell 特殊字符
@@ -731,12 +738,15 @@ impl SidecarManager {
 
         // ---- 阶段3: 拉起子进程，管道捕获 stdout/stderr ----
         use std::process::Stdio;
-        let mut child = tokio::process::Command::new(&binary_path)
-            .arg("run")
+        let mut cmd = tokio::process::Command::new(&binary_path);
+        cmd.arg("run")
             .arg("-c")
             .arg(config_path)
+            .env("ENABLE_DEPRECATED_MISSING_DOMAIN_RESOLVER", "true")
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        crate::system::process::hide_window_tokio(&mut cmd);
+        let mut child = cmd
             .spawn()
             .map_err(|e| {
                 let err_msg = format!("拉起 sing-box 失败: {}", e);
@@ -1026,12 +1036,15 @@ impl SidecarManager {
         }
 
         use std::process::Stdio;
-        let mut child = tokio::process::Command::new(&binary_path)
-            .arg("run")
+        let mut cmd = tokio::process::Command::new(&binary_path);
+        cmd.arg("run")
             .arg("-c")
             .arg(config_path)
+            .env("ENABLE_DEPRECATED_MISSING_DOMAIN_RESOLVER", "true")
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        crate::system::process::hide_window_tokio(&mut cmd);
+        let mut child = cmd
             .spawn()
             .map_err(|e| AppError::Sidecar(format!("拉起 sing-box 失败: {}", e)))?;
 

@@ -390,14 +390,15 @@ let exe_path = current_exe.to_string_lossy().to_string();
 let escaped_path = exe_path.replace('\'', "''");
 let ps_command = format!("Start-Process -FilePath '{}' -Verb RunAs", escaped_path);
 
-let status = std::process::Command::new("powershell")
-.args(&[
+let mut cmd = std::process::Command::new("powershell");
+cmd.args(&[
 "-NoProfile",
 "-WindowStyle", "Hidden",
 "-Command",
 &ps_command
-])
-.status();
+]);
+crate::system::process::hide_window(&mut cmd);
+let status = cmd.status();
 
 if status.is_ok() {
 // 注销系统代理，防止退出时残留
@@ -439,7 +440,10 @@ pub async fn proxy_get_singbox_version() -> ApiResponse<SingboxVersionInfo> {
             // SUID 状态：macOS TUN 模式依赖它，升级/换机后可能丢失。
             // 一并返回让前端能主动提示，而不是等 TUN 起不来再排查
             let privileged = crate::core::sidecar::SidecarManager::is_privileged_binary(&path);
-            let version = match std::process::Command::new(&path).arg("version").output() {
+            let mut cmd = std::process::Command::new(&path);
+            cmd.arg("version");
+            crate::system::process::hide_window(&mut cmd);
+            let version = match cmd.output() {
                 Ok(output) => {
                     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
                     // 提取版本号（sing-box version 1.14.0）

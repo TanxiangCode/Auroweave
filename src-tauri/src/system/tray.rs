@@ -248,14 +248,13 @@ pub fn show_main_window(app_handle: &AppHandle) {
 
 /// 隐藏主窗口（并根据设置决定是否隐藏 macOS 程序坞图标）
 pub fn hide_main_window(app_handle: &AppHandle) {
-    let settings = settings_get_internal(app_handle);
-
     if let Some(window) = app_handle.get_webview_window("main") {
         let _ = window.hide();
     }
 
     #[cfg(target_os = "macos")]
     {
+        let settings = settings_get_internal(app_handle);
         if settings.hide_dock_on_close {
             // 隐藏程序坞图标，转为纯托盘后台常驻模式
             let _ = app_handle.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -328,7 +327,7 @@ pub fn update_tray_speed_display(app_handle: &AppHandle, up_bps: u64, down_bps: 
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let _ = tray.set_title(None);
+                let _ = tray.set_title::<&str>(None);
             }
             let _ = tray.set_tooltip(Some("Auroweave - 下一代极简跨平台代理客户端"));
         }

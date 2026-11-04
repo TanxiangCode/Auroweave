@@ -196,6 +196,7 @@ impl CoreManager {
         cmd.arg("run")
             .arg("-c")
             .arg(&config_path)
+            .env("ENABLE_DEPRECATED_MISSING_DOMAIN_RESOLVER", "true")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
             

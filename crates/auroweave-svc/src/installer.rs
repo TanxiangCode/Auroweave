@@ -651,7 +651,14 @@ pub fn apply_staged_core(staged: &std::path::Path) -> Result<String, String> {
 
 /// 从内核二进制的 `version` 自述中解析版本号
 fn detect_version_from_binary(path: &std::path::Path) -> Option<String> {
-    let out = std::process::Command::new(path).arg("version").output().ok()?;
+    let mut cmd = std::process::Command::new(path);
+    cmd.arg("version");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let out = cmd.output().ok()?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     for line in stdout.lines() {
         if let Some(rest) = line.trim().strip_prefix("sing-box version ") {

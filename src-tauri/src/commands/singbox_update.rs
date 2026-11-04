@@ -197,7 +197,10 @@ struct GithubReleaseResponse {
 /// 获取当前已安装的 sing-box 版本号
 pub fn get_current_singbox_version() -> String {
     if let Ok(path) = crate::core::sidecar::SidecarManager::resolve_binary_path() {
-        if let Ok(output) = std::process::Command::new(path).arg("version").output() {
+        let mut cmd = std::process::Command::new(path);
+        cmd.arg("version");
+        crate::system::process::hide_window(&mut cmd);
+        if let Ok(output) = cmd.output() {
             let stdout = String::from_utf8_lossy(&output.stdout);
             for line in stdout.lines() {
                 if line.starts_with("sing-box version ") {
@@ -512,7 +515,10 @@ where
 /// 返回 None，由调用方决定降级策略——绝不猜一个版本号写进文件名。
 fn detect_new_version(source_bin: &std::path::Path, extract_dir: &std::path::Path) -> Option<String> {
     // 1) 自述版本最可靠
-    if let Ok(out) = std::process::Command::new(source_bin).arg("version").output() {
+    let mut cmd = std::process::Command::new(source_bin);
+    cmd.arg("version");
+    crate::system::process::hide_window(&mut cmd);
+    if let Ok(out) = cmd.output() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         for line in stdout.lines() {
             if let Some(rest) = line.trim().strip_prefix("sing-box version ") {
@@ -736,11 +742,13 @@ async fn run_upgrade(
 
     #[cfg(target_os = "windows")]
     {
-        let status = std::process::Command::new("tar")
-            .arg("-xf")
+        let mut cmd = std::process::Command::new("tar");
+        cmd.arg("-xf")
             .arg(&archive_path)
             .arg("-C")
-            .arg(&extract_dir)
+            .arg(&extract_dir);
+        crate::system::process::hide_window(&mut cmd);
+        let status = cmd
             .status()
             .map_err(|e| AppError::Io(format!("解压 zip 失败: {}", e)))?;
 
@@ -801,7 +809,8 @@ async fn run_upgrade(
         }
     }
 
-    // SUID 恢复失败原因（成功则为 None），用于终态文案告知用户 TUN 已退化
+    // SUID 恢复失败原因（成功则为 None），用于终态文案告知用户 TUN 已退化（仅 macOS 下会写入）
+    #[allow(unused_mut)]
     let mut suid_failed_reason: Option<String> = None;
 
     // 目标路径由 core_paths 统一决定（版本化命名 + 唯一目录），

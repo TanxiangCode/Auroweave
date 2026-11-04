@@ -219,13 +219,14 @@ function buildApp() {
   log("开始 tauri build（release）…");
   ensureSigningKey();
   ensureCodesignIdentity();
-  const npm = process.platform === "win32" ? "npm.cmd" : "npm";
   buildStartedAt = Date.now();
-  const res = spawnSync(npm, ["run", "build:installer"], { stdio: "inherit" });
+  // Windows 下 npm 为 .cmd 批处理文件，直接 spawnSync 会触发 EINVAL（CVE-2024-27980 安全限制），需启用 shell: true
+  // 同时作为完整命令字符串传入，规避 Node 22+ 传递 args 数组时的 DEP0190 弃用警告
+  const res = spawnSync("npm run build:installer", { stdio: "inherit", shell: true });
   // 打包链是「先出 .app/安装包，再打 dmg、再出更新产物」：后段失败（hdiutil
   // 卡死、磁盘满……）不该顺带葬送安装。本次构建已产出可安装产物就继续装，
   // 仅有上次残留时照旧退出——installXxx 对「产物缺失」有更具体的报错。
-  if (res.error) die(`执行 ${npm} 失败：${res.error.message}`);
+  if (res.error) die(`执行 npm run build:installer 失败：${res.error.message}`);
   if (res.status !== 0) {
     BUNDLE_DIR = resolveBundleDir();
     const fresh = findArtifacts(installableExts()).some((f) => isFreshArtifact(f));
@@ -238,16 +239,21 @@ function buildApp() {
 }
 
 function installWindows() {
+  log("Windows：正在退出运行中的 Auroweave 实例以确保安装文件不被锁定…");
+  spawnSync("taskkill", ["/F", "/IM", "auroweave.exe"], { stdio: "ignore" });
+  spawnSync("taskkill", ["/F", "/IM", "sing-box*"], { stdio: "ignore" });
+  spawnSync("taskkill", ["/F", "/IM", "aurodaemon*"], { stdio: "ignore" });
+
   const exe = findArtifacts([".exe"]);
   // NSIS 产物名为 <App>_<version>_x64-setup.exe，优先用它
   const nsisSetup = exe.find((f) => /-setup\.exe$/i.test(path.basename(f)));
   if (nsisSetup) {
-    log("Windows：静默运行 NSIS 安装器（会弹 UAC 提权）…");
-    // NSIS /S 需要管理员权限写 Program Files，用 Start-Process -Verb RunAs 触发 UAC
+    log("Windows：静默运行 NSIS 安装器…");
+    // NSIS 默认优先直接静默安装（Tauri 默认当前用户目录安装）；受限或全机安装时退到 RunAs 提权
     run("powershell", [
       "-NoProfile",
       "-Command",
-      `Start-Process -FilePath '${nsisSetup}' -ArgumentList '/S' -Verb RunAs -Wait`,
+      `try { Start-Process -FilePath '${nsisSetup}' -ArgumentList '/S' -Wait -ErrorAction Stop } catch { Start-Process -FilePath '${nsisSetup}' -ArgumentList '/S' -Verb RunAs -Wait }`,
     ]);
     log("安装完成：NSIS installer 已退出");
     return;
@@ -256,11 +262,11 @@ function installWindows() {
   const msi = findArtifacts([".msi"]);
   if (msi.length === 0) die("既没有 NSIS 安装器也没有 MSI 产物，无法安装。");
   const msiFile = newest(msi, "MSI");
-  log("Windows：静默安装 MSI（会弹 UAC 提权）…");
+  log("Windows：静默安装 MSI…");
   run("powershell", [
     "-NoProfile",
     "-Command",
-    `Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i','${msiFile}','/qn','/norestart' -Verb RunAs -Wait`,
+    `try { Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i','${msiFile}','/qn','/norestart' -Wait -ErrorAction Stop } catch { Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i','${msiFile}','/qn','/norestart' -Verb RunAs -Wait }`,
   ]);
   log("安装完成：MSI installed");
 }

@@ -100,7 +100,10 @@ pub async fn send_ipc_request(action: &str, config_content: Option<&str>) -> Res
             return Err(format!("请求体过大 ({} bytes)，超出分帧协议上限", req_bytes.len()));
         }
 
-        let frame = [req_bytes.len() as u64].concat(req_bytes.as_slice());
+        let len_bytes = (req_bytes.len() as u64).to_le_bytes();
+        let mut frame = Vec::with_capacity(8 + req_bytes.len());
+        frame.extend_from_slice(&len_bytes);
+        frame.extend_from_slice(&req_bytes);
         client.write_all(&frame).await.map_err(|e| format!("向管道写入指令失败: {}", e))?;
         client.flush().await.map_err(|e| format!("清空管道缓冲区失败: {}", e))?;
 

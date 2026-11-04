@@ -601,13 +601,18 @@ impl TestCoreManager {
         info!("[test-core] 启动测试内核: {:?} run -c {:?}（{} 节点，端口 {}..）",
             binary, path, count, effective_base);
 
-        let mut child = tokio::process::Command::new(&binary)
+        let mut child_cmd = tokio::process::Command::new(&binary);
+        child_cmd
             .arg("run")
             .arg("-c")
             .arg(&path)
+            .env("ENABLE_DEPRECATED_MISSING_DOMAIN_RESOLVER", "true")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        crate::system::process::hide_window_tokio(&mut child_cmd);
+
+        let mut child = child_cmd
             .spawn()
             .map_err(|e| AppError::Sidecar(format!("拉起测试内核失败: {}", e)))?;
 

@@ -44,10 +44,12 @@ pub async fn config_export_schema() -> Result<ApiResponse<String>, AppError> {
     let binary = crate::core::sidecar::SidecarManager::resolve_binary_path()?;
     let schema_path = crate::get_config_dir().join("schema.json");
 
-    let output = tokio::process::Command::new(&binary)
-        .arg("schema")
+    let mut cmd = tokio::process::Command::new(&binary);
+    cmd.arg("schema")
         .arg("-o")
-        .arg(&schema_path)
+        .arg(&schema_path);
+    crate::system::process::hide_window_tokio(&mut cmd);
+    let output = cmd
         .output()
         .await
         .map_err(|e| AppError::Sidecar(format!("调用 sing-box schema 失败: {}", e)))?;
@@ -140,14 +142,14 @@ pub async fn config_editor_save(
     crate::fs_utils::atomic_write(&tmp_path, content.as_bytes())
         .map_err(|e| AppError::Io(format!("写入校验临时文件失败: {}", e)))?;
 
-    let check_output = tokio::process::Command::new(&binary)
-        .arg("check")
+    let mut cmd = tokio::process::Command::new(&binary);
+    cmd.arg("check")
         .arg("-c")
         .arg(&tmp_path)
         // FATAL 带 ANSI 颜色码，禁用后解析才稳定
-        .arg("--disable-color")
-        .output()
-        .await;
+        .arg("--disable-color");
+    crate::system::process::hide_window_tokio(&mut cmd);
+    let check_output = cmd.output().await;
     let _ = std::fs::remove_file(&tmp_path);
 
     let output = check_output

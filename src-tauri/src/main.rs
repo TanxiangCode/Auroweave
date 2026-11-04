@@ -1,3 +1,6 @@
+// 在 Windows Release 构建下阻止控制台终端窗口弹出
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 /// Auroweave — Rust 应用入口
 /// 作者: TanXiang
 ///

@@ -10,6 +10,29 @@ use sysinfo::System;
 pub const PROCESS_NAME_DAEMON: &str = "aurodaemon";
 pub const PROCESS_NAME_SINGBOX: &str = "sing-box";
 
+/// Windows 创建子进程时不分配控制台窗口标志
+#[cfg(target_os = "windows")]
+pub const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+/// 为 std::process::Command 附加隐藏窗口标志（Windows 下生效）
+pub fn hide_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// 为 tokio::process::Command 附加隐藏窗口标志（Windows 下生效）
+pub fn hide_window_tokio(cmd: &mut tokio::process::Command) -> &mut tokio::process::Command {
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// 高效检查指定进程名的进程是否存活
 ///
 /// 仅刷新进程列表，不采集 CPU/内存等额外信息，性能优于 System::new_all()
@@ -46,12 +69,10 @@ pub fn is_process_running(keyword: &str) -> bool {
 #[cfg(target_os = "windows")]
 pub fn force_kill_process(exe_name: &str) -> bool {
     log::warn!("[process] 按名称全局强杀进程 {}（最后手段，建议优先按 PID 终止）", exe_name);
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
 
     let mut cmd = std::process::Command::new("taskkill");
-    cmd.args(["/F", "/IM", exe_name])
-       .creation_flags(CREATE_NO_WINDOW);
+    cmd.args(["/F", "/IM", exe_name]);
+    hide_window(&mut cmd);
 
     cmd.status().map(|s| s.success()).unwrap_or(false)
 }
@@ -62,12 +83,9 @@ pub fn force_kill_process(exe_name: &str) -> bool {
 /// 返回 false 表示进程可能已退出或 PID 无效。
 #[cfg(target_os = "windows")]
 pub fn force_kill_by_pid(pid: u32) -> bool {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-
     let mut cmd = std::process::Command::new("taskkill");
-    cmd.args(["/F", "/PID", &pid.to_string()])
-       .creation_flags(CREATE_NO_WINDOW);
+    cmd.args(["/F", "/PID", &pid.to_string()]);
+    hide_window(&mut cmd);
 
     cmd.status().map(|s| s.success()).unwrap_or(false)
 }
@@ -116,14 +134,10 @@ pub fn pid_matches_name(pid: u32, keyword: &str) -> bool {
 /// 调用方式一致，且不引入新的 FFI 结构体。
 #[cfg(target_os = "windows")]
 pub fn service_host_pid(service_name: &str) -> Option<u32> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-    let out = std::process::Command::new("sc")
-        .args(["queryex", service_name])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
+    let mut cmd = std::process::Command::new("sc");
+    cmd.args(["queryex", service_name]);
+    hide_window(&mut cmd);
+    let out = cmd.output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     // 形如 `        PID : 1234`（中文系统同样保留 "PID" 标签）；未运行时为 0
     let line = text
@@ -152,13 +166,13 @@ extern "C" {
 }
 
 /// 提取指定进程的原生系统图标 (PNG Base64)
-pub fn get_native_app_icon(exe_path: &str) -> Option<String> {
+pub fn get_native_app_icon(_exe_path: &str) -> Option<String> {
     #[cfg(target_os = "macos")]
     {
-        if exe_path.is_empty() {
+        if _exe_path.is_empty() {
             return None;
         }
-        let c_path = std::ffi::CString::new(exe_path).ok()?;
+        let c_path = std::ffi::CString::new(_exe_path).ok()?;
         unsafe {
             let res_ptr = macos_get_app_icon_base64(c_path.as_ptr());
             if !res_ptr.is_null() {

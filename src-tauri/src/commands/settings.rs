@@ -699,38 +699,27 @@ pub fn rebuild_config_from_settings(
     // 里 direct 与各节点出站都没有该字段，而 default_domain_resolver 已被移除，
     // 1.14 会对「server 为域名且无解析器」的出站直接 FATAL 拒载）。
     // 规则：节点类出站（除 direct/block/策略组外）→ bootstrap（直连 DoH）；
-    // direct → local。策略组（selector/urltest）无 server 字段，无需处理。
+    // direct → local。策略组（selector/urltest）与 dns 出站无 server 字段，无需处理。
     // ConfigBuilder 全量重建时亦写入同一组值（防两路径漂移）。
-    // 注：dns.servers 的探测必须在 outbounds 可变借用之前完成（Rust 借用规则）。
-    let (dns_has_bootstrap, dns_has_local) = config_val
-        .get("dns")
-        .and_then(|d| d.get("servers"))
-        .and_then(|s| s.as_array())
-        .map(|arr| {
-            let has = |tag: &str| {
-                arr.iter()
-                    .any(|s| s.get("tag").and_then(|t| t.as_str()) == Some(tag))
-            };
-            (has("bootstrap"), has("local"))
-        })
-        .unwrap_or((false, false));
+    // 后续步骤 5 必定会校准并补齐 dns.servers 中的 bootstrap 与 local 服务器，
+    // 此处无需依赖当前存量 dns.servers 的状态，直接无条件补齐以保证 sing-box 1.14+ 正常加载。
     if let Some(outbounds) = config_val
         .get_mut("outbounds")
         .and_then(|o| o.as_array_mut())
     {
         for out in outbounds.iter_mut() {
             let otype = out.get("type").and_then(|t| t.as_str()).unwrap_or("");
-            if matches!(otype, "selector" | "urltest") {
+            if matches!(otype, "selector" | "urltest" | "dns" | "dns-out") {
                 continue;
             }
             if out.get("domain_resolver").is_some() {
                 continue;
             }
             let resolver = match otype {
-                "direct" => dns_has_local.then_some("local"),
+                "direct" => Some("local"),
                 "block" => None,
-                // 其余均为节点出站
-                _ => dns_has_bootstrap.then_some("bootstrap"),
+                // 其余均为节点出站，1.14 强制要求显式 domain_resolver
+                _ => Some("bootstrap"),
             };
             if let Some(tag) = resolver {
                 if let Some(obj) = out.as_object_mut() {

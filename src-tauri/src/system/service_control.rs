@@ -19,15 +19,15 @@
 ///    - 等待子进程退出并检查退出码
 #[cfg(target_os = "windows")]
 mod win {
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SERVICE_DOES_NOT_EXIST, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SERVICE_DOES_NOT_EXIST, INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Services::{
         CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatus, StartServiceW, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS, SERVICE_START, SERVICE_STATUS, SERVICE_STOP
     };
     const SERVICE_RUNNING: u32 = 4;
     const SERVICE_STOPPED: u32 = 1;
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-    // WAIT_TIMEOUT: WaitForSingleObject 超时返回值；UAC 提权子进程最多等待 120 秒
-    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, WAIT_TIMEOUT};
+    // WaitForSingleObject 等待提权子进程退出；最多等待 120 秒
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 
     /// UAC 提权子进程等待上限（毫秒）。
     /// 旧实现使用 INFINITE 等待：UAC 弹窗无人响应会永久挂起主程序，
@@ -268,6 +268,12 @@ pub fn stop_service() -> Result<(), String> {
     #[cfg(target_os = "windows")]
     pub fn uninstall_service_uac(app_handle: &tauri::AppHandle) -> Result<(), String> {
     win::execute_uac_action(app_handle, "uninstall")
+}
+
+/// 通过 UAC 提权执行自定义动作（如安装、卸载、apply-core）
+#[cfg(target_os = "windows")]
+pub fn execute_uac_action(app_handle: &tauri::AppHandle, action: &str) -> Result<(), String> {
+    win::execute_uac_action(app_handle, action)
 }
 
 // ============ 计划任务控制方法 (Local 模式静默提权) ============
@@ -611,6 +617,11 @@ pub fn install_service_uac(_app_handle: &tauri::AppHandle, _run_mode: &str, _sin
 #[cfg(not(target_os = "windows"))]
 pub fn uninstall_service_uac(_app_handle: &tauri::AppHandle) -> Result<(), String> {
     Err("当前平台不支持系统服务模式".to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn execute_uac_action(_app_handle: &tauri::AppHandle, _action: &str) -> Result<(), String> {
+    Err("当前平台不支持 UAC 提权操作".to_string())
 }
 
 #[cfg(not(target_os = "windows"))]

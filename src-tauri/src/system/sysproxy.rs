@@ -176,7 +176,7 @@ mod win_registry {
     /// 读取注册表 Internet Settings 下的字符串值（REG_SZ）
     ///
     /// 两段式读取：先问字节长度再取内容；长度异常（>4KB）视为无值。
-    fn read_internet_settings_string(name: &str) -> Option<String> {
+    pub(crate) fn read_internet_settings_string(name: &str) -> Option<String> {
         let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
         let mut hkey: *mut std::ffi::c_void = ptr::null_mut();
         unsafe {
@@ -1484,7 +1484,7 @@ fn read_backup_state() -> Result<SysProxyBackup, String> {
 }
 
 /// 把被本应用覆盖的字段还原为用户原值（**不改开关状态**）
-fn restore_backup_fields(backup: &SysProxyBackup, allow_prompt: bool) -> Result<(), String> {
+fn restore_backup_fields(backup: &SysProxyBackup, _allow_prompt: bool) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let commands = mac_sysproxy::build_restore_commands(backup);
@@ -1492,7 +1492,7 @@ fn restore_backup_fields(backup: &SysProxyBackup, allow_prompt: bool) -> Result<
             return Ok(());
         }
         // 还原走 networksetup 批量执行（allow_prompt=false 时纯静默）
-        mac_sysproxy::run_commands(&commands, allow_prompt)
+        mac_sysproxy::run_commands(&commands, _allow_prompt)
     }
     #[cfg(target_os = "windows")]
     {
