@@ -43,4 +43,18 @@ describe("Semantic Translator Utility", () => {
     expect(result.type).toBe("blocked");
     expect(result.outbound).toBe("block");
   });
+
+  it("preserves upload and download speeds", () => {
+    const result = translateConnection({
+      id: "conn-4",
+      destination: "example.com",
+      port: 443,
+      outbound: "proxy",
+      rule: "Match",
+      upload_speed: 10240,
+      download_speed: 204800,
+    });
+    expect(result.upload_speed).toBe(10240);
+    expect(result.download_speed).toBe(204800);
+  });
 });

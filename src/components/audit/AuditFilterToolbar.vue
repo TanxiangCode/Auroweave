@@ -205,13 +205,14 @@
 import BaseIcon from "@/components/common/BaseIcon.vue";
 import { ref, onMounted, onUnmounted, nextTick } from "vue";
 
-export type AuditSortMode = "default" | "time-desc" | "time-asc" | "traffic-desc" | "domain-asc";
+export type AuditSortMode = "default" | "speed-desc" | "traffic-desc" | "time-desc" | "time-asc" | "domain-asc";
 
 const SORT_OPTIONS: Record<AuditSortMode, { label: string }> = {
   default: { label: "默认顺序" },
+  "speed-desc": { label: "实时速率在前" },
+  "traffic-desc": { label: "流量最大在前" },
   "time-desc": { label: "最新连接在前" },
   "time-asc": { label: "最早连接在前" },
-  "traffic-desc": { label: "流量最大在前" },
   "domain-asc": { label: "域名 A→Z" },
 };
 const SORT_OPTION_LIST = Object.entries(SORT_OPTIONS).map(([value, { label }]) => ({
@@ -265,7 +266,7 @@ function updateSortMenuPosition() {
   if (!el) return;
   const rect = el.getBoundingClientRect();
   const MENU_WIDTH = 150;
-  const MENU_MAX_HEIGHT = 160;
+  const MENU_MAX_HEIGHT = 200;
   const openDownward = rect.bottom + 4 + MENU_MAX_HEIGHT <= window.innerHeight;
   sortMenuStyle.value = {
     position: "fixed",

@@ -119,6 +119,12 @@ const sortedRecords = computed(() => {
       );
       if (dir === -1) sorted.reverse();
       break;
+    case "speed-desc": {
+      const speedOf = (r: SemanticAuditRecord) => (r.download_speed || 0) + (r.upload_speed || 0);
+      sorted.sort((a, b) => speedOf(a) - speedOf(b));
+      if (dir === -1) sorted.reverse();
+      break;
+    }
     case "traffic-desc": {
       const trafficOf = (r: SemanticAuditRecord) => (r.download_bytes || 0) + (r.upload_bytes || 0);
       sorted.sort((a, b) => trafficOf(a) - trafficOf(b));
