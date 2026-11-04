@@ -42,6 +42,11 @@
           <span class="rule-badge" v-if="record.ruleMatched">
             {{ record.ruleMatched }}
           </span>
+          <!-- 实时速率徽章：活跃传输时展示，融入徽章流保持行高完全稳定 -->
+          <span class="speed-badge" v-if="hasSpeed" title="当前连接实时传输速率">
+            <span class="speed-text down">↓ {{ formatSpeed(record.download_speed || 0) }}</span>
+            <span class="speed-text up">↑ {{ formatSpeed(record.upload_speed || 0) }}</span>
+          </span>
         </div>
       </div>
     </div>
@@ -55,12 +60,6 @@
           <BaseIcon v-else name="Send" :size="12" />
         </span>
         <span class="outbound-name">{{ outboundDisplayName }}</span>
-      </div>
-
-      <!-- 实时速率（活跃传输时高亮显示） -->
-      <div class="speed-metrics" v-if="hasSpeed" title="当前会话实时传输速率">
-        <span class="speed-text down">↓ {{ formatSpeed(record.download_speed || 0) }}</span>
-        <span class="speed-text up">↑ {{ formatSpeed(record.upload_speed || 0) }}</span>
       </div>
 
       <div class="traffic-metrics" v-if="record.download_bytes > 0 || record.upload_bytes > 0">
@@ -323,21 +322,21 @@ function getBadgeClass(badge: string): string {
   font-variant-numeric: tabular-nums;
 }
 
-.speed-metrics {
-  display: flex;
+.speed-badge {
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   font-size: 10px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
   padding: 1px 6px;
   border-radius: 4px;
   background: var(--surface-raised);
   border: 1px solid var(--border-subtle);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
 }
 
-.speed-text.down { color: var(--accent-cyan-vivid); }
-.speed-text.up { color: var(--accent-purple); }
+.speed-badge .speed-text.down { color: var(--accent-cyan-vivid); }
+.speed-badge .speed-text.up { color: var(--accent-purple); }
 
 .traffic-text.down { color: var(--accent-cyan-vivid); }
 .traffic-text.up { color: var(--accent-purple); }
