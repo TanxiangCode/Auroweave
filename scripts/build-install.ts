@@ -40,7 +40,7 @@ const MAC_APP_DIR = "/Applications";
  * 以 `cargo metadata` 的 target_directory 为准（自动覆盖 CARGO_TARGET_DIR 与
  * 自定义 .cargo/config.toml）；cargo 不可用时退回两个常见布局，并取实际存在的那个。
  */
-function resolveBundleDir(): string {
+function resolveTargetDir(): string {
   const meta = spawnSync("cargo", ["metadata", "--format-version", "1", "--no-deps"], {
     encoding: "utf8",
   });
@@ -48,7 +48,7 @@ function resolveBundleDir(): string {
     try {
       const target = JSON.parse(meta.stdout).target_directory as string | undefined;
       if (target) {
-        return path.join(target, "release", "bundle");
+        return target;
       }
     } catch {
       // metadata 解析失败时走下面的兜底，不该因此中断安装
@@ -56,11 +56,15 @@ function resolveBundleDir(): string {
   }
 
   const candidates = [
-    path.join(ROOT, "target", "release", "bundle"),
-    path.join(ROOT, "src-tauri", "target", "release", "bundle"),
+    path.join(ROOT, "target"),
+    path.join(ROOT, "src-tauri", "target"),
   ];
-  // 都不存在时返回首选（--skip-build 时由调用方给出可读报错）
   return candidates.find((p) => fs.existsSync(p)) ?? candidates[0];
+}
+
+function resolveBundleDir(): string {
+  const targetDir = resolveTargetDir();
+  return path.join(targetDir, "release", "bundle");
 }
 
 // 用 let：buildApp() 会在打包后重新解析一次——构建前目录可能还不存在，
@@ -215,14 +219,132 @@ function ensureCodesignIdentity(): void {
   log(`代码签名身份：${m[2]}  (${m[1]})`);
 }
 
+/**
+ * Windows 平台在构建主程序前，先行编译提权守护进程 AuroDaemon
+ * 并同步拷贝到 src-tauri/resources/AuroDaemon.exe 供 Tauri 打包入资源。
+ */
+function buildWindowsDaemon(): void {
+  if (process.platform !== "win32") return;
+  log("正在编译 Windows 提权守护进程 (AuroDaemon release)...");
+  const res = spawnSync("cargo", ["build", "--release", "-p", "AuroDaemon"], {
+    stdio: "inherit",
+    shell: true,
+  });
+  if (res.error) die(`编译 AuroDaemon 失败：${res.error.message}`);
+  if (res.status !== 0) die(`编译 AuroDaemon 退出码非 0：${res.status}`);
+
+  const targetDir = resolveTargetDir();
+  const builtDaemon = path.join(targetDir, "release", "AuroDaemon.exe");
+  if (!fs.existsSync(builtDaemon)) {
+    die(`未找到编译生成的 AuroDaemon.exe：${builtDaemon}`);
+  }
+
+  const destDir = path.join(ROOT, "src-tauri", "resources");
+  if (!fs.existsSync(destDir)) {
+    fs.mkdirSync(destDir, { recursive: true });
+  }
+  const destDaemon = path.join(destDir, "AuroDaemon.exe");
+  fs.copyFileSync(builtDaemon, destDaemon);
+  log(`已同步 AuroDaemon.exe 到资源目录：${destDaemon}`);
+}
+
+// 记录构建开始前应用是否在运行（Windows 下在构建前即先行退出，防止锁定产物或 TUN 异常阻塞打包）
+let windowsWasRunningBeforeBuild = false;
+
+/**
+ * Windows 下优雅停止正在运行的 Auroweave 及其子进程/计划任务守护进程：
+ * 1. 先发送非强制关闭信号（taskkill /IM auroweave.exe），触发主程序 ExitRequested 钩子通过 IPC
+ *    发送 SHUTDOWN_DAEMON 优雅回收提权的 AuroDaemon 与 sing-box；
+ * 2. 触发 schtasks /end 终止计划任务；
+ * 3. 轮询等待最多 2.5 秒，若仍有残留再降级执行 /F /T 强杀。
+ */
+function stopWindowsRunningProcesses(): void {
+  if (process.platform !== "win32") return;
+  log("Windows：检测到 Auroweave 正在运行，正在优雅退出进程以确保构建与安装不被锁定…");
+  spawnSync("taskkill", ["/IM", "auroweave.exe"], { stdio: "ignore" });
+  spawnSync("schtasks", ["/end", "/tn", "AuroweaveDirectTunTask"], { stdio: "ignore" });
+
+  spawnSync(
+    "powershell",
+    [
+      "-NoProfile",
+      "-Command",
+      "for ($i = 0; $i -lt 10; $i++) { if (-not (Get-Process -Name 'auroweave','AuroDaemon','sing-box*' -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 250 }",
+    ],
+    { stdio: "ignore" }
+  );
+
+  spawnSync("taskkill", ["/F", "/T", "/IM", "auroweave.exe"], { stdio: "ignore" });
+  spawnSync("taskkill", ["/F", "/IM", "sing-box*"], { stdio: "ignore" });
+  spawnSync("taskkill", ["/F", "/IM", "aurodaemon*"], { stdio: "ignore" });
+}
+
+/**
+ * 规范化并清理 src-tauri/sidecar-bin 各平台子目录下的 sing-box 二进制：
+ * 1. 统一重命名为无版本号的标准文件名（Windows 为 sing-box.exe，Unix 为 sing-box）；
+ * 2. 清理所有带版本号的历史遗留内核文件，防止 makensis/打包器重复压缩多份历史内核。
+ */
+function pruneOldSidecarBinaries(): void {
+  const sidecarRoot = path.join(ROOT, "src-tauri", "sidecar-bin");
+  if (!fs.existsSync(sidecarRoot)) return;
+  for (const sub of fs.readdirSync(sidecarRoot, { withFileTypes: true })) {
+    if (!sub.isDirectory()) continue;
+    const platDir = path.join(sidecarRoot, sub.name);
+    const isWindows = sub.name.toLowerCase().includes("windows");
+    const canonicalName = isWindows ? "sing-box.exe" : "sing-box";
+    const canonicalPath = path.join(platDir, canonicalName);
+
+    // 如果尚未存在标准命名的 sing-box，找最新的一份历史文件就地重命名
+    if (!fs.existsSync(canonicalPath)) {
+      const candidates = fs
+        .readdirSync(platDir, { withFileTypes: true })
+        .filter((e) => e.isFile() && e.name.toLowerCase().startsWith("sing-box-"))
+        .map((e) => path.join(platDir, e.name))
+        .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+      if (candidates.length > 0) {
+        try {
+          fs.renameSync(candidates[0], canonicalPath);
+          log(`已规范化内核文件名：${path.relative(ROOT, candidates[0])} → ${canonicalName}`);
+        } catch (e) {
+          log(`⚠ 重命名内核失败：${(e as Error).message}`);
+        }
+      }
+    }
+
+    // 清理所有非标准命名的历史版本内核（如 sing-box-1.14.0-beta.3.exe）
+    for (const entry of fs.readdirSync(platDir, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      if (entry.name !== canonicalName && entry.name.toLowerCase().startsWith("sing-box")) {
+        const stalePath = path.join(platDir, entry.name);
+        try {
+          fs.unlinkSync(stalePath);
+          log(`已清理历史冗余内核：${path.relative(ROOT, stalePath)}`);
+        } catch {
+          // 忽略清理异常
+        }
+      }
+    }
+  }
+}
+
 function buildApp() {
+  if (process.platform === "win32" && isAppRunning()) {
+    windowsWasRunningBeforeBuild = true;
+    stopWindowsRunningProcesses();
+  }
+  pruneOldSidecarBinaries();
+  buildWindowsDaemon();
   log("开始 tauri build（release）…");
   ensureSigningKey();
   ensureCodesignIdentity();
   buildStartedAt = Date.now();
-  // macOS 本地安装直接消费 .app，指定 --bundles app 跳过 DMG 打包与卷挂载，消除 Finder 弹窗并显著提速
+  // macOS 本地安装只消费 .app（跳过 DMG）；Windows 本地安装只消费 NSIS（跳过耗时的 WiX MSI 双重压缩）
   const buildCmd =
-    process.platform === "darwin" ? "npm run build:installer -- --bundles app" : "npm run build:installer";
+    process.platform === "darwin"
+      ? "npm run build:installer -- --bundles app"
+      : process.platform === "win32"
+        ? "npm run build:installer -- --bundles nsis"
+        : "npm run build:installer";
   const res = spawnSync(buildCmd, { stdio: "inherit", shell: true });
   // 打包链是「先出 .app/安装包，再打 dmg、再出更新产物」：后段失败（hdiutil
   // 卡死、磁盘满……）不该顺带葬送安装。本次构建已产出可安装产物就继续装，
@@ -268,13 +390,11 @@ function isAppRunning(): boolean {
 }
 
 function installWindows() {
-  const wasRunning = isAppRunning();
-  if (wasRunning) {
-    log("Windows：检测到 Auroweave 正在运行，正在退出进程以确保安装文件不被锁定…");
-    spawnSync("taskkill", ["/F", "/IM", "auroweave.exe"], { stdio: "ignore" });
-    spawnSync("taskkill", ["/F", "/IM", "sing-box*"], { stdio: "ignore" });
-    spawnSync("taskkill", ["/F", "/IM", "aurodaemon*"], { stdio: "ignore" });
-  } else {
+  const currentlyRunning = isAppRunning();
+  const wasRunning = windowsWasRunningBeforeBuild || currentlyRunning;
+  if (currentlyRunning) {
+    stopWindowsRunningProcesses();
+  } else if (!windowsWasRunningBeforeBuild) {
     log("Windows：Auroweave 未在运行，直接安装…");
   }
 
@@ -305,9 +425,12 @@ function installWindows() {
 
   if (wasRunning) {
     log("Windows：检测到安装前应用处于运行状态，正在重新启动…");
-    const localAppExe = path.join(process.env.LOCALAPPDATA || "", "Programs", APP_NAME, "auroweave.exe");
-    const progAppExe = path.join(process.env.PROGRAMFILES || "", APP_NAME, "auroweave.exe");
-    const targetExe = fs.existsSync(localAppExe) ? localAppExe : fs.existsSync(progAppExe) ? progAppExe : null;
+    const candidates = [
+      path.join(process.env.LOCALAPPDATA || "", APP_NAME, "auroweave.exe"),
+      path.join(process.env.LOCALAPPDATA || "", "Programs", APP_NAME, "auroweave.exe"),
+      path.join(process.env.PROGRAMFILES || "", APP_NAME, "auroweave.exe"),
+    ];
+    const targetExe = candidates.find((p) => fs.existsSync(p)) ?? null;
     if (targetExe) {
       spawnSync("cmd", ["/c", "start", "", targetExe], { stdio: "ignore" });
     }
@@ -420,22 +543,6 @@ function installLinux() {
   } else {
     log("Linux：安装前未运行，保持退出状态");
   }
-}
-
-/** cargo 的 target 目录（workspace 布局下在仓库根），与 resolveBundleDir 同源 */
-function resolveTargetDir(): string {
-  const meta = spawnSync("cargo", ["metadata", "--format-version", "1", "--no-deps"], {
-    encoding: "utf8",
-  });
-  if (meta.status === 0 && meta.stdout) {
-    try {
-      const target = JSON.parse(meta.stdout).target_directory as string | undefined;
-      if (target) return target;
-    } catch {
-      // 解析失败走兜底
-    }
-  }
-  return path.join(ROOT, "target");
 }
 
 /** 递归统计目录占用（KB）。纯 JS 实现，跨平台；不可统计项跳过 */

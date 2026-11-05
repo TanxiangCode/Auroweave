@@ -47,7 +47,7 @@ function getTargetConfig(): TargetConfig {
       archiveType: 'zip',
       targetDir: path.resolve(process.cwd(), 'src-tauri/sidecar-bin/windows-x64'),
       exeName: 'sing-box.exe',
-      destFileName: `sing-box-${VERSION}.exe`,
+      destFileName: 'sing-box.exe',
     };
   }
 
@@ -60,7 +60,7 @@ function getTargetConfig(): TargetConfig {
       archiveType: 'tar.gz',
       targetDir: path.resolve(process.cwd(), `src-tauri/sidecar-bin/macos-${macArch}`),
       exeName: 'sing-box',
-      destFileName: `sing-box-${VERSION}`,
+      destFileName: 'sing-box',
     };
   }
 
@@ -82,7 +82,7 @@ function getTargetConfig(): TargetConfig {
       archiveType: 'tar.gz',
       targetDir: path.resolve(process.cwd(), `src-tauri/sidecar-bin/linux-${dirArch}`),
       exeName: 'sing-box',
-      destFileName: `sing-box-${VERSION}`,
+      destFileName: 'sing-box',
     };
   }
 
@@ -243,6 +243,22 @@ async function main() {
 
     const destinationPath = path.join(config.targetDir, config.destFileName);
     fs.copyFileSync(foundBinary, destinationPath);
+
+    // 清理同目录下旧版本的 sing-box-* 二进制文件，避免多版本并存导致打包体积膨胀
+    for (const entry of fs.readdirSync(config.targetDir, { withFileTypes: true })) {
+      if (
+        entry.isFile() &&
+        (entry.name.startsWith('sing-box-') || (entry.name.startsWith('sing-box') && entry.name !== config.destFileName))
+      ) {
+        const oldPath = path.join(config.targetDir, entry.name);
+        try {
+          fs.unlinkSync(oldPath);
+          console.log(`Removed old sing-box binary: ${oldPath}`);
+        } catch {
+          // 忽略单个旧文件清理失败
+        }
+      }
+    }
 
     // 5. 非 Windows 系统赋予执行权限 (chmod +x)
     if (process.platform !== 'win32') {
