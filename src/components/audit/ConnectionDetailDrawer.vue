@@ -73,7 +73,7 @@
             <div class="meta-item">
               <div class="meta-item-header">
                 <span class="meta-label">连接 ID</span>
-                <button class="btn-copy-action" @click="copyText(record.id)" title="复制连接 ID">
+                <button class="btn-copy-action" title="复制连接 ID" @click="copyText(record.id)">
                   <BaseIcon name="Copy" :size="11" />
                 </button>
               </div>
@@ -84,7 +84,7 @@
             <div class="meta-item">
               <div class="meta-item-header">
                 <span class="meta-label">目标主机 / IP</span>
-                <button class="btn-copy-action" @click="copyText(record.domain)" title="复制目标主机">
+                <button class="btn-copy-action" title="复制目标主机" @click="copyText(record.domain)">
                   <BaseIcon name="Copy" :size="11" />
                 </button>
               </div>
@@ -95,7 +95,7 @@
             <div class="meta-item egress-card">
               <div class="meta-item-header">
                 <span class="meta-label">实际出口节点</span>
-                <button class="btn-copy-action" @click="copyText(actualEgressNode)" title="复制出口节点名称">
+                <button class="btn-copy-action" title="复制出口节点名称" @click="copyText(actualEgressNode)">
                   <BaseIcon name="Copy" :size="11" />
                 </button>
               </div>
@@ -114,7 +114,7 @@
             <div class="meta-item">
               <div class="meta-item-header">
                 <span class="meta-label">出站策略 / 规则</span>
-                <button class="btn-copy-action" @click="copyText(`${record.outbound} (${record.ruleMatched})`)" title="复制出站策略与规则">
+                <button class="btn-copy-action" title="复制出站策略与规则" @click="copyText(`${record.outbound} (${record.ruleMatched})`)">
                   <BaseIcon name="Copy" :size="11" />
                 </button>
               </div>
@@ -124,10 +124,10 @@
             </div>
 
             <!-- 块5: 目标解析 IP -->
-            <div class="meta-item" v-if="record.destinationIP">
+            <div v-if="record.destinationIP" class="meta-item">
               <div class="meta-item-header">
                 <span class="meta-label">目标解析 IP</span>
-                <button class="btn-copy-action" @click="copyText(`${record.destinationIP}:${record.port}`)" title="复制目标解析 IP:端口">
+                <button class="btn-copy-action" title="复制目标解析 IP:端口" @click="copyText(`${record.destinationIP}:${record.port}`)">
                   <BaseIcon name="Copy" :size="11" />
                 </button>
               </div>
@@ -138,7 +138,7 @@
             <div class="meta-item">
               <div class="meta-item-header">
                 <span class="meta-label">网络协议</span>
-                <button class="btn-copy-action" @click="copyText(`${(record.network || 'TCP').toUpperCase()}:${record.port}`)" title="复制协议与端口">
+                <button class="btn-copy-action" title="复制协议与端口" @click="copyText(`${(record.network || 'TCP').toUpperCase()}:${record.port}`)">
                   <BaseIcon name="Copy" :size="11" />
                 </button>
               </div>
@@ -166,10 +166,10 @@
             </div>
 
             <!-- 块11: 可执行文件绝对路径 (全宽完整项) -->
-            <div class="meta-item full-width" v-if="record.processPath">
+            <div v-if="record.processPath" class="meta-item full-width">
               <div class="meta-item-header">
                 <span class="meta-label">可执行文件绝对路径</span>
-                <button class="btn-copy-action" @click="copyText(record.processPath)" title="复制可执行文件绝对路径">
+                <button class="btn-copy-action" title="复制可执行文件绝对路径" @click="copyText(record.processPath)">
                   <BaseIcon name="Copy" :size="11" />
                 </button>
               </div>
@@ -219,8 +219,8 @@
       <div class="drawer-footer">
         <button
           class="btn-footer-action secondary"
-          @click="openQuickRuleModal"
           title="为此域名或 IP 一键添加自定义分流规则"
+          @click="openQuickRuleModal"
         >
           <BaseIcon name="Plus" :size="12" /> 一键添加分流规则
         </button>
@@ -228,8 +228,8 @@
         <button
           v-if="record.process"
           class="btn-footer-action primary"
-          @click="handleAddAppMatrix(record.process)"
           title="将该应用添加到 App-Matrix 进程路由规则"
+          @click="handleAddAppMatrix(record.process)"
         >
           进程分流
         </button>
@@ -237,8 +237,8 @@
         <button
           v-if="isActive"
           class="btn-footer-action danger"
-          @click="handleClose(record.id)"
           title="立即切断此网络连接"
+          @click="handleClose(record.id)"
         >
           切断连接
         </button>
@@ -920,6 +920,11 @@ function handleClose(id: string) {
   outline: none;
 }
 
+.input-sm option {
+  background-color: var(--bg-surface-elevated, #18181b);
+  color: var(--text-primary);
+}
+
 .input-sm:focus {
   border-color: var(--accent-cyan-vivid);
 }
@@ -947,7 +952,8 @@ function handleClose(id: string) {
 
 .btn-sm.submit {
   background: var(--accent-cyan-vivid);
-  color: #fff;
+  color: var(--text-on-cyan-grad);
+  font-weight: 600;
 }
 
 .btn-sm.submit:disabled {

@@ -80,6 +80,9 @@ import {
   Pause,
   Square,
   Sparkles,
+  Edit2,
+  Edit3,
+  Pencil,
   // process-helper 图标库扩展：此前 Bot/Box/Gamepad2/Music 未注册，
   // 全部静默落入 HelpCircle fallback，应用图标显示为问号
   Bot,
@@ -182,6 +185,9 @@ const iconMap: Record<string, any> = {
   Pause,
   Square,
   Sparkles,
+  Edit2,
+  Edit3,
+  Pencil,
   Bot,
   Box,
   Gamepad2,

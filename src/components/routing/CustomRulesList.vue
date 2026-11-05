@@ -99,7 +99,7 @@
             </span>
             <div class="rule-details">
               <span class="payload-text" :title="rule.payload">{{ rule.payload }}</span>
-              <span class="desc-text" v-if="rule.description">{{ rule.description }}</span>
+              <span v-if="rule.description" class="desc-text">{{ rule.description }}</span>
             </div>
           </div>
 
@@ -125,6 +125,15 @@
                 @change="toggleRuleEnabled(rule)"
               />
             </label>
+
+            <!-- 编辑按钮 -->
+            <button
+              class="btn-edit"
+              title="编辑此条规则"
+              @click="openEditModal(rule)"
+            >
+              <BaseIcon name="Edit2" :size="14" />
+            </button>
 
             <!-- 删除按钮 -->
             <button
@@ -156,7 +165,7 @@
                 class="type-radio-btn"
                 :class="{ active: formRule.rule_type === 'domain_suffix' }"
               >
-                <input type="radio" v-model="formRule.rule_type" value="domain_suffix" />
+                <input v-model="formRule.rule_type" type="radio" value="domain_suffix" />
                 <span class="radio-title">域名后缀通配</span>
                 <span class="radio-sub">例如 .github.com, cn</span>
               </label>
@@ -165,7 +174,7 @@
                 class="type-radio-btn"
                 :class="{ active: formRule.rule_type === 'domain' }"
               >
-                <input type="radio" v-model="formRule.rule_type" value="domain" />
+                <input v-model="formRule.rule_type" type="radio" value="domain" />
                 <span class="radio-title">完整域名精准匹配</span>
                 <span class="radio-sub">例如 chatgpt.com</span>
               </label>
@@ -174,7 +183,7 @@
                 class="type-radio-btn"
                 :class="{ active: formRule.rule_type === 'domain_keyword' }"
               >
-                <input type="radio" v-model="formRule.rule_type" value="domain_keyword" />
+                <input v-model="formRule.rule_type" type="radio" value="domain_keyword" />
                 <span class="radio-title">域名关键字匹配</span>
                 <span class="radio-sub">例如 openai, twitter</span>
               </label>
@@ -183,7 +192,7 @@
                 class="type-radio-btn"
                 :class="{ active: formRule.rule_type === 'ip_cidr' }"
               >
-                <input type="radio" v-model="formRule.rule_type" value="ip_cidr" />
+                <input v-model="formRule.rule_type" type="radio" value="ip_cidr" />
                 <span class="radio-title">IP / CIDR 网段</span>
                 <span class="radio-sub">例如 1.1.1.1/32</span>
               </label>
@@ -224,7 +233,7 @@
 
         <div class="modal-footer">
           <button class="btn-modal-cancel" @click="showModal = false">取消</button>
-          <button class="btn-modal-submit" @click="submitRule" :disabled="!formRule.payload.trim()">
+          <button class="btn-modal-submit" :disabled="!formRule.payload.trim()" @click="submitRule">
             保存并热重载
           </button>
         </div>
@@ -380,16 +389,33 @@ function openAddModal() {
   showModal.value = true;
 }
 
+function openEditModal(rule: CustomRuleItem) {
+  isEditing.value = true;
+  formRule.value = {
+    id: rule.id,
+    rule_type: rule.rule_type,
+    payload: rule.payload,
+    outbound_tag: rule.outbound_tag,
+    enabled: rule.enabled,
+    description: rule.description || "",
+  };
+  showModal.value = true;
+}
+
 async function submitRule() {
   if (!formRule.value.payload.trim()) return;
 
+  const editing = isEditing.value;
   const res = await addCustomRule({ ...formRule.value });
   if (res.success) {
-    toast.success("规则已保存", `[${formRule.value.payload}] → ${formRule.value.outbound_tag}`);
+    toast.success(
+      editing ? "规则已更新" : "规则已保存",
+      `[${formRule.value.payload}] → ${formRule.value.outbound_tag}`
+    );
     showModal.value = false;
     await fetchData();
   } else {
-    toast.error("保存规则失败", res.error || "未知异常");
+    toast.error(editing ? "更新规则失败" : "保存规则失败", res.error || "未知异常");
   }
 }
 
@@ -650,6 +676,7 @@ onActivated(() => {
   cursor: pointer;
 }
 
+.btn-edit,
 .btn-delete {
   display: inline-flex;
   align-items: center;
@@ -661,6 +688,11 @@ onActivated(() => {
   cursor: pointer;
   opacity: 0.6;
   transition: opacity 0.15s, color 0.15s;
+}
+
+.btn-edit:hover {
+  opacity: 1;
+  color: var(--accent-cyan-vivid, #00f2fe);
 }
 
 .btn-delete:hover {

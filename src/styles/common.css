@@ -248,7 +248,8 @@ select.form-input:hover {
   border-color: var(--border-strong);
 }
 
-/* 下拉展开后的选项列表：实色底，避免半透明选项浮层（同 --bg-surface-elevated 语义） */
+/* 下拉展开后的选项列表：实色底，避免半透明选项浮层与 Windows 深色模式下的白底错配（同 --bg-surface-elevated 语义） */
+select option,
 select.form-input option {
   background: var(--bg-surface-elevated, var(--layer-1));
   color: var(--text-primary);
