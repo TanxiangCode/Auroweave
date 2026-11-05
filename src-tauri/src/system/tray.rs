@@ -267,9 +267,9 @@ extern "C" {
     fn macos_set_tray_attributed_title(text: *const std::os::raw::c_char);
 }
 
-/// 状态栏双排标题中单行速率槽位宽度：5 字符数值 + 1 字符空格 + 1 字符单位 = 7 字符。
+/// 状态栏双排标题中单行速率槽位宽度：5 字符数值 + 1 字符空格 + 4 字符单位（如 KB/s、 B/s）= 10 字符。
 #[cfg_attr(not(test), allow(dead_code))]
-const TRAY_SPEED_SLOT_WIDTH: usize = 7;
+const TRAY_SPEED_SLOT_WIDTH: usize = 10;
 
 /// 刷新托盘网速显示核心逻辑
 pub fn update_tray_speed_display(app_handle: &AppHandle, up_bps: u64, down_bps: u64, is_active: bool) {
@@ -336,8 +336,9 @@ pub fn update_tray_speed_display(app_handle: &AppHandle, up_bps: u64, down_bps: 
 
 /// 格式化 macOS 状态栏双排标题。
 ///
-/// 上行在第一行、下行在第二行；每行固定 9 字符：箭头(1) + 空格(1) + 数值(5) + 空格(1) + 单位(1)。
-/// 在 SF Mono 等宽字体下，箭头、数值和单位绝对垂直对齐，排版严密稳定，绝不随数值变化位移。
+/// 上行在第一行、下行在第二行；使用纤细优雅的系统箭头 ↑/↓；
+/// 每行固定格式：箭头(1) + 空格(1) + 速率槽位(10) = 12 字符。
+/// 搭配 SF Pro Light 等宽数字字体，上下行绝对垂直居中对齐，排版极致细腻。
 fn format_status_bar_speed(up_bps: u64, down_bps: u64) -> String {
     format!(
         "↑ {}\n↓ {}",
@@ -346,12 +347,15 @@ fn format_status_bar_speed(up_bps: u64, down_bps: u64) -> String {
     )
 }
 
-/// 将速率格式化为固定 7 字符的状态栏槽位：`{number:>5} {unit:<1}`
-/// 例如：`    0 B`、`  512 B`、`  1.5 K`、`  100 K`、` 12.3 M`。
+/// 将速率格式化为固定 10 字符的状态栏槽位：`{number:>5} {unit:<4}`（或 0 时为 ` 0.00  B/s`）。
+/// 例如：` 0.00  B/s`、`  512  B/s`、` 1.50 KB/s`、` 21.9 KB/s`、`  100 KB/s`、` 5.00 MB/s`。
 fn format_speed_slot(bytes_per_sec: u64) -> String {
+    if bytes_per_sec == 0 {
+        return " 0.00  B/s".to_string();
+    }
     let mut value = bytes_per_sec as f64;
-    let mut unit = "B";
-    for next_unit in ["K", "M", "G", "T", "P", "E"] {
+    let mut unit = " B/s";
+    for next_unit in ["KB/s", "MB/s", "GB/s", "TB/s", "PB/s", "EB/s"] {
         if value < 1024.0 {
             break;
         }
@@ -359,17 +363,17 @@ fn format_speed_slot(bytes_per_sec: u64) -> String {
         unit = next_unit;
     }
 
-    if unit == "B" {
-        format!("{:>5} B", bytes_per_sec)
+    if unit == " B/s" {
+        format!("{:>5}  B/s", bytes_per_sec)
     } else {
-        // 100 以下保留一位小数，100 及以上使用整数；先按显示精度舍入，避免 99.99 溢出。
         let rounded_tenths = (value * 10.0).round() / 10.0;
-        let number = if rounded_tenths < 100.0 {
-            format!("{rounded_tenths:.1}")
+        if rounded_tenths < 10.0 {
+            format!("{:>5.2} {}", value, unit)
+        } else if rounded_tenths < 100.0 {
+            format!("{:>5.1} {}", rounded_tenths, unit)
         } else {
-            format!("{value:.0}")
-        };
-        format!("{number:>5} {unit}")
+            format!("{:>5.0} {}", value, unit)
+        }
     }
 }
 
@@ -462,11 +466,11 @@ mod tests {
     fn status_bar_speed_uses_fixed_direction_order() {
         assert_eq!(
             format_status_bar_speed(512, 1536),
-            "↑   512 B\n↓   1.5 K"
+            "↑   512  B/s\n↓  1.50 KB/s"
         );
         assert_eq!(
             format_status_bar_speed(0, 12 * 1024 * 1024),
-            "↑     0 B\n↓  12.0 M"
+            "↑  0.00  B/s\n↓  12.0 MB/s"
         );
     }
 
@@ -491,13 +495,13 @@ mod tests {
             );
         }
 
-        assert_eq!(format_speed_slot(0), "    0 B");
-        assert_eq!(format_speed_slot(1536), "  1.5 K");
-        assert_eq!(format_speed_slot(5 * 1024 * 1024), "  5.0 M");
-        assert_eq!(format_speed_slot(102_390), "  100 K");
-        assert_eq!(format_speed_slot(100 * 1024), "  100 K");
-        assert_eq!(format_speed_slot(3 * 1024 * 1024 * 1024), "  3.0 G");
-        assert_eq!(format_speed_slot(u64::MAX), " 16.0 E");
+        assert_eq!(format_speed_slot(0), " 0.00  B/s");
+        assert_eq!(format_speed_slot(1536), " 1.50 KB/s");
+        assert_eq!(format_speed_slot(5 * 1024 * 1024), " 5.00 MB/s");
+        assert_eq!(format_speed_slot(102_390), "  100 KB/s");
+        assert_eq!(format_speed_slot(100 * 1024), "  100 KB/s");
+        assert_eq!(format_speed_slot(3 * 1024 * 1024 * 1024), " 3.00 GB/s");
+        assert_eq!(format_speed_slot(u64::MAX), " 16.0 EB/s");
     }
 
     #[test]

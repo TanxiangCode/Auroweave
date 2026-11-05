@@ -220,9 +220,10 @@ function buildApp() {
   ensureSigningKey();
   ensureCodesignIdentity();
   buildStartedAt = Date.now();
-  // Windows 下 npm 为 .cmd 批处理文件，直接 spawnSync 会触发 EINVAL（CVE-2024-27980 安全限制），需启用 shell: true
-  // 同时作为完整命令字符串传入，规避 Node 22+ 传递 args 数组时的 DEP0190 弃用警告
-  const res = spawnSync("npm run build:installer", { stdio: "inherit", shell: true });
+  // macOS 本地安装直接消费 .app，指定 --bundles app 跳过 DMG 打包与卷挂载，消除 Finder 弹窗并显著提速
+  const buildCmd =
+    process.platform === "darwin" ? "npm run build:installer -- --bundles app" : "npm run build:installer";
+  const res = spawnSync(buildCmd, { stdio: "inherit", shell: true });
   // 打包链是「先出 .app/安装包，再打 dmg、再出更新产物」：后段失败（hdiutil
   // 卡死、磁盘满……）不该顺带葬送安装。本次构建已产出可安装产物就继续装，
   // 仅有上次残留时照旧退出——installXxx 对「产物缺失」有更具体的报错。
@@ -238,11 +239,44 @@ function buildApp() {
   BUNDLE_DIR = resolveBundleDir();
 }
 
+function isAppRunning(): boolean {
+  if (process.platform === "win32") {
+    try {
+      const res = spawnSync("tasklist", ["/FI", "IMAGENAME eq auroweave.exe"], { encoding: "utf8" });
+      return res.status === 0 && res.stdout.toLowerCase().includes("auroweave.exe");
+    } catch {
+      return false;
+    }
+  }
+  if (process.platform === "darwin") {
+    try {
+      const res = spawnSync("pgrep", ["-f", `${APP_NAME}.app/Contents/MacOS`], { encoding: "utf8" });
+      return res.status === 0 && Boolean(res.stdout && res.stdout.trim().length > 0);
+    } catch {
+      return false;
+    }
+  }
+  if (process.platform === "linux") {
+    try {
+      const res = spawnSync("pgrep", ["-f", APP_NAME.toLowerCase()], { encoding: "utf8" });
+      return res.status === 0 && Boolean(res.stdout && res.stdout.trim().length > 0);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 function installWindows() {
-  log("Windows：正在退出运行中的 Auroweave 实例以确保安装文件不被锁定…");
-  spawnSync("taskkill", ["/F", "/IM", "auroweave.exe"], { stdio: "ignore" });
-  spawnSync("taskkill", ["/F", "/IM", "sing-box*"], { stdio: "ignore" });
-  spawnSync("taskkill", ["/F", "/IM", "aurodaemon*"], { stdio: "ignore" });
+  const wasRunning = isAppRunning();
+  if (wasRunning) {
+    log("Windows：检测到 Auroweave 正在运行，正在退出进程以确保安装文件不被锁定…");
+    spawnSync("taskkill", ["/F", "/IM", "auroweave.exe"], { stdio: "ignore" });
+    spawnSync("taskkill", ["/F", "/IM", "sing-box*"], { stdio: "ignore" });
+    spawnSync("taskkill", ["/F", "/IM", "aurodaemon*"], { stdio: "ignore" });
+  } else {
+    log("Windows：Auroweave 未在运行，直接安装…");
+  }
 
   const exe = findArtifacts([".exe"]);
   // NSIS 产物名为 <App>_<version>_x64-setup.exe，优先用它
@@ -256,21 +290,31 @@ function installWindows() {
       `try { Start-Process -FilePath '${nsisSetup}' -ArgumentList '/S' -Wait -ErrorAction Stop } catch { Start-Process -FilePath '${nsisSetup}' -ArgumentList '/S' -Verb RunAs -Wait }`,
     ]);
     log("安装完成：NSIS installer 已退出");
-    return;
+  } else {
+    const msi = findArtifacts([".msi"]);
+    if (msi.length === 0) die("既没有 NSIS 安装器也没有 MSI 产物，无法安装。");
+    const msiFile = newest(msi, "MSI");
+    log("Windows：静默安装 MSI…");
+    run("powershell", [
+      "-NoProfile",
+      "-Command",
+      `try { Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i','${msiFile}','/qn','/norestart' -Wait -ErrorAction Stop } catch { Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i','${msiFile}','/qn','/norestart' -Verb RunAs -Wait }`,
+    ]);
+    log("安装完成：MSI installed");
   }
 
-  const msi = findArtifacts([".msi"]);
-  if (msi.length === 0) die("既没有 NSIS 安装器也没有 MSI 产物，无法安装。");
-  const msiFile = newest(msi, "MSI");
-  log("Windows：静默安装 MSI…");
-  run("powershell", [
-    "-NoProfile",
-    "-Command",
-    `try { Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i','${msiFile}','/qn','/norestart' -Wait -ErrorAction Stop } catch { Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i','${msiFile}','/qn','/norestart' -Verb RunAs -Wait }`,
-  ]);
-  log("安装完成：MSI installed");
+  if (wasRunning) {
+    log("Windows：检测到安装前应用处于运行状态，正在重新启动…");
+    const localAppExe = path.join(process.env.LOCALAPPDATA || "", "Programs", APP_NAME, "auroweave.exe");
+    const progAppExe = path.join(process.env.PROGRAMFILES || "", APP_NAME, "auroweave.exe");
+    const targetExe = fs.existsSync(localAppExe) ? localAppExe : fs.existsSync(progAppExe) ? progAppExe : null;
+    if (targetExe) {
+      spawnSync("cmd", ["/c", "start", "", targetExe], { stdio: "ignore" });
+    }
+  } else {
+    log("Windows：安装前未运行，保持退出状态");
+  }
 }
-
 
 /** ditto 保留扩展属性与签名，比 cp -R 更适合 macOS .app 覆盖安装 */
 function copyAppArgs(src: string, dest: string): string[] {
@@ -290,8 +334,18 @@ function installMac() {
   const target = path.join(MAC_APP_DIR, `${APP_NAME}.app`);
   log(`macOS：安装 → ${target}`);
 
-  // 关掉正在运行的实例，否则覆盖 .app 会失败
-  spawnSync("pkill", ["-f", `${APP_NAME}.app/Contents/MacOS`], { stdio: "ignore" });
+  const wasRunning = isAppRunning();
+  if (wasRunning) {
+    log("macOS：检测到 Auroweave 正在运行，正在退出进程以安全覆盖安装…");
+    spawnSync("pkill", ["-f", `${APP_NAME}.app/Contents/MacOS`], { stdio: "ignore" });
+    // 等待进程完全释放文件
+    const deadline = Date.now() + 2000;
+    while (isAppRunning() && Date.now() < deadline) {
+      spawnSync("sleep", ["0.1"]);
+    }
+  } else {
+    log("macOS：Auroweave 未在运行，直接覆盖安装…");
+  }
 
   if (fs.existsSync(target)) fs.rmSync(target, { recursive: true, force: true });
   try {
@@ -308,9 +362,24 @@ function installMac() {
   // 本地构建产物带隔离属性会被 Gatekeeper 直接拒绝启动
   spawnSync("xattr", ["-dr", "com.apple.quarantine", target], { stdio: "ignore" });
   log("安装完成：/Applications/Auroweave.app");
+
+  if (wasRunning) {
+    log("macOS：检测到安装前应用处于运行状态，正在重新启动…");
+    spawnSync("open", [target], { stdio: "ignore" });
+  } else {
+    log("macOS：安装前未运行，保持退出状态");
+  }
 }
 
 function installLinux() {
+  const wasRunning = isAppRunning();
+  if (wasRunning) {
+    log("Linux：检测到 Auroweave 正在运行，正在退出进程…");
+    spawnSync("pkill", ["-f", APP_NAME.toLowerCase()], { stdio: "ignore" });
+  } else {
+    log("Linux：Auroweave 未在运行，直接安装…");
+  }
+
   const deb = findArtifacts([".deb"]);
   if (deb.length > 0) {
     const file = newest(deb, "deb");
@@ -323,29 +392,34 @@ function installLinux() {
       if (fs.existsSync("/usr/bin/apt-get")) run("sudo", ["apt-get", "install", "-f", "-y"]);
     }
     log("安装完成：deb");
-    return;
+  } else {
+    const rpm = findArtifacts([".rpm"]);
+    if (rpm.length > 0) {
+      const file = newest(rpm, "rpm");
+      log("Linux：安装 rpm 包…");
+      run("sudo", ["rpm", "-i", "--force", file]);
+      log("安装完成：rpm");
+    } else {
+      // 无包管理器产物时退到 AppImage：用户级安装，不碰系统目录
+      const appimage = findArtifacts([".appimage"]);
+      if (appimage.length === 0) die("未找到 deb / rpm / AppImage 产物，无法安装。");
+      const file = newest(appimage, "AppImage");
+      const binDir = path.join(os.homedir(), ".local", "bin");
+      const dest = path.join(binDir, APP_NAME.toLowerCase());
+      log(`Linux：安装 AppImage → ${dest}`);
+      fs.mkdirSync(binDir, { recursive: true });
+      fs.copyFileSync(file, dest);
+      fs.chmodSync(dest, 0o755);
+      log("安装完成：把该目录加入 PATH 后可直接用 `auroweave` 启动");
+    }
   }
 
-  const rpm = findArtifacts([".rpm"]);
-  if (rpm.length > 0) {
-    const file = newest(rpm, "rpm");
-    log("Linux：安装 rpm 包…");
-    run("sudo", ["rpm", "-i", "--force", file]);
-    log("安装完成：rpm");
-    return;
+  if (wasRunning) {
+    log("Linux：检测到安装前应用处于运行状态，正在重新启动…");
+    spawnSync("gtk-launch", [APP_NAME.toLowerCase()], { stdio: "ignore" });
+  } else {
+    log("Linux：安装前未运行，保持退出状态");
   }
-
-  // 无包管理器产物时退到 AppImage：用户级安装，不碰系统目录
-  const appimage = findArtifacts([".appimage"]);
-  if (appimage.length === 0) die("未找到 deb / rpm / AppImage 产物，无法安装。");
-  const file = newest(appimage, "AppImage");
-  const binDir = path.join(os.homedir(), ".local", "bin");
-  const dest = path.join(binDir, APP_NAME.toLowerCase());
-  log(`Linux：安装 AppImage → ${dest}`);
-  fs.mkdirSync(binDir, { recursive: true });
-  fs.copyFileSync(file, dest);
-  fs.chmodSync(dest, 0o755);
-  log("安装完成：把该目录加入 PATH 后可直接用 `auroweave` 启动");
 }
 
 /** cargo 的 target 目录（workspace 布局下在仓库根），与 resolveBundleDir 同源 */

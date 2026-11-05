@@ -68,10 +68,10 @@ void macos_set_tray_attributed_title(const char *text) {
                 paragraphStyle.hyphenationFactor = 0.0;
 
                 NSDictionary *attributes = @{
-                    NSFontAttributeName: [NSFont monospacedSystemFontOfSize:8.0
-                                                                    weight:NSFontWeightMedium],
+                    NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:9.0
+                                                                          weight:NSFontWeightLight],
                     NSParagraphStyleAttributeName: paragraphStyle,
-                    NSForegroundColorAttributeName: [NSColor labelColor],
+                    NSBaselineOffsetAttributeName: @(-3.2),
                 };
                 attributedTitle = [[[NSAttributedString alloc] initWithString:effectiveTitle
                                                                    attributes:attributes] autorelease];
@@ -96,9 +96,9 @@ void macos_set_tray_attributed_title(const char *text) {
 
                 if (hasText) {
                     if (statusItem) {
-                        // 锁定状态栏总宽度（固定 76.0pt，容纳 18pt 图标 + 边距 + 44.5pt 等宽文字）
+                        // 锁定状态栏总宽度（固定 82.0pt，容纳 18pt 图标 + 边距 + 56.5pt 等宽数字文字）
                         // 宽度严格恒定，无论网速如何变动，其左侧所有图标绝对纹丝不动
-                        statusItem.length = 76.0;
+                        statusItem.length = 82.0;
                     }
                     [button setTitle:@""];
                     [button setAttributedTitle:attributedTitle];
