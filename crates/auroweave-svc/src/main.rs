@@ -95,6 +95,13 @@ fn main() {
             #[cfg(target_os = "windows")]
             {
                 init_file_logging();
+                let _mutex_guard = match acquire_daemon_singleton_mutex() {
+                    Some(h) => h,
+                    None => {
+                        tracing::warn!("检测到已有 AuroDaemon 守护进程实例在运行，当前实例退出");
+                        std::process::exit(3);
+                    }
+                };
                 if let Err(e) = crate::service::run() {
                     error!("运行服务主体失败: {}", e);
                     std::process::exit(1);
@@ -138,6 +145,13 @@ fn main() {
         }
         "run-task" => {
             init_file_logging();
+            let _mutex_guard = match acquire_daemon_singleton_mutex() {
+                Some(h) => h,
+                None => {
+                    tracing::warn!("检测到已有 AuroDaemon 守护进程实例在运行，当前实例退出");
+                    std::process::exit(3);
+                }
+            };
             if let Err(e) = run_direct_task() {
                 error!("运行计划任务模式失败: {}", e);
                 std::process::exit(1);
@@ -280,12 +294,27 @@ fn run_direct_task() -> Result<(), Box<dyn std::error::Error>> {
         // 先检查更新
         updater::check_and_apply_updates();
 
-        let core_manager = crate::core_manager::CoreManager::new();
+        let core_manager = std::sync::Arc::new(crate::core_manager::CoreManager::new());
         core_manager.start(&config_content).await.map_err(|e| format!("启动 sing-box 失败: {}", e))?;
         tracing::info!("sing-box 进程启动成功，任务模式开始挂起。");
         // 落 PID 文件：主程序 stop_direct_tun_task 依据这两个文件按 PID 精确清理
         // 计划任务残留。只有本任务模式写，服务模式不写，二者因此不互相冒名。
         write_task_pid_files(&cache_dir.join("config"), core_manager.get_status().await.1);
+
+        let (ipc_shutdown_tx, ipc_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let (daemon_exit_tx, mut daemon_exit_rx) = tokio::sync::oneshot::channel::<()>();
+
+        #[cfg(target_os = "windows")]
+        {
+            let ipc_server = std::sync::Arc::new(crate::ipc::IpcServer::new_with_shutdown(core_manager.clone(), daemon_exit_tx));
+            tokio::spawn(async move {
+                ipc_server.run(ipc_shutdown_rx).await;
+            });
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (ipc_shutdown_rx, daemon_exit_tx);
+        }
         
         // 读取 parent.pid 文件并监控
         let pid_file = cache_dir.join("config").join("parent.pid");
@@ -321,57 +350,71 @@ fn run_direct_task() -> Result<(), Box<dyn std::error::Error>> {
             tracing::warn!("无法获取父进程创建时间，PID 复用校验退化为仅存活检测。");
         }
 
-        // 挂起进程，并周期性检测父进程是否存活
+        // 挂起进程，并周期性检测父进程是否存活及 sing-box 是否意外退出
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            if parent_pid != 0 {
-                #[cfg(target_os = "windows")]
-                {
-                    // 在 Windows 下通过尝试打开进程句柄来判断存活
-                    unsafe {
-                        use windows_sys::Win32::Foundation::CloseHandle;
-                        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, GetExitCodeProcess};
+            tokio::select! {
+                _ = &mut daemon_exit_rx => {
+                    tracing::info!("收到 IPC SHUTDOWN_DAEMON 指令，任务模式准备退出。");
+                    break;
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
+                    let (status, _) = core_manager.get_status().await;
+                    if !matches!(status, crate::core_manager::CoreStatus::Running | crate::core_manager::CoreStatus::Starting) {
+                        tracing::warn!("托管的 sing-box 已退出 (状态: {:?})，任务模式守护进程随之退出。", status);
+                        break;
+                    }
 
-                        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, parent_pid);
-                        if handle == 0 {
-                            tracing::info!("父进程 {} 已不存在，看门狗触发退出。", parent_pid);
-                            break;
-                        } else {
-                            // PID 复用校验：同 PID 进程的创建时间与初值不符，
-                            // 说明原父进程已退出、PID 已被复用，立即退出看门狗
-                            if let Some(initial) = parent_creation_time {
-                                if get_process_creation_time(parent_pid) != Some(initial) {
-                                    CloseHandle(handle);
-                                    tracing::info!("父进程 PID {} 已被其他进程复用（创建时间变化），看门狗触发退出。", parent_pid);
+                    if parent_pid != 0 {
+                        #[cfg(target_os = "windows")]
+                        {
+                            // 在 Windows 下通过尝试打开进程句柄来判断存活
+                            unsafe {
+                                use windows_sys::Win32::Foundation::CloseHandle;
+                                use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, GetExitCodeProcess};
+
+                                let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, parent_pid);
+                                if handle == 0 {
+                                    tracing::info!("父进程 {} 已不存在，看门狗触发退出。", parent_pid);
                                     break;
+                                } else {
+                                    // PID 复用校验：同 PID 进程的创建时间与初值不符，
+                                    // 说明原父进程已退出、PID 已被复用，立即退出看门狗
+                                    if let Some(initial) = parent_creation_time {
+                                        if get_process_creation_time(parent_pid) != Some(initial) {
+                                            CloseHandle(handle);
+                                            tracing::info!("父进程 PID {} 已被其他进程复用（创建时间变化），看门狗触发退出。", parent_pid);
+                                            break;
+                                        }
+                                    }
+                                    let mut exit_code: u32 = 0;
+                                    if GetExitCodeProcess(handle, &mut exit_code) != 0 && exit_code != 259 { // 259 = STILL_ACTIVE
+                                        tracing::info!("父进程 {} 已退出 (状态码 {})，看门狗触发退出。", parent_pid, exit_code);
+                                        CloseHandle(handle);
+                                        break;
+                                    }
+                                    CloseHandle(handle);
                                 }
                             }
-                            let mut exit_code: u32 = 0;
-                            if GetExitCodeProcess(handle, &mut exit_code) != 0 && exit_code != 259 { // 259 = STILL_ACTIVE
-                                tracing::info!("父进程 {} 已退出 (状态码 {})，看门狗触发退出。", parent_pid, exit_code);
-                                CloseHandle(handle);
+                        }
+                        #[cfg(not(target_os = "windows"))]
+                        {
+                            // Unix 下通过 kill -0 检测进程是否存在（无创建时间校验原语，
+                            // PID 复用风险已知但本平台仅用于开发调试，生产看门狗仅 Windows）
+                            let result = std::process::Command::new("kill")
+                                .arg("-0")
+                                .arg(parent_pid.to_string())
+                                .status();
+                            if !result.map(|s| s.success()).unwrap_or(false) {
+                                tracing::info!("父进程 {} 已不存在，看门狗触发退出。", parent_pid);
                                 break;
                             }
-                            CloseHandle(handle);
                         }
-                    }
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    // Unix 下通过 kill -0 检测进程是否存在（无创建时间校验原语，
-                    // PID 复用风险已知但本平台仅用于开发调试，生产看门狗仅 Windows）
-                    let result = std::process::Command::new("kill")
-                        .arg("-0")
-                        .arg(parent_pid.to_string())
-                        .status();
-                    if !result.map(|s| s.success()).unwrap_or(false) {
-                        tracing::info!("父进程 {} 已不存在，看门狗触发退出。", parent_pid);
-                        break;
                     }
                 }
             }
         }
         
+        let _ = ipc_shutdown_tx.send(());
         // 优雅停止 core_manager
         let _ = core_manager.stop().await;
         // 任务正常收尾：清掉自己的 PID 文件，避免主程序下一次读到陈旧 PID
@@ -452,4 +495,29 @@ fn get_process_creation_time(pid: u32) -> Option<u64> {
         }
         Some(((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64)
     }
+}
+
+/// 获取全局单例互斥体，确保单机只有一个 AuroDaemon 运行实例
+#[cfg(target_os = "windows")]
+fn acquire_daemon_singleton_mutex() -> Option<isize> {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    let name: Vec<u16> = "Global\\AuroweaveDaemonMutex\0".encode_utf16().collect();
+    unsafe {
+        let handle = CreateMutexW(std::ptr::null_mut(), 1, name.as_ptr());
+        if handle == 0 {
+            return None;
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            windows_sys::Win32::Foundation::CloseHandle(handle);
+            return None;
+        }
+        Some(handle)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn acquire_daemon_singleton_mutex() -> Option<isize> {
+    Some(1)
 }

@@ -35,13 +35,10 @@ pub fn active_core_name() -> String {
     "sing-box.exe".to_string()
 }
 
-/// 版本化内核文件名（与 GUI 侧 core_file_name 同规则）
-///
-/// 目前仅由测试引用：它记录的是"两侧必须一致"的命名契约本身。
-/// 服务实际运行时只用稳定入口名 `sing-box.exe`。
+/// 内核文件名（与 GUI 侧 core_file_name 统一对齐，固定为无版本号的稳定文件名）
 #[allow(dead_code)]
-pub fn versioned_core_name(version: &str) -> String {
-    format!("sing-box-{}.exe", version)
+pub fn versioned_core_name(_version: &str) -> String {
+    "sing-box.exe".to_string()
 }
 
 /// 判断文件名是否为"内核本体"（用于识别待回收的历史版本）
@@ -171,7 +168,7 @@ mod tests {
     /// 表现为"升级成功但服务重启后又回到旧内核"。
     #[test]
     fn versioned_name_matches_gui_rule() {
-        assert_eq!(versioned_core_name("1.14.2"), "sing-box-1.14.2.exe");
+        assert_eq!(versioned_core_name("1.14.2"), "sing-box.exe");
         assert_eq!(active_core_name(), "sing-box.exe");
     }
 

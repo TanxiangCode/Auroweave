@@ -57,6 +57,8 @@ struct Manifest {
 /// 白名单（任一前缀匹配即可）：
 /// - `%ProgramData%\Auroweave\bin`（安装/更新锁定目录，SYSTEM/Admin ACL）
 /// - `%ProgramData%\Auroweave\update_staging`（更新暂存目录）
+/// - `%LOCALAPPDATA%\Auroweave` 与 `%LOCALAPPDATA%\Programs\Auroweave`（GUI 用户安装目录）
+/// - `%ProgramFiles%\Auroweave`（GUI 系统安装目录）
 /// - 当前运行中的 AuroDaemon.exe 所在目录（主程序安装目录或锁定 bin 目录；
 ///   由已受信任的本进程路径推导，manifest 无法伪造）
 ///
@@ -73,6 +75,13 @@ fn is_trusted_source(src: &Path) -> bool {
         crate::utils::bin_dir(),
         PathBuf::from(&program_data).join("Auroweave").join("update_staging"),
     ];
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        trusted_dirs.push(PathBuf::from(&local_app_data).join("Auroweave"));
+        trusted_dirs.push(PathBuf::from(&local_app_data).join("Programs").join("Auroweave"));
+    }
+    if let Ok(prog_files) = std::env::var("ProgramFiles") {
+        trusted_dirs.push(PathBuf::from(&prog_files).join("Auroweave"));
+    }
     // 当前运行中的 exe 所在目录（主程序安装目录）
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(exe_dir) = exe_path.parent() {

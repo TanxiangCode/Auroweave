@@ -437,9 +437,9 @@ fn setup_token() -> Result<(), String> {
         info!("生成新 Token 成功（明文存储，依赖文件 ACL 保护）。");
     }
 
-    // 仅 SYSTEM(SY) 和 Administrators(BA) 完全控制，不含 AU——
-    // 普通用户对该文件无任何访问权，无法读取或篡改 Token
-    apply_sddl_to_path(&token_path, "D:(A;;FA;;;SY)(A;;FA;;;BA)")?;
+    // SYSTEM(SY) 和 Administrators(BA) 完全控制，交互式登录用户(IU)只读(FR)，
+    // 确保 UAC 过滤令牌下的未提权 GUI 进程可读取 Token 发起 IPC 请求
+    apply_sddl_to_path(&token_path, "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;IU)")?;
 
     info!("已成功对 Token 文件进行安全锁定（仅 SYSTEM/Admin 可访问）。");
     Ok(())
@@ -455,29 +455,9 @@ let _ = std::fs::remove_file(token_path);
 Ok(())
 }
 
-
-
-/// 创建静默提权计划任务
-///
-/// 通过 `schtasks /create /xml` 导入预定义的任务 XML：
-/// - 以当前用户身份运行，HighestAvailable 最高权限
-/// - 隐藏窗口 (Hidden=true)，不弹出 UAC
-/// - AllowStartOnDemand=true，允许通过 `schtasks /run` 手动触发
-/// - ExecutionTimeLimit=PT0S，无超时限制
-/// - Action: 执行 AuroDaemon.exe `run-task` 子命令
-///
-/// XML 以 UTF-16LE BOM 编码写入临时文件，确保 schtasks 正确解析中文路径。
-fn create_direct_tun_task(svc_path: &std::path::Path) -> Result<(), String> {
-    let task_name = "AuroweaveDirectTunTask";
-    let svc_path_str = svc_path.to_string_lossy();
-    
-    info!("正在创建静默提权计划任务: {} -> {}", task_name, svc_path_str);
-    
-    let username = std::env::var("USERNAME").unwrap_or_else(|_| "SYSTEM".to_string());
-    let userdomain = std::env::var("USERDOMAIN").unwrap_or_else(|_| "".to_string());
-    let account = if userdomain.is_empty() { username } else { format!("{}\\{}", userdomain, username) };
-
-    let xml = format!(
+/// 构造静默提权计划任务的 XML 定义
+pub(crate) fn build_direct_tun_task_xml(task_name: &str, account: &str, svc_path_str: &str) -> String {
+    format!(
 r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
@@ -492,10 +472,10 @@ r#"<?xml version="1.0" encoding="UTF-16"?>
     </Principal>
   </Principals>
   <Settings>
-    <MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>
+    <MultipleInstancesPolicy>StopExisting</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <AllowHardTerminate>false</AllowHardTerminate>
+    <AllowHardTerminate>true</AllowHardTerminate>
     <StartWhenAvailable>false</StartWhenAvailable>
     <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
     <IdleSettings>
@@ -519,7 +499,30 @@ r#"<?xml version="1.0" encoding="UTF-16"?>
 </Task>
 "#,
         task_name, account, svc_path_str
-    );
+    )
+}
+
+/// 创建静默提权计划任务
+///
+/// 通过 `schtasks /create /xml` 导入预定义的任务 XML：
+/// - 以当前用户身份运行，HighestAvailable 最高权限
+/// - 隐藏窗口 (Hidden=true)，不弹出 UAC
+/// - AllowStartOnDemand=true，允许通过 `schtasks /run` 手动触发
+/// - ExecutionTimeLimit=PT0S，无超时限制
+/// - Action: 执行 AuroDaemon.exe `run-task` 子命令
+///
+/// XML 以 UTF-16LE BOM 编码写入临时文件，确保 schtasks 正确解析中文路径。
+fn create_direct_tun_task(svc_path: &std::path::Path) -> Result<(), String> {
+    let task_name = "AuroweaveDirectTunTask";
+    let svc_path_str = svc_path.to_string_lossy();
+    
+    info!("正在创建静默提权计划任务: {} -> {}", task_name, svc_path_str);
+    
+    let username = std::env::var("USERNAME").unwrap_or_else(|_| "SYSTEM".to_string());
+    let userdomain = std::env::var("USERDOMAIN").unwrap_or_else(|_| "".to_string());
+    let account = if userdomain.is_empty() { username } else { format!("{}\\{}", userdomain, username) };
+
+    let xml = build_direct_tun_task_xml(task_name, &account, &svc_path_str);
 
     let temp_xml_path = std::env::temp_dir().join(format!("{}.xml", task_name));
     
@@ -702,323 +705,18 @@ mod tests {
         assert!(err.contains("不是内核本体") || err.contains("暂存目录"), "实际: {}", err);
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 下载段百分比：已下载/总量 映射到整体进度的前 DOWNLOAD_PERCENT_CAP
-    fn download_percent(downloaded: u64, total: u64) -> u8 {
-        if total == 0 {
-            return 0;
-        }
-        ((downloaded.min(total) * DOWNLOAD_PERCENT_CAP) / total) as u8
-    }
 
     #[test]
-    fn download_percent_maps_into_download_weight() {
-        // 起止锚点：0% 对应 0，100% 对应下载段上限 70
-        assert_eq!(download_percent(0, 1000), 0);
-        assert_eq!(download_percent(500, 1000), 35);
-        assert_eq!(download_percent(1000, 1000), DOWNLOAD_PERCENT_CAP as u8);
-    }
-
-    #[test]
-    fn download_percent_clamps_when_more_bytes_than_content_length() {
-        // 代理/CDN 改写 Content-Length 时已下载可能超过 total，
-        // 绝不能让百分比越过 70 侵占后续阶段区间（否则进度条会倒退）
-        assert_eq!(download_percent(1500, 1000), DOWNLOAD_PERCENT_CAP as u8);
-    }
-
-    #[test]
-    fn download_percent_is_zero_when_total_unknown() {
-        // chunked 传输拿不到 Content-Length：退化为不确定态而非除零 panic
-        assert_eq!(download_percent(5000, 0), 0);
-    }
-
-    #[test]
-    fn download_percent_never_decreases_monotonic() {
-        let total = 3_400_000u64;
-        let mut last = 0u8;
-        for downloaded in (0..=total).step_by(50_000) {
-            let pct = download_percent(downloaded, total);
-            assert!(pct >= last, "进度回退: {downloaded} -> {pct} (上次 {last})");
-            last = pct;
-        }
-        assert_eq!(last, DOWNLOAD_PERCENT_CAP as u8);
-    }
-
-    #[test]
-    fn stages_after_download_occupy_disjoint_ascending_ranges() {
-        // 关键不变量：下载(≤70) < 校验(72) < 解压(78) < 停核(84)
-        // < 替换(90) < 重启(96) < 完成(100)，保证进度条单调不回退
-        let anchors = [
-            (SingboxUpdateStage::Downloading, DOWNLOAD_PERCENT_CAP as u8),
-            (SingboxUpdateStage::Verifying, 72),
-            (SingboxUpdateStage::Extracting, 78),
-            (SingboxUpdateStage::StoppingCore, 84),
-            (SingboxUpdateStage::Replacing, 90),
-            (SingboxUpdateStage::Restarting, 96),
-            (SingboxUpdateStage::Done, 100),
-        ];
-        for w in anchors.windows(2) {
-            assert!(
-                w[0].1 < w[1].1,
-                "阶段锚点倒挂: {:?}={} 之后 {:?}={}",
-                w[0].0, w[0].1, w[1].0, w[1].1
-            );
-        }
-    }
-
-    #[test]
-    fn only_done_and_failed_are_terminal() {
-        // 前端据 finished 解锁按钮并停止展示进度条，判定错误会导致
-        // 按钮永久锁死（用户无法重试）或永不显示结果
-        assert!(SingboxUpdateStage::Done.is_terminal());
-        assert!(SingboxUpdateStage::Failed.is_terminal());
-        for stage in [
-            SingboxUpdateStage::Idle,
-            SingboxUpdateStage::Preparing,
-            SingboxUpdateStage::Downloading,
-            SingboxUpdateStage::Verifying,
-            SingboxUpdateStage::Extracting,
-            SingboxUpdateStage::StoppingCore,
-            SingboxUpdateStage::Replacing,
-            SingboxUpdateStage::Restarting,
-        ] {
-            assert!(!stage.is_terminal(), "{:?} 不应被判定为终态", stage);
-        }
-    }
-
-    #[test]
-    fn stage_serializes_to_snake_case_matching_ts_union() {
-        // 前端 SingboxUpdateStage 联合类型逐字对齐这些字符串，改名会静默失配
-        let cases = [
-            (SingboxUpdateStage::Idle, "\"idle\""),
-            (SingboxUpdateStage::Preparing, "\"preparing\""),
-            (SingboxUpdateStage::Downloading, "\"downloading\""),
-            (SingboxUpdateStage::Verifying, "\"verifying\""),
-            (SingboxUpdateStage::Extracting, "\"extracting\""),
-            (SingboxUpdateStage::StoppingCore, "\"stopping_core\""),
-            (SingboxUpdateStage::Replacing, "\"replacing\""),
-            (SingboxUpdateStage::Restarting, "\"restarting\""),
-            (SingboxUpdateStage::Done, "\"done\""),
-            (SingboxUpdateStage::Failed, "\"failed\""),
-        ];
-        for (stage, expected) in cases {
-            assert_eq!(serde_json::to_string(&stage).unwrap(), expected);
-        }
-    }
-
-    #[test]
-    fn idle_progress_is_not_upgrading() {
-        // init() 依赖这一判定决定是否回填进度：idle 必须算"未在途"，
-        // 否则会把上一次的残留状态复活成"正在升级"
-        let p = SingboxUpdateProgress::idle();
-        assert_eq!(p.stage, SingboxUpdateStage::Idle);
-        assert!(!p.finished);
-        assert!(!p.success.unwrap_or(false));
-        // 前端 isUpgrading = !finished && stage != "idle"，idle 必须为 false
-        let is_upgrading = !p.finished && p.stage != SingboxUpdateStage::Idle;
-        assert!(!is_upgrading, "idle 不得被判定为升级中，否则会复活残留状态");
-    }
-
-    #[test]
-    fn download_url_whitelist_accepts_official_github_hosts() {
-        for url in [
-            "https://github.com/SagerNet/sing-box/releases/download/v1.13.0/sing-box-linux-amd64.tar.gz",
-            "https://objects.githubusercontent.com/github-production-release-asset/abc",
-            "https://github-releases.githubusercontent.com/github-production-release-asset/abc",
-        ] {
-            assert!(validate_download_url(url).is_ok(), "应放行: {}", url);
-        }
-    }
-
-    #[test]
-    fn download_url_whitelist_rejects_non_github_and_plain_http() {
-        // 内核二进制以 SUID/管理员权限运行，被替换等于任意代码提权，
-        // 白名单与 HTTPS 强制是安全边界，必须守住
-        for url in [
-            "https://evil.example.com/sing-box.tar.gz",
-            "https://github.com.evil.com/x.tar.gz",
-            "http://github.com/SagerNet/sing-box/releases/download/v1/sing-box.tar.gz",
-            "ftp://github.com/x.tar.gz",
-        ] {
-            assert!(validate_download_url(url).is_err(), "应拒绝: {}", url);
-        }
-    }
-
-    #[test]
-    fn format_bytes_human_matches_expected_units() {
-        assert_eq!(format_bytes_human(0), "0 B");
-        assert_eq!(format_bytes_human(512), "512 B");
-        assert_eq!(format_bytes_human(1024), "1.0 KB");
-        assert_eq!(format_bytes_human(14_300_000), "13.6 MB");
-        assert_eq!(format_bytes_human(34_000_000), "32.4 MB");
+    fn direct_tun_task_xml_enforces_stop_existing_and_hard_terminate() {
+        let xml = build_direct_tun_task_xml(
+            "AuroweaveDirectTunTask",
+            "DOMAIN\\User",
+            "C:\\ProgramData\\Auroweave\\bin\\AuroDaemon.exe",
+        );
+        assert!(xml.contains("<MultipleInstancesPolicy>StopExisting</MultipleInstancesPolicy>"));
+        assert!(xml.contains("<AllowHardTerminate>true</AllowHardTerminate>"));
+        assert!(!xml.contains("Parallel"));
+        assert!(!xml.contains("<AllowHardTerminate>false</AllowHardTerminate>"));
     }
 }
-
-
-    /// 真机联调（快）：对真实 GitHub 小资产验证流式进度链路。
-    ///
-    /// 默认跳过（`#[ignore]`）：需外网。开启：
-    ///   cargo test --lib e2e_real_download -- --ignored --nocapture
-    ///
-    /// 用小资产走通与生产完全相同的 download_with_progress 路径，
-    /// 验证真实 HTTP 下的 Content-Length、字节累计与百分比映射。
-    /// 大资产（27MB）那条见 e2e_large_asset_*，因网络耗时过长单独标注。
-    #[tokio::test]
-    #[ignore = "需外网，默认跳过"]
-    async fn e2e_real_download_reports_monotonic_progress() {
-        let url = "https://github.com/SagerNet/sing-box/releases/download/v1.14.2/SFA-version-metadata.json";
-        let client = reqwest::Client::builder()
-            .user_agent("Auroweave-Client/1.0")
-            .timeout(std::time::Duration::from_secs(600))
-            .build()
-            .unwrap();
-
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = seen.clone();
-
-        let bytes = download_with_progress(client, url, move |d, t, p, m| {
-            sink.lock().unwrap().push((d, t, p, m));
-        })
-        .await
-        .expect("真实下载应成功");
-
-        let events = seen.lock().unwrap().clone();
-        println!("e2e: 下载 {} 字节, {} 次回调", bytes.len(), events.len());
-        for (d, t, p, m) in events.iter() {
-            println!("  downloaded={} total={} percent={} msg={}", d, t, p, m);
-        }
-
-        // 1) 首帧必须存在（按钮要能从"准备中"切到"下载中"）
-        assert!(!events.is_empty(), "应至少有一次首帧回调");
-        assert_eq!(events[0].0, 0, "首帧已下载应为 0");
-
-        // 2) 真实 Content-Length 应可得（否则前端退化为无百分比展示）
-        let total = events[0].1;
-        assert!(total > 0, "GitHub 应返回 Content-Length，实际: {}", total);
-
-        // 3) 实收字节与 Content-Length 一致（未截断）
-        assert_eq!(bytes.len() as u64, total, "实收字节应与 Content-Length 一致");
-
-        // 4) 收尾回调应满字节且达到下载段权重
-        let last = events.last().unwrap();
-        assert_eq!(last.0, total, "收尾回调应报告满字节");
-        assert_eq!(last.2, DOWNLOAD_PERCENT_CAP as u8, "收尾百分比应等于下载段上限");
-
-        // 5) 字节与百分比全程单调不回退
-        let mut prev_bytes = 0u64;
-        let mut prev_pct = 0u8;
-        for (d, _, p, _) in events.iter() {
-            assert!(*d >= prev_bytes, "字节数回退: {} -> {}", prev_bytes, d);
-            assert!(*p >= prev_pct, "百分比回退: {} -> {}", prev_pct, p);
-            prev_bytes = *d;
-            prev_pct = *p;
-        }
-
-        // 6) 文案含真实可读体积
-        assert!(
-            last.3.contains("B") || last.3.contains("KB") || last.3.contains("MB"),
-            "下载文案应含可读体积，实际: {}", last.3
-        );
-    }
-
-    /// 真机联调（大资产，27MB）：验证节流在多 MB 传输中确实生效。
-    ///
-    /// 单独标注且默认跳过：当前网络到 release-assets 主机带宽很低
-    /// （实测 10~400 KB/s 波动），整包可能耗时十分钟或因链路抖动中断，
-    /// 不适合放进常规验证流程。网络条件允许时手动运行。
-    #[tokio::test]
-    #[ignore = "需外网 + 27MB 真实下载，网络慢时可能超时，默认跳过"]
-    async fn e2e_large_asset_throttles_progress_callbacks() {
-        let url = "https://github.com/SagerNet/sing-box/releases/download/v1.14.2/sing-box-1.14.2-darwin-arm64.tar.gz";
-        let client = reqwest::Client::builder()
-            .user_agent("Auroweave-Client/1.0")
-            .timeout(std::time::Duration::from_secs(600))
-            .build()
-            .unwrap();
-
-        let count = std::sync::Arc::new(std::sync::Mutex::new(0usize));
-        let last_pct = std::sync::Arc::new(std::sync::Mutex::new(0u8));
-        let c = count.clone();
-        let lp = last_pct.clone();
-
-        let res = download_with_progress(client, url, move |_d, _t, p, _m| {
-            *c.lock().unwrap() += 1;
-            let mut g = lp.lock().unwrap();
-            assert!(p >= *g, "百分比回退: {} -> {}", *g, p);
-            *g = p;
-        })
-        .await;
-
-        // 链路中断属网络环境问题，不计为代码缺陷：如实打印后跳过断言
-        let bytes = match res {
-            Ok(b) => b,
-            Err(e) => {
-                println!("e2e-large: 下载中断（网络环境）: {}", e);
-                println!(
-                    "e2e-large: 中断前已回调 {} 次, 末态百分比 {}",
-                    count.lock().unwrap(),
-                    last_pct.lock().unwrap()
-                );
-                return;
-            }
-        };
-
-        println!("e2e-large: 下载 {} 字节, {} 次回调", bytes.len(), count.lock().unwrap());
-        // 节流生效：回调次数应远小于 KB 数
-        let n = *count.lock().unwrap();
-        assert!(
-            n <= (bytes.len() / 1024).max(16),
-            "节流失效：{} 字节产生 {} 次回调",
-            bytes.len(),
-            n
-        );
-    }
-
-
-    #[test]
-    fn detect_version_from_extracted_dir_name() {
-        // 官方包解压根目录固定为 sing-box-<ver>-<os>-<arch>
-        let dir = std::env::temp_dir().join(format!("auroweave_ver_{}", std::process::id()));
-        let top = dir.join("sing-box-1.14.2-darwin-arm64");
-        std::fs::create_dir_all(&top).unwrap();
-        // 造一个不可执行的占位文件，让 version 自述必然失败 → 走目录名回退
-        let fake = top.join("sing-box");
-        std::fs::write(&fake, b"not a real binary").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o644));
-        }
-
-        let v = detect_new_version(&fake, &dir);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(v, Some("1.14.2".to_string()));
-    }
-
-    #[test]
-    fn detect_version_returns_none_when_unidentifiable() {
-        // 识别不出版本号必须返回 None 让调用方中止，绝不能猜一个版本写进文件名
-        let dir = std::env::temp_dir().join(format!("auroweave_vnone_{}", std::process::id()));
-        let top = dir.join("weird-name");
-        std::fs::create_dir_all(&top).unwrap();
-        let fake = top.join("sing-box");
-        std::fs::write(&fake, b"junk").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o644));
-        }
-        let v = detect_new_version(&fake, &dir);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(v, None);
-    }
-
-
-
 

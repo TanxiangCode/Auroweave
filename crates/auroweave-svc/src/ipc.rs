@@ -7,7 +7,7 @@
 ///
 /// IPC 服务流程：
 /// 1. **管道创建**：使用 SDDL 安全描述符创建管道，允许 SYSTEM/Administrators 完全控制，
-///    Authenticated Users 读写访问；单管道实例上限 4 个，防止恶意客户端耗尽句柄
+///    交互式登录用户 (IU) 读写访问；单管道实例上限 4 个，防止恶意客户端耗尽句柄
 /// 2. **连接等待**：循环创建管道实例并等待客户端连接
 /// 3. **请求处理**：每个客户端连接 spawn 独立任务处理，支持并发请求
 /// 4. **Token 校验**：以常数时间比较验证请求中的 Token 与安装时生成的明文 Token 是否匹配
@@ -24,9 +24,10 @@
 /// - `GET_STATUS`：查询内核运行状态和 PID
 /// - `RELOAD_CONFIG`：重载配置并重启内核（config 仅接受内嵌配置文本）
 /// - `SHUTDOWN_CORE`：停止内核进程
+/// - `SHUTDOWN_DAEMON`：停止内核进程并退出守护进程
 ///
 /// 安全设计：
-/// - 管道使用 SDDL 限制访问权限，仅允许已认证用户连接
+/// - 管道使用 SDDL 限制访问权限，仅允许交互式登录用户连接
 /// - 每个请求必须携带正确的 Token，防止未授权进程发送指令
 /// - Token 为明文随机 UUID v4，存储于仅 SYSTEM/Admin 可访问的文件中
 ///   （依赖文件 ACL 保护，不再使用硬编码共享密钥加密——加密无意义）
@@ -51,7 +52,7 @@ const MAX_PIPE_INSTANCES: u32 = 4;
 
 #[derive(Debug, serde::Deserialize)]
 pub struct IpcRequest {
-    /// 操作指令: "GET_STATUS" | "RELOAD_CONFIG" | "SHUTDOWN_CORE"
+    /// 操作指令: "GET_STATUS" | "RELOAD_CONFIG" | "SHUTDOWN_CORE" | "SHUTDOWN_DAEMON"
     pub action: String,
     /// 安全令牌（明文，用于身份验证，常数时间比较）
     pub token: String,
@@ -70,6 +71,7 @@ pub struct IpcResponse {
 pub struct IpcServer {
     core_manager: Arc<CoreManager>,
     token: String,
+    daemon_shutdown_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl IpcServer {
@@ -88,7 +90,17 @@ impl IpcServer {
                 String::new()
             }
         };
-        Self { core_manager, token }
+        Self {
+            core_manager,
+            token,
+            daemon_shutdown_tx: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn new_with_shutdown(core_manager: Arc<CoreManager>, shutdown_tx: tokio::sync::oneshot::Sender<()>) -> Self {
+        let mut server = Self::new(core_manager);
+        server.daemon_shutdown_tx = std::sync::Mutex::new(Some(shutdown_tx));
+        server
     }
 
     /// 启动 IPC 服务端并阻塞运行，直到收到关闭信号
@@ -236,6 +248,29 @@ impl IpcServer {
                     info!("内核服务停止成功");
                 }
             }
+            "SHUTDOWN_DAEMON" => {
+                let is_task_mode = self
+                    .daemon_shutdown_tx
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false);
+                if !is_task_mode {
+                    response.success = false;
+                    response.status = "error".to_string();
+                    response.error = Some("系统服务模式不支持 SHUTDOWN_DAEMON".to_string());
+                } else {
+                    info!("请求停止内核服务并退出守护进程...");
+                    if let Err(e) = self.core_manager.stop().await {
+                        error!("停止内核核心服务失败: {}", e);
+                        response.success = false;
+                        response.status = "error".to_string();
+                        response.error = Some(e);
+                    } else {
+                        response.status = "stopped".to_string();
+                        info!("内核服务停止成功，即将触发守护进程退出");
+                    }
+                }
+            }
             _ => {
                 error!("未知指令 action: {}", request.action);
                 response.success = false;
@@ -247,6 +282,14 @@ impl IpcServer {
         let resp_bytes = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
         server.write_all(&resp_bytes).await.map_err(|e| e.to_string())?;
         let _ = server.flush().await;
+
+        if request.action == "SHUTDOWN_DAEMON" {
+            if let Ok(mut guard) = self.daemon_shutdown_tx.lock() {
+                if let Some(tx) = guard.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
 
         Ok(())
     }
@@ -360,9 +403,9 @@ fn create_secure_named_pipe(pipe_name: &str) -> Result<NamedPipeServer, String> 
 
     let pipe_name_w: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
     
-    // SDDL: D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GWGR;;;AU)
-    // SYSTEM(SY) 和 Administrators(BA) 拥有全部权限，Authenticated Users(AU) 拥有读写访问权
-    let sddl = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GWGR;;;AU)";
+    // SDDL: D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GWGR;;;IU)
+    // SYSTEM(SY) 和 Administrators(BA) 拥有全部权限，交互式登录用户(IU)拥有读写访问权
+    let sddl = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GWGR;;;IU)";
     let sddl_w: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
 
     unsafe {
