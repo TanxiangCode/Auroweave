@@ -35,17 +35,13 @@ pub fn is_valid_version(v: &str) -> bool {
         && v.starts_with(|c: char| c.is_ascii_digit())
 }
 
-/// 版本化内核文件名（如 `sing-box-1.14.2` / `sing-box-1.14.2.exe`）
-pub fn core_file_name(version: &str) -> String {
-    debug_assert!(
-        is_valid_version(version),
-        "版本号未校验即拼入路径，存在路径穿越风险: {}",
-        version
-    );
+/// 统一的内核可执行文件名（跨平台与各生命周期统一移除版本号后缀）
+/// Windows 为 `sing-box.exe`，Unix/macOS/Linux 为 `sing-box`
+pub fn core_file_name(_version: &str) -> String {
     if cfg!(target_os = "windows") {
-        format!("sing-box-{}.exe", version)
+        "sing-box.exe".to_string()
     } else {
-        format!("sing-box-{}", version)
+        "sing-box".to_string()
     }
 }
 
@@ -216,12 +212,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn file_name_is_versioned() {
-        // 统一为版本化命名，与 download-singbox.ts 部署约定一致
+    fn file_name_is_unified() {
+        // 统一为固定无版本号命名，确保无论主内核还是探测内核，进程名与文件名始终一致
         if cfg!(target_os = "windows") {
-            assert_eq!(core_file_name("1.14.2"), "sing-box-1.14.2.exe");
+            assert_eq!(core_file_name("1.14.2"), "sing-box.exe");
         } else {
-            assert_eq!(core_file_name("1.14.2"), "sing-box-1.14.2");
+            assert_eq!(core_file_name("1.14.2"), "sing-box");
         }
     }
 
@@ -298,19 +294,13 @@ mod tests {
     /// 表现为"升级显示成功，服务重启后又回退到旧内核"。
     #[test]
     fn naming_rule_matches_service_side_contract() {
-        // AuroDaemon::utils::versioned_core_name / active_core_name 的期望值
-        let expected_versioned = if cfg!(target_os = "windows") {
-            "sing-box-1.14.2.exe"
-        } else {
-            "sing-box-1.14.2"
-        };
-        assert_eq!(core_file_name("1.14.2"), expected_versioned);
-        // 稳定入口名（服务侧安装流程使用）
+        // AuroDaemon::utils::active_core_name 的期望值（两端统一为无版本号的固定文件名）
         let expected_stable = if cfg!(target_os = "windows") {
             "sing-box.exe"
         } else {
             "sing-box"
         };
+        assert_eq!(core_file_name("1.14.2"), expected_stable);
         assert!(is_core_file_name(expected_stable));
     }
 }

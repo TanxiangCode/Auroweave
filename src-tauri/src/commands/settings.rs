@@ -1157,17 +1157,19 @@ pub fn rebuild_config_from_settings(
             modified = true;
         }
 
-        // dns.rules 整块替换：与 ConfigBuilder::build 共用 build_dns_rules
+        // dns.rules 整块替换：与 ConfigBuilder::build 共用 build_dns_rules_with_custom
         // （防两条生成路径漂移的结构性手段）。v2 门控以 route.rule_set 是否
         // 已注册 geoip-cn 为准（上方步骤3刚按文件存在性同步；无订阅态未注册
         // 时不注入 v2 链，match_response 引用未注册 rule-set 会拒载）。
         // 整块替换同时清掉了 legacy 的 www.gstatic.com 强制 local 规则。
-        let new_dns_rules = crate::core::config_builder::build_dns_rules(
+        let custom_rules = crate::commands::routing::load_custom_rules_internal();
+        let new_dns_rules = crate::core::config_builder::build_dns_rules_with_custom(
             &server_domains,
             route_has_geosite,
             route_has_geoip,
             settings.dns_smart_routing_v2,
             is_fake_ip,
+            &custom_rules,
         );
         if dns.get("rules") != Some(&serde_json::json!(new_dns_rules)) {
             dns.insert("rules".to_string(), serde_json::json!(new_dns_rules));
@@ -1758,12 +1760,11 @@ pub async fn service_stop() -> ApiResponse<()> {
 /// 读取系统服务运行日志
 #[tauri::command]
 pub async fn service_read_log() -> ApiResponse<String> {
-    // 守护进程 AuroDaemon 将日志写入 ProgramData/Auroweave/logs/service.log
+    // 守护进程 AuroDaemon 将日志写入 ProgramData/Auroweave/logs/service_yyyyMMdd.log
     // 参见 crates/auroweave-svc/src/main.rs 的 init_file_logging()
-    let log_path = crate::get_log_dir().join("service.log");
-    if !log_path.exists() {
+    let Some(log_path) = crate::commands::logging::resolve_latest_service_log(&crate::get_log_dir()) else {
         return ApiResponse::err("系统服务运行日志文件不存在".to_string(), 404);
-    }
+    };
     match fs::read_to_string(log_path) {
         Ok(c) => ApiResponse::ok(c),
         Err(e) => ApiResponse::err(format!("读取系统服务日志失败: {}", e), 500),

@@ -26,14 +26,35 @@ pub async fn log_read_app(lines: Option<usize>) -> ApiResponse<String> {
     }
 }
 
+/// 定位最新的系统服务日志文件（优先匹配按天轮转的 `service_yyyyMMdd.log`，回退 `service.log`）
+pub fn resolve_latest_service_log(log_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut dated_logs: Vec<std::path::PathBuf> = std::fs::read_dir(log_dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.starts_with("service_") && name.ends_with(".log"))
+        })
+        .collect();
+    dated_logs.sort();
+    if let Some(latest) = dated_logs.pop() {
+        if latest.exists() {
+            return Some(latest);
+        }
+    }
+    let legacy = log_dir.join("service.log");
+    legacy.exists().then_some(legacy)
+}
+
 /// 读取系统服务日志（最近 N 行，默认 500 行）
 #[tauri::command]
 pub async fn log_read_service(lines: Option<usize>) -> ApiResponse<String> {
     let limit = lines.unwrap_or(500);
-    let log_path = crate::get_log_dir().join("service.log");
-    if !log_path.exists() {
+    let Some(log_path) = resolve_latest_service_log(&crate::get_log_dir()) else {
         return ApiResponse::ok(String::new());
-    }
+    };
     match fs::read_to_string(&log_path) {
         Ok(content) => {
             // 返回最后 N 行
@@ -70,12 +91,23 @@ pub async fn log_read_kernel(lines: Option<usize>) -> ApiResponse<String> {
 pub async fn log_clear_all() -> ApiResponse<()> {
     log::info!("[logging] 用户请求清空所有日志文件");
     let log_dir = crate::get_log_dir();
-    let files = [
+    let mut files = vec![
         log_dir.join("auroweave.log"),
         log_dir.join("service.log"),
         log_dir.join("singbox.log"),
         log_dir.join("singbox.log.old"),
     ];
+    if let Ok(entries) = fs::read_dir(&log_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.starts_with("service_") && name.ends_with(".log"))
+            {
+                files.push(p);
+            }
+        }
+    }
     let mut errors: Vec<String> = Vec::new();
     for path in &files {
         if path.exists() {

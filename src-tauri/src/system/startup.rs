@@ -270,6 +270,9 @@ pub async fn apply_core_mode_with_fallback(
                 #[cfg(target_os = "windows")]
                 {
                     // Windows: 通过计划任务静默提权拉起 sing-box TUN
+                    if let Err(e) = crate::system::service_control::stop_direct_tun_task().await {
+                        warn!("[app] 回退前清理计划任务 TUN 残留失败: {}", e);
+                    }
                     if let Err(e) = crate::system::service_control::run_direct_tun_task(app_handle) {
                         error!("[app] 回退直接模式时静默拉起 TUN 失败: {}", e);
                         persist_settings_patch(app_handle, |s| { s.tun_enabled = false; });
@@ -374,7 +377,9 @@ pub async fn apply_core_mode_with_fallback(
         // 无条件调用等于每次启动/改设置/订阅刷新都先杀掉系统服务再重启，
         // 人为放大每次变更的断流窗口，还可能导致服务模式被误降级。
         #[cfg(target_os = "windows")]
-        let _ = crate::system::service_control::stop_direct_tun_task();
+        if let Err(e) = crate::system::service_control::stop_direct_tun_task().await {
+            warn!("[app] 启动前清理计划任务 TUN 残留失败: {}", e);
+        }
 
         // 直连且 TUN 关闭 → sing-box 保持停止，完全释放网络
         // 这是纯直连模式，不启动任何代理进程
@@ -608,6 +613,8 @@ async fn wait_for_singbox_running() -> bool {
 #[cfg(target_os = "windows")]
 async fn cleanup_tun_task_before_fallback() {
     warn!("[app] TUN 计划任务等待超时，先清理计划任务内核再降级为系统代理");
-    let _ = crate::system::service_control::stop_direct_tun_task();
+    if let Err(e) = crate::system::service_control::stop_direct_tun_task().await {
+        warn!("[app] 超时收尾清理计划任务 TUN 残留失败: {}", e);
+    }
     tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
 }

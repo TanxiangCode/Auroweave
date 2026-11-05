@@ -197,6 +197,7 @@ pub fn run() {
             commands::routing::routing_delete_custom_rule,
             commands::routing::routing_export_rules,
             commands::routing::routing_import_rules,
+            commands::routing::routing_extract_parent_domain,
             // 日志管理命令
 
             commands::logging::log_read_app,
@@ -338,11 +339,6 @@ pub fn run() {
                     let is_service = settings.core.run_mode == "service";
                     let sidecar_manager = app_handle.state::<std::sync::Arc<SidecarManager>>().inner().clone();
 
-                    #[cfg(target_os = "windows")]
-                    if !is_service {
-                        let _ = system::service_control::stop_direct_tun_task();
-                    }
-
                     tauri::async_runtime::block_on(async move {
                         let _ = tokio::time::timeout(std::time::Duration::from_millis(1500), async {
                             tokio::join!(
@@ -352,6 +348,10 @@ pub fn run() {
                                     if is_service {
                                         let _ = system::service_control::stop_service();
                                     } else {
+                                        #[cfg(target_os = "windows")]
+                                        {
+                                            let _ = system::service_control::stop_direct_tun_task().await;
+                                        }
                                         let _ = sidecar_manager.stop_silent().await;
                                     }
                                 }

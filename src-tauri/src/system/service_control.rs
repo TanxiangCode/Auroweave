@@ -278,6 +278,9 @@ pub fn execute_uac_action(app_handle: &tauri::AppHandle, action: &str) -> Result
 
 // ============ 计划任务控制方法 (Local 模式静默提权) ============
 
+#[cfg(target_os = "windows")]
+static PROMPTED_TASK_UPGRADE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// 触发预注册的提权计划任务以启动 TUN 模式 sing-box
 ///
 /// 本地模式下 TUN 需要管理员权限创建虚拟网卡，通过预注册的计划任务
@@ -378,6 +381,39 @@ pub fn run_direct_tun_task(app_handle: &tauri::AppHandle) -> Result<(), String> 
     // 计算 AuroDaemon.exe 和 sing-box.exe 的 SHA-256 哈希（带缓存，避免重复计算）
     let svc_hash = compute_sha256(&svc_path);
     let singbox_hash = compute_sha256(&singbox_path);
+
+    // 检查存量计划任务组件是否需要自动升级（单次应用生命周期内最多提示一次 UAC）
+    let need_upgrade = {
+        let token_path = std::path::PathBuf::from(&program_data).join("Auroweave").join("data").join("ipc_token.bin");
+        let token_missing_or_unreadable = !token_path.exists() || std::fs::read_to_string(&token_path).is_err();
+
+        let target_hash = compute_sha256(&target_svc_path);
+        let binary_mismatch = !svc_hash.is_empty() && !target_hash.is_empty() && svc_hash != target_hash;
+
+        let mut query_cmd = std::process::Command::new("schtasks");
+        query_cmd.arg("/query")
+            .arg("/tn")
+            .arg("AuroweaveDirectTunTask")
+            .arg("/xml")
+            .creation_flags(CREATE_NO_WINDOW);
+        let xml_hits_legacy = match query_cmd.output() {
+            Ok(out) => {
+                let stdout = out.stdout;
+                stdout.windows(b"Parallel".len()).any(|w| w == b"Parallel")
+                    || stdout.windows(b"<AllowHardTerminate>false".len()).any(|w| w == b"<AllowHardTerminate>false")
+            }
+            Err(_) => false,
+        };
+
+        token_missing_or_unreadable || binary_mismatch || xml_hits_legacy
+    };
+
+    if need_upgrade && !PROMPTED_TASK_UPGRADE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        log::info!("检测到提权计划任务组件需升级（旧版二进制/XML策略或缺失可读 Token），触发一次 UAC 更新...");
+        if let Err(e) = install_service_uac(app_handle, "local", &singbox_path) {
+            log::warn!("自动升级提权计划任务组件失败: {}", e);
+        }
+    }
     
     let manifest = serde_json::json!({
         "svc_path": svc_path.to_string_lossy(),
@@ -422,6 +458,26 @@ pub fn run_direct_tun_task(app_handle: &tauri::AppHandle) -> Result<(), String> 
 pub async fn stop_direct_tun_task() -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    if let Ok(resp) = crate::core::ipc_client::send_ipc_request("SHUTDOWN_DAEMON", None).await {
+        if resp.success {
+            log::info!("已通过 IPC 发送 SHUTDOWN_DAEMON，等待提权守护进程退出...");
+            for _ in 0..8 {
+                tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+                let status = crate::system::process::check_processes_running(&[
+                    crate::system::process::PROCESS_NAME_DAEMON,
+                    crate::system::process::PROCESS_NAME_SINGBOX,
+                ]);
+                let daemon_alive = *status.get(crate::system::process::PROCESS_NAME_DAEMON).unwrap_or(&false);
+                let sb_alive = *status.get(crate::system::process::PROCESS_NAME_SINGBOX).unwrap_or(&false);
+                if !daemon_alive && !sb_alive {
+                    log::info!("IPC SHUTDOWN_DAEMON 优雅停止完成");
+                    return Ok(());
+                }
+            }
+            log::warn!("IPC SHUTDOWN_DAEMON 等待超时，降级执行 schtasks /end 与进程清理");
+        }
+    }
 
     log::info!("执行 schtasks /end /tn AuroweaveDirectTunTask");
     let mut cmd = std::process::Command::new("schtasks");
@@ -630,7 +686,7 @@ pub fn run_direct_tun_task(_app_handle: &tauri::AppHandle) -> Result<(), String>
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn stop_direct_tun_task() -> Result<(), String> {
+pub async fn stop_direct_tun_task() -> Result<(), String> {
     Err("当前平台不支持静默提权任务".to_string())
 }
 
