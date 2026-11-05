@@ -197,6 +197,27 @@
           <div class="form-group-sm">
             <label>匹配目标</label>
             <input v-model="quickRuleForm.payload" type="text" class="input-sm" />
+            <div
+              v-if="quickRuleForm.rule_type === 'domain_suffix' && suggestedParentDomain"
+              class="quick-domain-suggestion"
+            >
+              <button
+                v-if="quickRuleForm.payload !== suggestedParentDomain"
+                type="button"
+                class="btn-domain-suggestion"
+                @click="quickRuleForm.payload = suggestedParentDomain!"
+              >
+                建议通配主域: <strong>{{ suggestedParentDomain }}</strong>
+              </button>
+              <button
+                v-else-if="record && record.domain.trim() !== suggestedParentDomain"
+                type="button"
+                class="btn-domain-suggestion"
+                @click="quickRuleForm.payload = record.domain.trim()"
+              >
+                还原完整子域: <strong>{{ record.domain.trim() }}</strong>
+              </button>
+            </div>
           </div>
           <div class="form-group-sm">
             <label>分流出站策略</label>
@@ -255,7 +276,7 @@ import { useRouter } from "vue-router";
 import type { SemanticAuditRecord } from "@/utils/semantic-translator";
 import { isEmojiIcon } from "@/utils/process-helper";
 import { getNativeAppIcon } from "@/utils/app-icon-cache";
-import { addCustomRule, type CustomRuleItem } from "@/api/ipc/routing";
+import { addCustomRule, extractParentDomain, type CustomRuleItem } from "@/api/ipc/routing";
 import { useToast } from "@/composables/useToast";
 import { useProxyStore } from "@/stores/proxy.store";
 
@@ -390,6 +411,7 @@ const topologySteps = computed(() => {
 
 const showQuickRuleModal = ref(false);
 const isSavingRule = ref(false);
+const suggestedParentDomain = ref<string | null>(null);
 const quickRuleForm = reactive<{
   rule_type: CustomRuleItem["rule_type"];
   payload: string;
@@ -400,15 +422,27 @@ const quickRuleForm = reactive<{
   outbound_tag: "proxy",
 });
 
-function openQuickRuleModal() {
+async function openQuickRuleModal() {
   if (!props.record) return;
   const target = props.record.domain.trim();
   const isIp = /^(\d{1,3}\.){3}\d{1,3}$/.test(target) || target.includes(":");
   
+  suggestedParentDomain.value = null;
   quickRuleForm.rule_type = isIp ? "ip_cidr" : "domain_suffix";
   quickRuleForm.payload = isIp && !target.includes("/") ? `${target}/32` : target;
   quickRuleForm.outbound_tag = props.record.type === "blocked" ? "block" : props.record.type === "direct" ? "direct" : "proxy";
   showQuickRuleModal.value = true;
+
+  if (!isIp) {
+    try {
+      const res = await extractParentDomain(target);
+      if (res.success && res.data && res.data.toLowerCase() !== target.toLowerCase()) {
+        suggestedParentDomain.value = res.data;
+      }
+    } catch {
+      suggestedParentDomain.value = null;
+    }
+  }
 }
 
 async function handleSaveQuickRule() {
@@ -927,6 +961,26 @@ function handleClose(id: string) {
 
 .input-sm:focus {
   border-color: var(--accent-cyan-vivid);
+}
+
+.quick-domain-suggestion {
+  margin-top: 4px;
+}
+
+.btn-domain-suggestion {
+  background: var(--surface-inset);
+  border: 1px dashed var(--accent-cyan-vivid);
+  color: var(--accent-cyan-vivid);
+  font-size: 10px;
+  border-radius: 4px;
+  padding: 3px 8px;
+  cursor: pointer;
+  text-align: left;
+  transition: all 0.2s;
+}
+
+.btn-domain-suggestion:hover {
+  background: var(--surface-raised);
 }
 
 .popover-footer {

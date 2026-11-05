@@ -95,3 +95,8 @@ export async function getSpeedtestHistory(
 > {
   return await invokeWithTimeout("speedtest_get_history", { nodeTag, limit });
 }
+
+/** 提取域名的顶级可注册主域名后缀 */
+export async function extractParentDomain(domain: string): Promise<ApiResponse<string | null>> {
+  return await invokeWithTimeout("routing_extract_parent_domain", { domain });
+}

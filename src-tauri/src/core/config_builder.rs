@@ -708,14 +708,16 @@ pub fn make_region_group_tag(region: &str) -> String {
             .map(|p| std::path::Path::new(p).exists())
             .unwrap_or(false);
 
-        // dns.rules 与 rebuild_config_from_settings 共用 build_dns_rules（防两路径漂移）
+        // dns.rules 与 rebuild_config_from_settings 共用 build_dns_rules_with_custom（防两路径漂移）
         let is_fake_ip = self.dns_mode.trim().to_lowercase() != "realip";
-        let dns_rules = build_dns_rules(
+        let custom_rules = crate::commands::routing::load_custom_rules_internal();
+        let dns_rules = build_dns_rules_with_custom(
             &server_domains,
             has_geosite,
             has_geoip,
             self.dns_smart_routing_v2,
             is_fake_ip,
+            &custom_rules,
         );
 
         let mut rule_set_config = Vec::new();
@@ -1177,6 +1179,18 @@ pub fn build_dns_rules(
     smart_v2: bool,
     is_fake_ip: bool,
 ) -> Vec<Value> {
+    build_dns_rules_with_custom(server_domains, has_geosite, has_geoip, smart_v2, is_fake_ip, &[])
+}
+
+/// 构建包含自定义直连规则的 dns.rules 规则列表
+pub fn build_dns_rules_with_custom(
+    server_domains: &[String],
+    has_geosite: bool,
+    has_geoip: bool,
+    smart_v2: bool,
+    is_fake_ip: bool,
+    custom_rules: &[crate::commands::routing::CustomRuleItem],
+) -> Vec<Value> {
     let mut rules = vec![
         // Direct 模式全量本地解析（与 route 的 clash_mode 单一真相源对齐）：
         // TUN 下系统 DNS 劫持的查询在 Direct 模式走 local，不依赖 remote DoH / fakeip
@@ -1230,6 +1244,55 @@ pub fn build_dns_rules(
             rules.push(json!({ "domain_suffix": parent_suffixes, "match_response": true, "action": "respond" }));
             rules.push(json!({ "domain_suffix": parent_suffixes, "action": "route", "server": "bootstrap", "disable_cache": true }));
         }
+    }
+
+    // 筛选自定义直连规则（域名类直连提前路由至 local 解析，避免在 Fake-IP 下分配虚假 IP 或走污染的 remote DoH）
+    let mut direct_domains = Vec::new();
+    let mut direct_suffixes = Vec::new();
+    let mut direct_keywords = Vec::new();
+    let mut direct_regexes = Vec::new();
+
+    for cr in custom_rules {
+        if !cr.enabled || cr.outbound_tag.trim() != "direct" || cr.payload.trim().is_empty() {
+            continue;
+        }
+        let payload = cr.payload.trim().to_string();
+        match cr.rule_type.as_str() {
+            "domain" => {
+                if !direct_domains.contains(&payload) {
+                    direct_domains.push(payload);
+                }
+            }
+            "domain_suffix" => {
+                if !direct_suffixes.contains(&payload) {
+                    direct_suffixes.push(payload);
+                }
+            }
+            "domain_keyword" => {
+                if !direct_keywords.contains(&payload) {
+                    direct_keywords.push(payload);
+                }
+            }
+            "domain_regex" => {
+                if !direct_regexes.contains(&payload) {
+                    direct_regexes.push(payload);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !direct_domains.is_empty() {
+        rules.push(json!({ "domain": direct_domains, "action": "route", "server": "local" }));
+    }
+    if !direct_suffixes.is_empty() {
+        rules.push(json!({ "domain_suffix": direct_suffixes, "action": "route", "server": "local" }));
+    }
+    if !direct_keywords.is_empty() {
+        rules.push(json!({ "domain_keyword": direct_keywords, "action": "route", "server": "local" }));
+    }
+    if !direct_regexes.is_empty() {
+        rules.push(json!({ "domain_regex": direct_regexes, "action": "route", "server": "local" }));
     }
 
     if smart_v2 && has_geoip {
@@ -2054,7 +2117,10 @@ mod tests {
         assert!(!suffix_rules.is_empty(), "应生成主根域通配规则");
         let suffix_local: Vec<&&Value> = suffix_rules
             .iter()
-            .filter(|r| r.get("server").and_then(|s| s.as_str()) == Some("local"))
+            .filter(|r| {
+                r.get("server").and_then(|s| s.as_str()) == Some("local")
+                    && r.get("match_response") == Some(&json!(true))
+            })
             .collect();
         assert_eq!(
             suffix_local.len(),
@@ -2779,5 +2845,141 @@ mod tests {
             "自身进程保护规则必须严格限定在 tun-in 入站，绝不能拦截 mixed 代理"
         );
         assert_eq!(self_rule["outbound"], "direct");
+    }
+
+    #[test]
+    fn test_build_dns_rules_with_custom_direct_domains_before_fakeip_and_v2() {
+        use crate::commands::routing::CustomRuleItem;
+
+        let custom_rules = vec![
+            CustomRuleItem {
+                id: "1".to_string(),
+                rule_type: "domain".to_string(),
+                payload: "direct.example.com".to_string(),
+                outbound_tag: "direct".to_string(),
+                enabled: true,
+                description: None,
+            },
+            CustomRuleItem {
+                id: "2".to_string(),
+                rule_type: "domain_suffix".to_string(),
+                payload: "direct-suffix.com".to_string(),
+                outbound_tag: "direct".to_string(),
+                enabled: true,
+                description: None,
+            },
+            CustomRuleItem {
+                id: "3".to_string(),
+                rule_type: "domain_keyword".to_string(),
+                payload: "direct-keyword".to_string(),
+                outbound_tag: "direct".to_string(),
+                enabled: true,
+                description: None,
+            },
+            CustomRuleItem {
+                id: "4".to_string(),
+                rule_type: "domain_regex".to_string(),
+                payload: "^direct.*\\.com$".to_string(),
+                outbound_tag: "direct".to_string(),
+                enabled: true,
+                description: None,
+            },
+            // 以下规则不应进入 dns.rules
+            CustomRuleItem {
+                id: "5".to_string(),
+                rule_type: "ip_cidr".to_string(),
+                payload: "1.1.1.1/32".to_string(),
+                outbound_tag: "direct".to_string(),
+                enabled: true,
+                description: None,
+            },
+            CustomRuleItem {
+                id: "6".to_string(),
+                rule_type: "domain".to_string(),
+                payload: "proxy.example.com".to_string(),
+                outbound_tag: "proxy".to_string(),
+                enabled: true,
+                description: None,
+            },
+            CustomRuleItem {
+                id: "7".to_string(),
+                rule_type: "domain".to_string(),
+                payload: "disabled.example.com".to_string(),
+                outbound_tag: "direct".to_string(),
+                enabled: false,
+                description: None,
+            },
+        ];
+
+        let rules = build_dns_rules_with_custom(
+            &["server.example.com".to_string()],
+            true,
+            true,
+            true,
+            true,
+            &custom_rules,
+        );
+
+        // 验证 4 类 direct 规则均存在且 action: route, server: local
+        let domain_rule_idx = rules.iter().position(|r| {
+            r.get("domain")
+                .and_then(|d| d.as_array())
+                .is_some_and(|arr| arr.iter().any(|v| v == "direct.example.com"))
+                && r.get("action") == Some(&json!("route"))
+                && r.get("server") == Some(&json!("local"))
+        }).expect("应存在 direct domain 规则且指向 local");
+
+        let suffix_rule_idx = rules.iter().position(|r| {
+            r.get("domain_suffix")
+                .and_then(|d| d.as_array())
+                .is_some_and(|arr| arr.iter().any(|v| v == "direct-suffix.com"))
+                && r.get("action") == Some(&json!("route"))
+                && r.get("server") == Some(&json!("local"))
+        }).expect("应存在 direct domain_suffix 规则且指向 local");
+
+        let keyword_rule_idx = rules.iter().position(|r| {
+            r.get("domain_keyword")
+                .and_then(|d| d.as_array())
+                .is_some_and(|arr| arr.iter().any(|v| v == "direct-keyword"))
+                && r.get("action") == Some(&json!("route"))
+                && r.get("server") == Some(&json!("local"))
+        }).expect("应存在 direct domain_keyword 规则且指向 local");
+
+        let regex_rule_idx = rules.iter().position(|r| {
+            r.get("domain_regex")
+                .and_then(|d| d.as_array())
+                .is_some_and(|arr| arr.iter().any(|v| v == "^direct.*\\.com$"))
+                && r.get("action") == Some(&json!("route"))
+                && r.get("server") == Some(&json!("local"))
+        }).expect("应存在 direct domain_regex 规则且指向 local");
+
+        // 验证排在 smart_v2 的 evaluate 之前
+        let v2_evaluate_idx = rules.iter().position(|r| {
+            r.get("action") == Some(&json!("evaluate")) && r.get("server") == Some(&json!("local"))
+        }).expect("应存在 v2 evaluate 规则");
+
+        // 验证排在 fakeip 规则之前
+        let fakeip_idx = rules.iter().position(|r| {
+            r.get("server") == Some(&json!("fakeip"))
+        }).expect("应存在 fakeip 规则");
+
+        assert!(domain_rule_idx < v2_evaluate_idx);
+        assert!(suffix_rule_idx < v2_evaluate_idx);
+        assert!(keyword_rule_idx < v2_evaluate_idx);
+        assert!(regex_rule_idx < v2_evaluate_idx);
+
+        assert!(domain_rule_idx < fakeip_idx);
+        assert!(suffix_rule_idx < fakeip_idx);
+        assert!(keyword_rule_idx < fakeip_idx);
+        assert!(regex_rule_idx < fakeip_idx);
+
+        // 验证 proxy/disabled/ip_cidr 规则不进入 dns.rules
+        for r in &rules {
+            if let Some(d) = r.get("domain").and_then(|d| d.as_array()) {
+                assert!(!d.iter().any(|v| v == "proxy.example.com"));
+                assert!(!d.iter().any(|v| v == "disabled.example.com"));
+            }
+            assert!(r.get("ip_cidr").is_none());
+        }
     }
 }

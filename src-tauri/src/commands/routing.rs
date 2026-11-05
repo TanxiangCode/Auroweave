@@ -427,3 +427,10 @@ pub async fn routing_import_rules(
     );
     Ok(ApiResponse::ok((imported_count, skipped)))
 }
+
+/// 提取域名的顶级可注册主域名后缀（供前端快捷分流建议复用）
+#[tauri::command]
+pub fn routing_extract_parent_domain(domain: String) -> ApiResponse<Option<String>> {
+    let suffix = crate::core::config_builder::extract_registrable_parent_suffix(&domain);
+    ApiResponse::ok(suffix)
+}
