@@ -1,13 +1,148 @@
 use std::sync::Mutex;
 use tauri::{
-    menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder},
+    menu::{CheckMenuItem, CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Manager,
 };
+use tauri_plugin_opener::OpenerExt;
 use tracing::info;
 use crate::commands::settings::settings_get_internal;
 
 pub const TRAY_ID: &str = "auroweave-tray";
+
+pub const MENU_ID_SHOW_WINDOW: &str = "show_window";
+pub const MENU_ID_OPEN_SETTINGS: &str = "open_settings";
+pub const MENU_ID_INBOUND_SYSTEM: &str = "inbound_system";
+pub const MENU_ID_INBOUND_TUN: &str = "inbound_tun";
+pub const MENU_ID_INBOUND_NONE: &str = "inbound_none";
+pub const MENU_ID_MODE_RULE: &str = "mode_rule";
+pub const MENU_ID_MODE_GLOBAL: &str = "mode_global";
+pub const MENU_ID_MODE_DIRECT: &str = "mode_direct";
+pub const MENU_ID_COPY_TERMINAL_CMD: &str = "copy_terminal_cmd";
+pub const MENU_ID_OPEN_CONFIG_DIR: &str = "open_config_dir";
+pub const MENU_ID_RESTART_KERNEL: &str = "restart_kernel";
+pub const MENU_ID_QUIT_APP: &str = "quit_app";
+
+/// 托盘动态状态菜单项句柄集合（用于实时同步勾选状态）
+#[derive(Clone)]
+struct TrayMenuControls {
+    inbound_system_item: CheckMenuItem<tauri::Wry>,
+    inbound_tun_item: CheckMenuItem<tauri::Wry>,
+    inbound_none_item: CheckMenuItem<tauri::Wry>,
+    mode_rule_item: CheckMenuItem<tauri::Wry>,
+    mode_global_item: CheckMenuItem<tauri::Wry>,
+    mode_direct_item: CheckMenuItem<tauri::Wry>,
+}
+
+static TRAY_MENU_CONTROLS: Mutex<Option<TrayMenuControls>> = Mutex::new(None);
+
+/// 计算当前生效的流量接管三态模式（"system" | "tun" | "none"）
+fn resolve_current_inbound_mode(app_handle: &AppHandle) -> &'static str {
+    let settings = settings_get_internal(app_handle);
+    if settings.tun_enabled || settings.inbound_mode == "tun" {
+        "tun"
+    } else if settings.inbound_mode == "none" {
+        "none"
+    } else {
+        "system"
+    }
+}
+
+/// 同步托盘右键菜单中所有勾选项的实时状态（系统代理、TUN 模式、分流模式）
+pub fn sync_tray_menu_state(app_handle: &AppHandle) {
+    let controls = {
+        let guard = TRAY_MENU_CONTROLS.lock().unwrap_or_else(|p| p.into_inner());
+        guard.clone()
+    };
+    if let Some(controls) = controls {
+        let settings = settings_get_internal(app_handle);
+        let inbound = resolve_current_inbound_mode(app_handle);
+        let mode = settings.proxy_mode.as_str();
+
+        let _ = controls.inbound_system_item.set_checked(inbound == "system");
+        let _ = controls.inbound_tun_item.set_checked(inbound == "tun");
+        let _ = controls.inbound_none_item.set_checked(inbound == "none");
+
+        let _ = controls.mode_rule_item.set_checked(mode == "rule");
+        let _ = controls.mode_global_item.set_checked(mode == "global");
+        let _ = controls.mode_direct_item.set_checked(mode == "direct");
+    }
+}
+
+/// 将文本写入操作系统系统剪贴板
+fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        let mut child = std::process::Command::new("pbcopy")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("启动 pbcopy 失败: {}", e))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes()).map_err(|e| format!("写入剪贴板失败: {}", e))?;
+        }
+        let status = child.wait().map_err(|e| format!("等待 pbcopy 退出失败: {}", e))?;
+        if !status.success() {
+            return Err("pbcopy 执行失败".to_string());
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::io::Write;
+        let mut child = std::process::Command::new("clip")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("启动 clip 失败: {}", e))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes()).map_err(|e| format!("写入剪贴板失败: {}", e))?;
+        }
+        let status = child.wait().map_err(|e| format!("等待 clip 退出失败: {}", e))?;
+        if !status.success() {
+            return Err("clip 执行失败".to_string());
+        }
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::io::Write;
+        let mut cmd = std::process::Command::new("wl-copy");
+        let spawned = cmd.stdin(std::process::Stdio::piped()).spawn();
+        let mut child = match spawned {
+            Ok(c) => c,
+            Err(_) => {
+                std::process::Command::new("xclip")
+                    .args(["-selection", "clipboard"])
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()
+                    .map_err(|e| format!("启动剪贴板工具失败: {}", e))?
+            }
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes()).map_err(|e| format!("写入剪贴板失败: {}", e))?;
+        }
+        let _ = child.wait();
+        Ok(())
+    }
+}
+
+/// 根据操作系统生成适配终端的代理导出命令
+fn generate_terminal_proxy_cmd(port: u16) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        format!(
+            "$env:http_proxy=\"http://127.0.0.1:{0}\"; $env:https_proxy=\"http://127.0.0.1:{0}\"; $env:all_proxy=\"socks5://127.0.0.1:{0}\"",
+            port
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        format!(
+            "export http_proxy=http://127.0.0.1:{0} https_proxy=http://127.0.0.1:{0} all_proxy=socks5://127.0.0.1:{0}",
+            port
+        )
+    }
+}
 
 /// 托盘设置 TTL 缓存：避免每次流量刷新（最高频 1s/次）都重读 settings.json
 ///
@@ -51,27 +186,69 @@ fn tray_settings_cached(app_handle: &AppHandle) -> (bool, u16) {
 
 /// 初始化系统托盘与右键菜单
 pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
-    let show_item = MenuItemBuilder::with_id("show_window", "显示主界面").build(app)?;
-    let settings_item = MenuItemBuilder::with_id("open_settings", "偏好设置...").build(app)?;
+    let settings = settings_get_internal(app);
+    let initial_mode = settings.proxy_mode.as_str();
 
-    // 代理模式切换子菜单
-    let mode_rule = MenuItemBuilder::with_id("mode_rule", "规则分流 (Rule)").build(app)?;
-    let mode_global = MenuItemBuilder::with_id("mode_global", "全局代理 (Global)").build(app)?;
-    let mode_direct = MenuItemBuilder::with_id("mode_direct", "大陆直连 (Direct)").build(app)?;
+    // 1. 窗口与设置入口
+    let show_item = MenuItemBuilder::with_id(MENU_ID_SHOW_WINDOW, "显示主窗口").build(app)?;
+    let settings_item = MenuItemBuilder::with_id(MENU_ID_OPEN_SETTINGS, "偏好设置...").build(app)?;
 
-    let mode_submenu = SubmenuBuilder::new(app, "代理分流模式")
+    // 2. 流量接管三态与分流模式二级子菜单
+    let current_inbound = resolve_current_inbound_mode(app);
+    let inbound_system = CheckMenuItemBuilder::with_id(MENU_ID_INBOUND_SYSTEM, "系统代理")
+        .checked(current_inbound == "system")
+        .build(app)?;
+    let inbound_tun = CheckMenuItemBuilder::with_id(MENU_ID_INBOUND_TUN, "TUN 虚拟网卡")
+        .checked(current_inbound == "tun")
+        .build(app)?;
+    let inbound_none = CheckMenuItemBuilder::with_id(MENU_ID_INBOUND_NONE, "仅代理 (不接管系统)")
+        .checked(current_inbound == "none")
+        .build(app)?;
+
+    let inbound_submenu = SubmenuBuilder::new(app, "流量接管")
+        .item(&inbound_system)
+        .item(&inbound_tun)
+        .item(&inbound_none)
+        .build()?;
+
+    let mode_rule = CheckMenuItemBuilder::with_id(MENU_ID_MODE_RULE, "规则分流")
+        .checked(initial_mode == "rule")
+        .build(app)?;
+    let mode_global = CheckMenuItemBuilder::with_id(MENU_ID_MODE_GLOBAL, "全局代理")
+        .checked(initial_mode == "global")
+        .build(app)?;
+    let mode_direct = CheckMenuItemBuilder::with_id(MENU_ID_MODE_DIRECT, "直接连接")
+        .checked(initial_mode == "direct")
+        .build(app)?;
+
+    let mode_submenu = SubmenuBuilder::new(app, "分流模式")
         .item(&mode_rule)
         .item(&mode_global)
         .item(&mode_direct)
         .build()?;
 
-    // 系统代理与 TUN 切换
-    // 菜单项是"翻转"语义（开→关→开），文案不能写死"开启"，否则与实际行为不符
-    let sysproxy_item = MenuItemBuilder::with_id("toggle_sysproxy", "切换系统代理 (System Proxy)").build(app)?;
-    let restart_item = MenuItemBuilder::with_id("restart_kernel", "重启内核服务 (Restart Core)").build(app)?;
+    // 保存菜单勾选控制器引用以供动态刷新
+    {
+        let mut controls = TRAY_MENU_CONTROLS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *controls = Some(TrayMenuControls {
+            inbound_system_item: inbound_system.clone(),
+            inbound_tun_item: inbound_tun.clone(),
+            inbound_none_item: inbound_none.clone(),
+            mode_rule_item: mode_rule.clone(),
+            mode_global_item: mode_global.clone(),
+            mode_direct_item: mode_direct.clone(),
+        });
+    }
 
-    let quit_item = MenuItemBuilder::with_id("quit_app", "退出 Auroweave (Quit)").build(app)?;
+    // 3. 常用运维与快捷工具
+    let copy_cmd_item = MenuItemBuilder::with_id(MENU_ID_COPY_TERMINAL_CMD, "复制终端代理命令").build(app)?;
+    let open_dir_item = MenuItemBuilder::with_id(MENU_ID_OPEN_CONFIG_DIR, "打开配置目录").build(app)?;
+    let restart_item = MenuItemBuilder::with_id(MENU_ID_RESTART_KERNEL, "重启内核服务").build(app)?;
 
+    // 4. 退出选项
+    let quit_item = MenuItemBuilder::with_id(MENU_ID_QUIT_APP, "退出 Auroweave").build(app)?;
 
     let separator1 = PredefinedMenuItem::separator(app)?;
     let separator2 = PredefinedMenuItem::separator(app)?;
@@ -81,14 +258,15 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         .item(&show_item)
         .item(&settings_item)
         .item(&separator1)
+        .item(&inbound_submenu)
         .item(&mode_submenu)
-        .item(&sysproxy_item)
         .item(&separator2)
+        .item(&copy_cmd_item)
+        .item(&open_dir_item)
         .item(&restart_item)
         .item(&separator3)
         .item(&quit_item)
         .build()?;
-
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
@@ -107,86 +285,120 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         .on_menu_event(|app_handle, event| {
             let id = event.id.as_ref();
             match id {
-                "show_window" => {
+                MENU_ID_SHOW_WINDOW => {
                     show_main_window(app_handle);
                 }
-                "open_settings" => {
+                MENU_ID_OPEN_SETTINGS => {
                     show_main_window(app_handle);
                     if let Some(window) = app_handle.get_webview_window("main") {
                         let _ = window.eval("window.location.hash = '#/settings'");
                     }
                 }
-                "mode_rule" => {
+                MENU_ID_MODE_RULE => {
                     let handle = app_handle.clone();
                     tauri::async_runtime::spawn(async move {
-                        let _ = crate::commands::proxy::proxy_set_mode(handle, "rule".to_string()).await;
+                        let _ = crate::commands::proxy::proxy_set_mode(handle.clone(), "rule".to_string()).await;
+                        sync_tray_menu_state(&handle);
                     });
                 }
-                "mode_global" => {
+                MENU_ID_MODE_GLOBAL => {
                     let handle = app_handle.clone();
                     tauri::async_runtime::spawn(async move {
-                        let _ = crate::commands::proxy::proxy_set_mode(handle, "global".to_string()).await;
+                        let _ = crate::commands::proxy::proxy_set_mode(handle.clone(), "global".to_string()).await;
+                        sync_tray_menu_state(&handle);
                     });
                 }
-                "mode_direct" => {
+                MENU_ID_MODE_DIRECT => {
                     let handle = app_handle.clone();
                     tauri::async_runtime::spawn(async move {
-                        let _ = crate::commands::proxy::proxy_set_mode(handle, "direct".to_string()).await;
+                        let _ = crate::commands::proxy::proxy_set_mode(handle.clone(), "direct".to_string()).await;
+                        sync_tray_menu_state(&handle);
                     });
                 }
-                "toggle_sysproxy" => {
-                    // 菜单切换语义：读取当前系统代理状态后翻转（开→关→开），
-                    // 而非旧实现的"点击永远是开启"。
-                    //
-                    // 开启分支必须先确认内核存活（F4）：系统代理指向
-                    // 127.0.0.1:<mixed_port> 而无人监听 = 整机断网。旧实现
-                    // 直接写代理，回读只看"注册表/networksetup 说开着"就报成功，
-                    // 于是内核没跑也显示"已开启"，用户毫无提示地断网。
-                    // 拒绝开启优于开了再被守护 30s 后悄悄关掉——后者是对用户
-                    // 显式操作的静默回滚，且全程无反馈。
-                    let currently_enabled = crate::system::sysproxy::get_system_proxy_status();
-                    let target_enabled = !currently_enabled;
+                MENU_ID_INBOUND_SYSTEM => {
                     let handle = app_handle.clone();
                     tauri::async_runtime::spawn(async move {
-                        if target_enabled {
-                            let (port, _) = crate::speedtest::get_configured_ports(&handle);
-                            let running = crate::commands::settings::core_query_running(
-                                handle.clone(),
-                            )
-                            .await
-                            .data
-                            .unwrap_or(false);
-                            if !running {
-                                info!(
-                                    "[tray] 内核未运行，拒绝开启系统代理（否则 127.0.0.1:{} 无人监听会导致整机断网）",
-                                    port
-                                );
-                                return;
-                            }
-                            match crate::system::sysproxy::set_system_proxy_with_backup(
-                                &handle, true, port,
-                            ) {
-                                Ok(_) => info!("[tray] 系统代理已开启: port={}", port),
-                                Err(e) => info!("[tray] 开启系统代理失败: {}", e),
-                            }
+                        info!("[tray] 切换流量接管为系统代理 (system)");
+                        let res = crate::commands::settings::inbound_mode_set(
+                            handle.clone(),
+                            "system".to_string(),
+                            None,
+                        ).await;
+                        if res.success {
+                            info!("[tray] 系统代理接管模式切换完成");
                         } else {
-                            match crate::system::sysproxy::set_system_proxy_with_backup(
-                                &handle, false, 0,
-                            ) {
-                                Ok(_) => info!("[tray] 系统代理已关闭"),
-                                Err(e) => info!("[tray] 关闭系统代理失败: {}", e),
-                            }
+                            info!(
+                                "[tray] 系统代理接管模式切换失败: {}",
+                                res.error.as_deref().unwrap_or("未知错误")
+                            );
                         }
+                        sync_tray_menu_state(&handle);
                     });
                 }
-                "restart_kernel" => {
+                MENU_ID_INBOUND_TUN => {
+                    let handle = app_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        info!("[tray] 切换流量接管为 TUN 虚拟网卡 (tun)");
+                        let res = crate::commands::settings::inbound_mode_set(
+                            handle.clone(),
+                            "tun".to_string(),
+                            None,
+                        ).await;
+                        if res.success {
+                            info!("[tray] TUN 虚拟网卡模式切换完成");
+                        } else {
+                            info!(
+                                "[tray] TUN 虚拟网卡模式切换失败: {}",
+                                res.error.as_deref().unwrap_or("未知错误")
+                            );
+                        }
+                        sync_tray_menu_state(&handle);
+                    });
+                }
+                MENU_ID_INBOUND_NONE => {
+                    let handle = app_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        info!("[tray] 切换流量接管为仅代理 (none)");
+                        let res = crate::commands::settings::inbound_mode_set(
+                            handle.clone(),
+                            "none".to_string(),
+                            None,
+                        ).await;
+                        if res.success {
+                            info!("[tray] 仅代理模式切换完成");
+                        } else {
+                            info!(
+                                "[tray] 仅代理模式切换失败: {}",
+                                res.error.as_deref().unwrap_or("未知错误")
+                            );
+                        }
+                        sync_tray_menu_state(&handle);
+                    });
+                }
+                MENU_ID_COPY_TERMINAL_CMD => {
+                    let (port, _) = crate::speedtest::get_configured_ports(app_handle);
+                    let cmd = generate_terminal_proxy_cmd(port);
+                    match copy_to_clipboard(&cmd) {
+                        Ok(_) => info!("[tray] 终端代理命令已复制到剪贴板: {}", cmd),
+                        Err(e) => info!("[tray] 复制终端代理命令失败: {}", e),
+                    }
+                }
+                MENU_ID_OPEN_CONFIG_DIR => {
+                    let config_dir = crate::get_config_dir();
+                    let path_str = config_dir.to_string_lossy().to_string();
+                    if let Err(e) = app_handle.opener().open_path(path_str, None::<&str>) {
+                        info!("[tray] 打开配置目录失败: {}", e);
+                    }
+                }
+                MENU_ID_RESTART_KERNEL => {
                     let handle = app_handle.clone();
                     tauri::async_runtime::spawn(async move {
                         let _ = crate::system::startup::apply_core_mode_with_fallback(&handle).await;
-                        info!("[tray] 内核已手动重启");
+                        info!("[tray] 内核服务已手动触发重启");
+                        sync_tray_menu_state(&handle);
                     });
                 }
-                "quit_app" => {
+                MENU_ID_QUIT_APP => {
                     info!("[tray] 用户点击退出应用");
                     app_handle.exit(0);
                 }
@@ -194,13 +406,21 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             }
         })
         .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                show_main_window(tray.app_handle());
+            match event {
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } => {
+                    show_main_window(tray.app_handle());
+                }
+                TrayIconEvent::Click {
+                    button: MouseButton::Right,
+                    ..
+                } => {
+                    sync_tray_menu_state(tray.app_handle());
+                }
+                _ => {}
             }
         })
         .build(app)?;
@@ -459,8 +679,18 @@ fn start_tray_traffic_ticker(app_handle: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_speed_compact, format_speed_slot, format_status_bar_speed, TRAY_SPEED_SLOT_WIDTH,
+        format_speed_compact, format_speed_slot, format_status_bar_speed,
+        generate_terminal_proxy_cmd, TRAY_SPEED_SLOT_WIDTH,
     };
+
+    #[test]
+    fn test_generate_terminal_proxy_cmd() {
+        let cmd = generate_terminal_proxy_cmd(7890);
+        #[cfg(target_os = "windows")]
+        assert!(cmd.contains("7890") && cmd.contains("$env:http_proxy"));
+        #[cfg(not(target_os = "windows"))]
+        assert!(cmd.contains("7890") && cmd.contains("export http_proxy=http://127.0.0.1:7890"));
+    }
 
     #[test]
     fn status_bar_speed_uses_fixed_direction_order() {

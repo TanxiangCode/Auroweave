@@ -1519,9 +1519,11 @@ pub async fn inbound_mode_set(
 
     // 统一通过自愈恢复逻辑应用配置和重载内核
     if let Err(e) = crate::system::startup::apply_core_mode_with_fallback(&app_handle).await {
+        crate::system::tray::sync_tray_menu_state(&app_handle);
         return ApiResponse::err(e, 500);
     }
 
+    crate::system::tray::sync_tray_menu_state(&app_handle);
     ApiResponse::ok(())
 }
 
@@ -1587,9 +1589,11 @@ pub async fn tun_set_enabled(
 
     // 统一通过自愈恢复逻辑应用配置和重载内核
     if let Err(e) = crate::system::startup::apply_core_mode_with_fallback(&app_handle).await {
+        crate::system::tray::sync_tray_menu_state(&app_handle);
         return ApiResponse::err(e, 500);
     }
 
+    crate::system::tray::sync_tray_menu_state(&app_handle);
     ApiResponse::ok(())
 }
 

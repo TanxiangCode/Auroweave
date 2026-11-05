@@ -305,10 +305,11 @@ pub async fn proxy_set_mode(app_handle: tauri::AppHandle, mode: String) -> ApiRe
             }
         }
         log::info!("[proxy] 代理模式已热切换为: {}", mode);
+        crate::system::tray::sync_tray_menu_state(&app_handle);
         return ApiResponse::ok(());
     } else {
         // 核心未运行
-        if mode == "rule" || mode == "global" {
+        let result = if mode == "rule" || mode == "global" {
             // rule/global 模式：通过 apply_core_mode_with_fallback 拉起进程
             log::info!("[proxy] sing-box 处于停止状态，开始重新拉起进程...");
             match crate::system::startup::apply_core_mode_with_fallback(&app_handle).await {
@@ -346,7 +347,9 @@ pub async fn proxy_set_mode(app_handle: tauri::AppHandle, mode: String) -> ApiRe
                 }
                 Err(e) => ApiResponse::err(format!("启动内核失败: {}", e), 500),
             }
-        }
+        };
+        crate::system::tray::sync_tray_menu_state(&app_handle);
+        result
     }
 }
 
