@@ -104,7 +104,7 @@ pub fn load_subscriptions() -> Vec<Subscription> {
     if !path.exists() {
         return Vec::new();
     }
-    match fs::read_to_string(&path) {
+    match crate::fs_utils::read_to_string_strip_bom(&path) {
         Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
         Err(_) => Vec::new(),
     }

@@ -126,7 +126,7 @@ pub fn load_app_rules_internal() -> HashMap<String, String> {
     if !rules_file.exists() {
         return HashMap::new();
     }
-    let content = fs::read_to_string(&rules_file).unwrap_or_else(|_| "{}".to_string());
+    let content = crate::fs_utils::read_to_string_strip_bom(&rules_file).unwrap_or_else(|_| "{}".to_string());
     serde_json::from_str(&content).unwrap_or_default()
 }
 
@@ -222,7 +222,7 @@ pub fn load_custom_rules_internal() -> Vec<CustomRuleItem> {
     if !rules_file.exists() {
         return Vec::new();
     }
-    let content = fs::read_to_string(&rules_file).unwrap_or_else(|_| "[]".to_string());
+    let content = crate::fs_utils::read_to_string_strip_bom(&rules_file).unwrap_or_else(|_| "[]".to_string());
     serde_json::from_str(&content).unwrap_or_default()
 }
 

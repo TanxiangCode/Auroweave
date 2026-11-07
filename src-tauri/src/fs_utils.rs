@@ -48,6 +48,17 @@ pub fn atomic_write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<
     atomic_write(path, content.as_bytes()).map_err(|e| format!("写入 {:?} 失败: {}", path, e))
 }
 
+/// 读取文本文件并自动剥除 UTF-8 BOM（\u{feff}）
+/// 作者: TanXiang
+///
+/// Windows 上用户通过 PowerShell、记事本或第三方工具编辑/重写 JSON 文件时，
+/// 极易自动带上 UTF-8 BOM (0xEF, 0xBB, 0xBF)。serde_json 遇到 BOM 时会报
+/// `expected value at line 1 column 1` 错误导致解析中断。本函数保证剥除 BOM。
+pub fn read_to_string_strip_bom<P: AsRef<Path>>(path: P) -> std::io::Result<String> {
+    let s = fs::read_to_string(path)?;
+    Ok(s.strip_prefix('\u{feff}').unwrap_or(&s).to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -61,6 +72,31 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "{\"a\":1}");
         atomic_write(&path, b"{\"a\":2}").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "{\"a\":2}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_read_to_string_strip_bom() {
+        let dir = std::env::temp_dir().join("auroweave_fs_utils_bom_test");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("with_bom.json");
+
+        // 写入带 UTF-8 BOM 的字节流: EF BB BF + {"ok":true}
+        let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
+        bom_bytes.extend_from_slice(b"{\"ok\":true}");
+        fs::write(&path, &bom_bytes).unwrap();
+
+        // 验证标准 read_to_string 包含 BOM 导致 serde 失败
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&raw).is_err());
+
+        // 验证安全读取函数成功剥除 BOM 并解析成功
+        let stripped = read_to_string_strip_bom(&path).unwrap();
+        assert!(!stripped.starts_with('\u{feff}'));
+        let parsed: serde_json::Value = serde_json::from_str(&stripped).unwrap();
+        assert_eq!(parsed["ok"], true);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

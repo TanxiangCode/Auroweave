@@ -31,6 +31,16 @@ export async function inboundModeSet(
   return invokeWithTimeout<ApiResponse<void>>("inbound_mode_set", { mode, proxyMode }, 15000);
 }
 
+/** 启动代理核心并按当前配置恢复网络接管 */
+export async function coreStart(): Promise<ApiResponse<void>> {
+  return invokeWithTimeout<ApiResponse<void>>("core_start", {}, 15000);
+}
+
+/** 停止代理核心并完全释放系统网络接管（保留用户的分流模式设置） */
+export async function coreStop(): Promise<ApiResponse<void>> {
+  return invokeWithTimeout<ApiResponse<void>>("core_stop", {}, 15000);
+}
+
 /** 获取本机局域网 IPv4 地址 */
 export async function systemGetLanIp(): Promise<ApiResponse<string>> {
   return invokeWithTimeout<ApiResponse<string>>("system_get_lan_ip");

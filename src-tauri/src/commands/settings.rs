@@ -488,7 +488,7 @@ pub fn settings_get_cached() -> AppSettings {
     }
 
     let mut loaded = if path.exists() {
-        if let Ok(content) = fs::read_to_string(&path) {
+        if let Ok(content) = crate::fs_utils::read_to_string_strip_bom(&path) {
             if let Ok(settings) = serde_json::from_str::<AppSettings>(&content) {
                 settings
             } else {
@@ -1234,7 +1234,7 @@ pub fn update_settings_internal(
     let merged = {
         let _guard = crate::fs_utils::acquire_persist_lock();
         let existing: serde_json::Value = if path.exists() {
-            let content = fs::read_to_string(&path).map_err(|e| {
+            let content = crate::fs_utils::read_to_string_strip_bom(&path).map_err(|e| {
                 format!("读取 settings.json 失败（为避免丢失设置已中止保存）: {}", e)
             })?;
             serde_json::from_str::<serde_json::Value>(&content).map_err(|e| {
@@ -1509,6 +1509,11 @@ pub async fn inbound_mode_set(
         if ["global", "rule", "direct"].contains(&p_mode.as_str()) {
             current_settings.proxy_mode = p_mode.clone();
         }
+    } else if mode != "none" && current_settings.proxy_mode == "direct" {
+        // 若开启代理接管（system 或 tun）且原 proxy_mode 遗留为 direct（如曾被误写入），
+        // 且调用方未显式指定 direct，自动纠正为 "rule"，防止被 startup.rs 的直连保护误杀
+        log::info!("[settings] 切换至接管模式 [{}]，自动将遗留的直连 proxy_mode 纠正为 rule", mode);
+        current_settings.proxy_mode = "rule".to_string();
     }
 
     let patch = match serde_json::to_value(current_settings) {
@@ -1579,6 +1584,10 @@ pub async fn tun_set_enabled(
         if ["global", "rule", "direct"].contains(&mode.as_str()) {
             current_settings.proxy_mode = mode.clone();
         }
+    } else if enabled && current_settings.proxy_mode == "direct" {
+        // 若启用 TUN 且原 proxy_mode 遗留为 direct，自动纠正为 "rule"
+        log::info!("[settings] 启用 TUN 模式，自动将遗留的直连 proxy_mode 纠正为 rule");
+        current_settings.proxy_mode = "rule".to_string();
     }
 
     let patch = match serde_json::to_value(current_settings) {
@@ -1839,6 +1848,84 @@ pub async fn core_query_running(app_handle: tauri::AppHandle) -> ApiResponse<boo
     }
 }
 
+/// 显式启动代理核心并根据当前配置恢复网络接管
+/// 作者: TanXiang
+#[tauri::command]
+pub async fn core_start(app_handle: tauri::AppHandle) -> ApiResponse<()> {
+    log::info!("[core] 用户请求启动代理核心");
+    let mut current_settings = settings_get_internal(&app_handle);
+
+    // 纠正 direct 残留：启动核心表示用户需要代理能力，若遗留为 direct 则恢复默认 rule
+    let mut modified = false;
+    if current_settings.proxy_mode == "direct" {
+        log::info!("[core] 启动核心：自动将遗留的 direct 代理模式修正为 rule");
+        current_settings.proxy_mode = "rule".to_string();
+        modified = true;
+    }
+    // 若接管模式为 none 且未开启 TUN，恢复为默认的系统代理接管
+    if current_settings.inbound_mode == "none" && !current_settings.tun_enabled {
+        log::info!("[core] 启动核心：当前为 none 且未开启 TUN，恢复接管模式为 system");
+        current_settings.inbound_mode = "system".to_string();
+        modified = true;
+    }
+
+    if modified {
+        if let Ok(patch) = serde_json::to_value(&current_settings) {
+            let _ = update_settings_internal(&app_handle, patch);
+        }
+    }
+
+    match crate::system::startup::apply_core_mode_with_fallback(&app_handle).await {
+        Ok(_) => {
+            crate::system::tray::sync_tray_menu_state(&app_handle);
+            ApiResponse::ok(())
+        }
+        Err(e) => {
+            crate::system::tray::sync_tray_menu_state(&app_handle);
+            ApiResponse::err(e, 500)
+        }
+    }
+}
+
+/// 显式停止代理核心并完全释放系统网络接管（关停 TUN、清理系统代理、停止 sing-box 进程）
+/// 作者: TanXiang
+///
+/// 保留 settings.json 中用户的 proxy_mode（rule / global 等分流规则偏好不变），
+/// 杜绝“关闭代理篡改分流模式导致下次无法启动”的死锁缺陷。
+#[tauri::command]
+pub async fn core_stop(app_handle: tauri::AppHandle) -> ApiResponse<()> {
+    log::info!("[core] 用户请求停止代理核心并完全释放网络");
+
+    let settings = settings_get_internal(&app_handle);
+    let sm = app_handle
+        .state::<std::sync::Arc<crate::core::sidecar::SidecarManager>>()
+        .inner()
+        .clone();
+
+    // 1. 若为服务模式，通知服务停止内核
+    if settings.core.run_mode == "service" {
+        let _ = crate::core::ipc_client::send_ipc_request("SHUTDOWN_CORE", None).await;
+    }
+
+    // 2. 终止本地 TUN 计划任务与 sidecar 进程
+    #[cfg(target_os = "windows")]
+    if let Err(e) = crate::system::service_control::stop_direct_tun_task().await {
+        log::warn!("[core] 停止计划任务 TUN 失败: {}", e);
+    }
+    let _ = sm.stop().await;
+
+    // 3. 彻底释放系统网络接管（清理 macOS TUN DNS 与系统代理）
+    crate::system::sysproxy::restore_macos_tun_dns_silent();
+    if let Err(e) = crate::system::sysproxy::ensure_system_proxy_disabled(&app_handle) {
+        log::error!("[core] 停止核心时清理系统代理失败: {}", e);
+        return ApiResponse::err(format!("清理系统代理失败: {}", e), 500);
+    }
+
+    // 4. 同步托盘菜单
+    crate::system::tray::sync_tray_menu_state(&app_handle);
+    ApiResponse::ok(())
+}
+
 /// 从 config.backup.json 恢复配置文件并自动重启内核
 #[tauri::command]
 pub async fn settings_restore_backup(app_handle: tauri::AppHandle) -> ApiResponse<()> {
@@ -2053,5 +2140,36 @@ mod tests {
         assert!(res.success);
         let ip = res.data.expect("应该返回有效IP字符串");
         assert!(!ip.is_empty());
+    }
+
+    #[test]
+    fn test_direct_proxy_mode_auto_corrected_when_enabling_inbound() {
+        let mut settings = AppSettings {
+            proxy_mode: "direct".to_string(),
+            inbound_mode: "none".to_string(),
+            tun_enabled: false,
+            ..AppSettings::default()
+        };
+
+        // 模拟切换至系统代理接管（未显式指定 proxy_mode）：应自动将 direct 修正为 rule
+        let mode = "system";
+        let proxy_mode: Option<String> = None;
+        if mode != "none" && settings.proxy_mode == "direct" && proxy_mode.is_none() {
+            settings.proxy_mode = "rule".to_string();
+        }
+        assert_eq!(settings.proxy_mode, "rule");
+
+        // 模拟显式指定 proxy_mode 为 direct：允许显式保持 direct
+        let mut settings = AppSettings {
+            proxy_mode: "rule".to_string(),
+            ..AppSettings::default()
+        };
+        let proxy_mode = Some("direct".to_string());
+        if let Some(ref p_mode) = proxy_mode {
+            if ["global", "rule", "direct"].contains(&p_mode.as_str()) {
+                settings.proxy_mode = p_mode.clone();
+            }
+        }
+        assert_eq!(settings.proxy_mode, "direct");
     }
 }

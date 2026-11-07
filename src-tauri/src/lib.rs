@@ -205,6 +205,8 @@ pub fn run() {
             commands::logging::log_read_kernel,
             commands::logging::log_clear_all,
             commands::settings::core_query_running,
+            commands::settings::core_start,
+            commands::settings::core_stop,
             // 流量统计命令
             commands::stats::get_traffic_history,
             commands::stats::get_app_traffic_stats,

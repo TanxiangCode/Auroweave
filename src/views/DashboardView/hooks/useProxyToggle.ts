@@ -12,6 +12,7 @@ import { useConfirm } from "@/composables/useConfirm";
 import { invoke } from "@tauri-apps/api/core";
 import { warn as logWarn } from "@tauri-apps/plugin-log";
 import type { ApiResponse } from "@/types";
+import { inboundModeSet, coreStop } from "@/api/ipc/settings";
 
 /**
  * 代理开关 Hook
@@ -63,18 +64,21 @@ export function useProxyToggle() {
     setTimeout(async () => {
       try {
         if (nextActive) {
-          if (settingsStore.settings.tun_enabled) {
-            // TUN 模式：通过 proxyMode 参数一次性设置 tun_enabled + proxy_mode，
+          // 开启代理：若之前遗留了 direct，自动恢复为 rule（用户开启代理意味着要走分流）
+          const currentMode = settingsStore.settings.proxy_mode;
+          const targetProxyMode = currentMode === "direct" ? "rule" : currentMode;
+          if (currentMode === "direct") {
+            settingsStore.settings.proxy_mode = "rule";
+            proxyStore.$patch({ proxyMode: "rule" });
+          }
+
+          if (settingsStore.settings.tun_enabled || settingsStore.settings.inbound_mode === "tun") {
+            // TUN 模式：通过 proxyMode 参数设置 tun_enabled + proxy_mode，
             // 避免先 tun_set_enabled 再 changeProxyMode 导致的第二次进程重启（macOS 第二次密码框）
-            const proxyMode = settingsStore.settings.proxy_mode === "direct" ? "rule" : null;
-            const res: ApiResponse = await invoke("tun_set_enabled", { enabled: true, proxyMode });
+            const res: ApiResponse = await invoke("tun_set_enabled", { enabled: true, proxyMode: targetProxyMode });
             if (res.success) {
               settingsStore.settings.tun_enabled = true;
-              if (proxyMode) {
-                settingsStore.settings.proxy_mode = proxyMode;
-                proxyStore.$patch({ proxyMode });
-              }
-              // 不再调用 changeProxyMode — tun_set_enabled 已用正确的 proxy_mode 启动 sing-box
+              settingsStore.settings.inbound_mode = "tun";
             } else {
               const isMac = navigator.userAgent.toLowerCase().includes("mac");
               if (isMac) {
@@ -96,6 +100,7 @@ export function useProxyToggle() {
                     const retryRes: ApiResponse = await invoke("tun_set_enabled", { enabled: true, proxyMode: "rule" });
                     if (retryRes.success) {
                       settingsStore.settings.tun_enabled = true;
+                      settingsStore.settings.inbound_mode = "tun";
                       settingsStore.settings.proxy_mode = "rule";
                       proxyStore.$patch({ proxyMode: "rule" });
                       return;
@@ -110,25 +115,24 @@ export function useProxyToggle() {
               }
             }
           } else {
-            // 非 TUN 模式：通过 proxyMode 参数避免二次 changeProxyMode 调用
-            const proxyMode = settingsStore.settings.proxy_mode === "direct" ? "rule" : null;
-            const res: ApiResponse = await invoke("tun_set_enabled", { enabled: false, proxyMode });
+            // 非 TUN 模式（系统代理或仅代理）：按当前 inbound_mode 恢复（默认 system）
+            const targetInbound = (settingsStore.settings.inbound_mode === "none" || !settingsStore.settings.inbound_mode)
+              ? "system"
+              : settingsStore.settings.inbound_mode;
+            const res = await inboundModeSet(targetInbound, targetProxyMode);
             if (res.success) {
+              settingsStore.settings.inbound_mode = targetInbound;
               settingsStore.settings.tun_enabled = false;
-              if (proxyMode) {
-                settingsStore.settings.proxy_mode = proxyMode;
-                proxyStore.$patch({ proxyMode });
-              }
             } else {
               toast.error("代理启动失败", res.error || "未知错误");
               rollback(prevActive, prevTun, prevMode);
             }
           }
         } else {
-          const res = await settingsStore.updateSettings({ tun_enabled: false, proxy_mode: "direct" });
+          // 关闭代理：停止核心并完全释放系统网络接管，保留用户的 proxy_mode 分流偏好不变，杜绝直连死锁
+          const res = await coreStop();
           if (res.success) {
-            settingsStore.settings.tun_enabled = false;
-            proxyStore.$patch({ proxyMode: "direct" });
+            proxyActive.value = false;
           } else {
             toast.error("关闭代理失败", res.error || "未知错误");
             rollback(prevActive, prevTun, prevMode);
