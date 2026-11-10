@@ -506,7 +506,7 @@ impl ActiveHealthGuard {
     /// emergency 语义）与仅窗口失败率（间歇性坏死）。**手选 pin 只被
     /// emergency 越过**——2026-10-19 实录：用户手选节点两次探测失败就被
     /// 顶层切回 auto，显式意图被静默覆盖。
-    async fn failover(&self, path: &EffectivePath, reason: &str, confirmed_dead: bool, class: FailureClass) -> GuardOutcome {
+    pub(crate) async fn failover(&self, path: &EffectivePath, reason: &str, confirmed_dead: bool, class: FailureClass) -> GuardOutcome {
         let from = path.leaf.clone();
         let sel_cfg = self.selector.config().await;
         let selector_group = sel_cfg.group_tag.clone();
@@ -605,10 +605,30 @@ impl ActiveHealthGuard {
         }
 
         // 4c. 地区组无健康成员 / 裸节点直挂顶层：
-        //     绝对尊重用户的显式意图，严禁静默把顶层 proxy 切回 auto！
-        //     用户手选节点是最高意图。哪怕当前节点断开，也绝不自动将顶层切回 auto，
-        //     避免跨区跳变导致流媒体跨区、网银/游戏断线与会话丢失。
+        //     增加节点物理存活检查：
+        //     如果原手选节点已在订阅更新后下线（或从节点池中物理删除），强守死节点会导致 100% 永久断网；
+        //     此时用户的意图对象已不存在，立即执行自愈切换回 auto 并清除 Pin。
+        //     若节点仍在池中（仅暂时网络故障）或为策略组，则绝对尊重用户显式意图，严禁静默回退 auto。
         let root_now = root_group_now(path);
+        let table_contains_root_now = self.table.read().await.contains(&root_now);
+        let is_system_group = crate::commands::speedtest::is_builtin_or_special_group(&root_now);
+
+        if !is_system_group && !table_contains_root_now {
+            if let Err(e) = self.client.select_node(&self.cfg.root_group, &selector_group).await {
+                log::warn!("[guard] 自愈切换回 [{}] 失败: {}", selector_group, e);
+            }
+            self.selector.clear_pin(&self.cfg.root_group).await;
+            self.reset_observation();
+            log::warn!(
+                "[guard] 用户手选节点 [{}] 已在订阅池中下线删除，自愈切换回 [{}]",
+                root_now, selector_group
+            );
+            return GuardOutcome::Failover {
+                from: root_now,
+                to: selector_group,
+            };
+        }
+
         {
             let mut t = self.table.write().await;
             t.demote_failed_active(&from, class, now_ms());
@@ -919,5 +939,99 @@ mod tests {
 
         // 6. 超过 30 秒（30,001ms）后不节流
         assert!(!should_throttle_manual_warn("node-jp", "connect_reset", t0 + 6000 + 30_001));
+    }
+
+    #[tokio::test]
+    async fn failover_heals_to_auto_when_pinned_node_deleted_from_table() {
+        let table = Arc::new(RwLock::new(ProbeTable::new()));
+        let sel = Arc::new(AutoSelector::new(
+            super::super::selector::SelectorConfig::default(),
+            table.clone(),
+        ));
+        // 用户在 proxy 组手选了 node-deleted
+        sel.notify_user_selection("proxy", "node-deleted").await;
+        assert!(sel.is_pinned("proxy", "node-deleted", now_ms()).await);
+
+        let g = ActiveHealthGuard::new(HealthGuardConfig::default(), table, sel.clone())
+            .with_client(Arc::new(ClashApiClient::new(Some("http://127.0.0.1:1".to_string()))));
+
+        // 构造裸节点直挂顶层路径，node-deleted 不在 table 中（已被物理删除）
+        let path = EffectivePath {
+            groups: vec!["proxy".to_string()],
+            leaf: "node-deleted".to_string(),
+        };
+
+        let outcome = g.failover(&path, "连续 2 次探测失败", true, FailureClass::Unreachable).await;
+        // 验证：触发自愈切换回 auto
+        assert_eq!(
+            outcome,
+            GuardOutcome::Failover {
+                from: "node-deleted".to_string(),
+                to: "auto".to_string(),
+            }
+        );
+        // 验证：proxy 上的手选 pin 已被清理
+        assert!(!sel.is_pinned("proxy", "node-deleted", now_ms()).await);
+    }
+
+    #[tokio::test]
+    async fn failover_keeps_user_pinned_when_node_still_in_table() {
+        let table = Arc::new(RwLock::new(ProbeTable::new()));
+        let now = now_ms();
+        // 节点仍在 table 中（仅暂时网络故障）
+        table.write().await.reset_to(&["node-alive".to_string()], now);
+
+        let sel = Arc::new(AutoSelector::new(
+            super::super::selector::SelectorConfig::default(),
+            table.clone(),
+        ));
+        sel.notify_user_selection("proxy", "node-alive").await;
+
+        let g = ActiveHealthGuard::new(HealthGuardConfig::default(), table, sel.clone())
+            .with_client(Arc::new(ClashApiClient::new(Some("http://127.0.0.1:1".to_string()))));
+
+        let path = EffectivePath {
+            groups: vec!["proxy".to_string()],
+            leaf: "node-alive".to_string(),
+        };
+
+        let outcome = g.failover(&path, "连续 2 次探测失败", true, FailureClass::Timeout).await;
+        // 验证：节点仍在池中，尊重手选意图，不静默回退
+        assert_eq!(
+            outcome,
+            GuardOutcome::UserPinned {
+                node: "node-alive".to_string(),
+            }
+        );
+        // 验证：手选 pin 依然保留
+        assert!(sel.is_pinned("proxy", "node-alive", now_ms()).await);
+    }
+
+    #[tokio::test]
+    async fn failover_keeps_user_pinned_for_region_group_even_if_not_in_table() {
+        let table = Arc::new(RwLock::new(ProbeTable::new()));
+        let sel = Arc::new(AutoSelector::new(
+            super::super::selector::SelectorConfig::default(),
+            table.clone(),
+        ));
+        sel.notify_user_selection("proxy", "HK-auto").await;
+
+        let g = ActiveHealthGuard::new(HealthGuardConfig::default(), table, sel.clone())
+            .with_client(Arc::new(ClashApiClient::new(Some("http://127.0.0.1:1".to_string()))));
+
+        // 顶层选择为地区组 HK-auto，地区组无健康成员落入 4c
+        let path = EffectivePath {
+            groups: vec!["proxy".to_string(), "HK-auto".to_string()],
+            leaf: "hk-leaf".to_string(),
+        };
+
+        let outcome = g.failover(&path, "连续 2 次探测失败", true, FailureClass::Timeout).await;
+        // 验证：地区组为系统策略组，绝不被误判为物理节点下线而回退 auto
+        assert_eq!(
+            outcome,
+            GuardOutcome::UserPinned {
+                node: "HK-auto".to_string(),
+            }
+        );
     }
 }

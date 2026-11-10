@@ -710,6 +710,11 @@ impl ProbeTable {
         self.nodes.get(tag)
     }
 
+    /// 检查节点是否存在于表中
+    pub fn contains(&self, tag: &str) -> bool {
+        self.nodes.contains_key(tag)
+    }
+
     pub fn get_mut(&mut self, tag: &str) -> Option<&mut NodeProbe> {
         self.nodes.get_mut(tag)
     }

@@ -344,6 +344,27 @@ impl AutoSelector {
         if changed {
             self.convergence_armed_at.store(now_ms(), Ordering::Relaxed);
         }
+
+        // 清理幽灵 Pin：如果被 pin 的节点已不在新 members 中（且不是保留策略组如 auto/balance/地区组等），
+        // 自动从 user_pins 剔除该下线节点的记录，防止幽灵 Pin 阻碍后续自动优选。
+        {
+            let member_set: std::collections::HashSet<&str> =
+                members.iter().map(|s| s.as_str()).collect();
+            let mut pins = self.user_pins.write().await;
+            pins.retain(|group, (node_tag, _)| {
+                let keep = member_set.contains(node_tag.as_str())
+                    || crate::commands::speedtest::is_builtin_or_special_group(node_tag);
+                if !keep {
+                    log::info!(
+                        "[selector] 节点 [{}] 已下线，自动清理组 [{}] 的幽灵手选 Pin",
+                        node_tag,
+                        group
+                    );
+                }
+                keep
+            });
+        }
+
         *self.members.write().await = members;
     }
 
@@ -1319,4 +1340,34 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn set_members_cleans_ghost_pins_for_offline_nodes() {
+        let table = Arc::new(RwLock::new(ProbeTable::new()));
+        let sel = AutoSelector::new(cfg(), table);
+        let now = now_ms();
+
+        // 1. 节点存活
+        sel.notify_user_selection("proxy", "NodeAlive").await;
+        // 2. 节点已下线
+        sel.notify_user_selection("group1", "NodeDead").await;
+        // 3. 保留策略组 auto
+        sel.notify_user_selection("group2", "auto").await;
+        // 4. 地区组 HK-auto
+        sel.notify_user_selection("group3", "HK-auto").await;
+
+        assert!(sel.is_pinned("proxy", "NodeAlive", now).await);
+        assert!(sel.is_pinned("group1", "NodeDead", now).await);
+        assert!(sel.is_pinned("group2", "auto", now).await);
+        assert!(sel.is_pinned("group3", "HK-auto", now).await);
+
+        // 新订阅节点列表中只有 NodeAlive 和 NewNode，NodeDead 已被删除
+        sel.set_members(vec!["NodeAlive".to_string(), "NewNode".to_string()]).await;
+
+        // 验证：NodeDead 的幽灵 Pin 已被清理
+        assert!(!sel.is_pinned("group1", "NodeDead", now).await, "下线节点的幽灵 Pin 必须被清除");
+        // 验证：存活节点与系统保留策略组的 Pin 保持有效
+        assert!(sel.is_pinned("proxy", "NodeAlive", now).await, "存活节点的 Pin 应保留");
+        assert!(sel.is_pinned("group2", "auto", now).await, "auto 策略组的 Pin 应保留");
+        assert!(sel.is_pinned("group3", "HK-auto", now).await, "地区组 HK-auto 的 Pin 应保留");
+    }
 }

@@ -195,6 +195,11 @@ fn pipeline_lock() -> &'static tokio::sync::Mutex<()> {
     PIPELINE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+/// 判断当前顶层选中的节点是否已在订阅更新后下线（既不是系统策略组，也不在活跃节点列表中）
+pub fn is_selected_node_offline(root_now: &str, valid_tags: &std::collections::HashSet<String>) -> bool {
+    !crate::commands::speedtest::is_builtin_or_special_group(root_now) && !valid_tags.contains(root_now)
+}
+
 /// 确保探测管线（表 refresh → 选点器 → 调度循环 → 健康守卫）完整就绪
 ///
 /// **幂等**：已就绪的组件只做必要的 refresh/成员同步，缺失的组件按序补建。
@@ -213,6 +218,8 @@ pub async fn ensure_pipeline(
         }
         return Ok(());
     }
+    let node_tags: std::collections::HashSet<String> =
+        nodes.iter().map(|n| n.tag.clone()).collect();
     let _entry = pipeline_lock().lock().await;
     let probe = app.state::<std::sync::Arc<ProbeScheduler>>().inner().clone();
     let settings = crate::commands::settings::settings_get_internal(app);
@@ -253,6 +260,27 @@ pub async fn ensure_pipeline(
         Some(new_sel)
     };
     probe.ensure_loop();
+
+    // 主动防御：检查顶层 proxy 组当前选中项是否已被物理删除
+    let clash_client = crate::core::clash_api::ClashApiClient::default();
+    if let Ok(proxies_data) = clash_client.get_proxies().await {
+        if let Some(proxy_val) = proxies_data.get("proxies").and_then(|p| p.get("proxy")) {
+            if let Some(root_now) = proxy_val.get("now").and_then(|n| n.as_str()) {
+                if is_selected_node_offline(root_now, &node_tags) {
+                    log::info!(
+                        "[probe] 顶层 proxy 组原手选节点 [{}] 已在订阅更新后下线删除，主动切回 [auto]",
+                        root_now
+                    );
+                    if let Err(e) = clash_client.select_node("proxy", "auto").await {
+                        log::warn!("[probe] 主动切回 auto 失败: {}", e);
+                    }
+                    if let Some(s) = sel.as_ref() {
+                        s.clear_pin("proxy").await;
+                    }
+                }
+            }
+        }
+    }
 
     // 健康守卫：故障转移的主检测器。每 1s 测一次**主实例**当前节点（用户
     // 真实路径），连续 2 次失败即切换。内核做不到这件事——urltest 只在
@@ -423,5 +451,27 @@ mod pipeline_config_tests {
         assert_eq!(probe.standby_interval_ms, ProbeConfig::default().standby_interval_ms);
         assert_eq!(sel.min_gain_ms, SelectorConfig::default().min_gain_ms);
         assert_eq!(probe.url, ProbeConfig::default().url);
+    }
+
+    #[test]
+    fn test_is_selected_node_offline_distinguishes_real_nodes_and_groups() {
+        let mut valid_nodes = std::collections::HashSet::new();
+        valid_nodes.insert("HK-01".to_string());
+        valid_nodes.insert("JP-01".to_string());
+
+        // 1. 物理节点存活：不是已下线
+        assert!(!super::is_selected_node_offline("HK-01", &valid_nodes));
+        assert!(!super::is_selected_node_offline("JP-01", &valid_nodes));
+
+        // 2. 物理节点被删除：判断为已下线
+        assert!(super::is_selected_node_offline("US-Deleted-01", &valid_nodes));
+        assert!(super::is_selected_node_offline("Old-Node", &valid_nodes));
+
+        // 3. 系统保留策略组：即使不在 valid_nodes 中，也绝不判断为下线
+        assert!(!super::is_selected_node_offline("auto", &valid_nodes));
+        assert!(!super::is_selected_node_offline("balance", &valid_nodes));
+        assert!(!super::is_selected_node_offline("SG-auto", &valid_nodes));
+        assert!(!super::is_selected_node_offline("HK-fallback", &valid_nodes));
+        assert!(!super::is_selected_node_offline("US-balance", &valid_nodes));
     }
 }
