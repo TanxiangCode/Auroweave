@@ -36,8 +36,9 @@ export async function runLatencyTest(
 export async function runSingleThroughputTest(
   nodeTag: string
 ): Promise<ApiResponse<ThroughputResult>> {
-  // 单节点吞吐量测试因为测速过程需要 8 秒，所以将前端 IPC 超时放宽至 15,000ms
-  return await invokeWithTimeout("speedtest_run_single", { nodeTag }, 15000);
+  // 单节点吞吐量测试包含连通性预检(~3-7s) + 多流并发下载(~8s) + 自适应并发上传(~8s) 全流程预算，
+  // 加上网络握手与慢节点重试，将前端 IPC 超时放宽至 30,000ms，避免后端正在测速时前端过早超时
+  return await invokeWithTimeout("speedtest_run_single", { nodeTag }, 30000);
 }
 
 /** 启动批量串行测速 */

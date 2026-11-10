@@ -67,7 +67,7 @@ pub fn generate_minimal_config(mixed_port: u16, clash_api_port: u16) -> Value {
                 { "clash_mode": "Direct", "action": "route", "server": "local" }
             ],
             "final": "local",
-            "strategy": "prefer_ipv4"
+            "strategy": "ipv4_only"
         },
         "inbounds": [
             {
@@ -87,9 +87,8 @@ pub fn generate_minimal_config(mixed_port: u16, clash_api_port: u16) -> Value {
         ],
         "route": {
             "rules": [
-                // P2 优化：限定嗅探协议范围。默认全开会额外跑 bittorrent/rdp/
-                // ssh/dtls/ntp 嗅探器（route/sniff.md 共 11 种），对分流无贡献。
-                { "action": "sniff", "sniffer": ["http", "tls", "quic", "dns"] },
+                // P2 优化：限定嗅探协议范围并限制 100ms 超时，避免非 HTTP/TLS 首包挂起。
+                { "action": "sniff", "sniffer": ["http", "tls", "quic", "dns"], "timeout": "100ms" },
                 { "protocol": "dns", "action": "hijack-dns" },
                 { "clash_mode": "direct", "action": "route", "outbound": "direct" },
                 { "ip_is_private": true, "action": "route", "outbound": "direct" }
@@ -153,6 +152,8 @@ pub struct ConfigBuilder {
     /// 被手动删除的地区分组 tag 列表（如 "US-auto"）：生成时跳过，
     /// proxy/balance 成员同步不含（settings.region_group_exclusions）
     region_exclusions: Vec<String>,
+    /// 是否启用 IPv6（默认 false：为 false 时使用 ipv4_only，避免慢速 AAAA 查询拖慢首包）
+    enable_ipv6: bool,
 }
 
 impl ConfigBuilder {
@@ -176,7 +177,14 @@ impl ConfigBuilder {
             dns_smart_routing_v2: false,
             dns_mode: "fakeip".to_string(),
             auto_group: true,
+            enable_ipv6: false,
         }
+    }
+
+    /// 设置是否启用 IPv6（为 true 时策略为 prefer_ipv4，为 false 时使用 ipv4_only）
+    pub fn with_ipv6(mut self, enable_ipv6: bool) -> Self {
+        self.enable_ipv6 = enable_ipv6;
+        self
     }
 
     /// 设置局域网共享模式
@@ -832,7 +840,7 @@ pub fn make_region_group_tag(region: &str) -> String {
                 // sing-box 规范与内核强校验：default server 严禁为 fakeip（changelog: default server can no longer be fakeip）
                 // 待代理域名由 dns.rules 尾部规则 route 到 fakeip，此处 final 保持为真实 remote DoH 承担内部兜底
                 "final": "remote",
-                "strategy": "prefer_ipv4",
+                "strategy": if self.enable_ipv6 { "prefer_ipv4" } else { "ipv4_only" },
                 // P2 优化：DNS LRU 容量。内核默认取 max(cache_capacity, 1024)
                 // （dns/client.go NewClient），1024 条在 370 节点 + 日常浏览
                 // 场景下容易触顶重解析。4096 足以覆盖一个高频使用会话。
@@ -1314,9 +1322,8 @@ pub fn build_dns_rules_with_custom(
                 "query_type": ["A", "AAAA"],
                 "action": "route",
                 "server": "fakeip",
-                // 重写 Fake-IP 响应的 TTL 为 1 秒（sing-box 官方核心推荐）：
-                // 杜绝客户端与系统长期缓存过期 Fake-IP，确保每次新建连接即时触发内核映射刷新，根除 missing fakeip record
-                "rewrite_ttl": 1
+                // 重写 Fake-IP 响应的 TTL 为 60 秒，避免子资源每次重复查 DNS 拖慢首包
+                "rewrite_ttl": 60
             }));
         } else {
             rules.push(json!({ "action": "route", "server": "remote" }));
@@ -1339,8 +1346,8 @@ pub fn build_dns_rules_with_custom(
             "query_type": ["A", "AAAA"],
             "action": "route",
             "server": "fakeip",
-            // 重写 Fake-IP 响应的 TTL 为 1 秒，根除 missing fakeip record
-            "rewrite_ttl": 1
+            // 重写 Fake-IP 响应的 TTL 为 60 秒，避免子资源每次重复查 DNS 拖慢首包
+            "rewrite_ttl": 60
         }));
     }
 
@@ -1377,8 +1384,8 @@ pub fn build_full_route_rules_filtered(
     valid_tags: Option<&std::collections::HashSet<String>>,
 ) -> Vec<Value> {
     let mut rules = vec![
-        // P2 优化：限定嗅探协议范围。
-        json!({ "action": "sniff", "sniffer": ["http", "tls", "quic", "dns"] }),
+        // P2 优化：限定嗅探协议范围并限制 100ms 超时，避免非 HTTP/TLS 首包挂起。
+        json!({ "action": "sniff", "sniffer": ["http", "tls", "quic", "dns"], "timeout": "100ms" }),
         json!({ "protocol": "dns", "action": "hijack-dns" }),
         // 防御 GFW DNS 投毒黑洞：直接 reject 经典伪造 IP，促使客户端 Happy Eyeballs
         // 算法在 0ms 内瞬间降级到 IPv4 Fake-IP，避免向代理出站死等握手超时（context deadline exceeded）
@@ -1828,6 +1835,23 @@ mod tests {
             remote_idx.is_some(),
             "realip 模式下 v2 链尾 route→remote 应存在"
         );
+
+        // 验证性能优化断言：默认策略 ipv4_only 与 100ms 嗅探超时
+        assert_eq!(config["dns"]["strategy"], "ipv4_only");
+        assert_eq!(config["route"]["rules"][0]["action"], "sniff");
+        assert_eq!(config["route"]["rules"][0]["timeout"], "100ms");
+
+        // 验证 Fake-IP rewrite_ttl 为 60 秒
+        let fakeip_rule = dns_rules
+            .iter()
+            .find(|r| r.get("server").and_then(|s| s.as_str()) == Some("fakeip"))
+            .unwrap();
+        assert_eq!(fakeip_rule["rewrite_ttl"], 60);
+
+        // 验证 with_ipv6(true) 策略为 prefer_ipv4
+        let builder_ipv6 = ConfigBuilder::new(vec![make_node("🇯🇵 日本-001")]).with_ipv6(true);
+        let config_ipv6 = builder_ipv6.build().unwrap();
+        assert_eq!(config_ipv6["dns"]["strategy"], "prefer_ipv4");
 
         let _ = std::fs::remove_file(&geosite);
         let _ = std::fs::remove_file(&geoip);

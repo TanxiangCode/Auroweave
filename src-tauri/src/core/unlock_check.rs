@@ -205,14 +205,19 @@ impl UnlockCheckParams {
 
 /// 经过出口端口捕获的一次响应（分类器的输入；pub 仅为匹配分类器的可见性）
 pub struct ServiceResponse {
-    status: u16,
+    pub status: u16,
     /// 跟随重定向后的最终 URL
-    final_url: String,
-    body: String,
+    pub final_url: String,
+    pub body: String,
+    /// 流式分块读取是否被中断或达到上限（用于区分网络慢未读全与真实的地区封禁）
+    pub truncated: bool,
 }
 
 // ---- 判据常量（来源：beck-8/subs-check master，2026-10-24 抓取）----
 
+/// Gemini 封禁地区（ISO alpha-2，首部 "Vcenbf":"XX"）
+const GEMINI_BLOCKED_ALPHA2: [&str; 7] =
+    ["CN", "RU", "BY", "CU", "IR", "KP", "SY"];
 /// Gemini 封禁地区（ISO alpha-3）
 ///
 /// HKG/MAC 已剔除：Google 2026-03 起逐步向香港/澳门开放 Gemini
@@ -220,6 +225,15 @@ pub struct ServiceResponse {
 /// beck-8 侧列表尚未跟进，勿再照搬。
 const GEMINI_BLOCKED_ALPHA3: [&str; 7] =
     ["CHN", "RUS", "BLR", "CUB", "IRN", "PRK", "SYR"];
+
+/// 校验是否属于 Gemini 封禁地区（兼容 alpha-2 与 alpha-3）
+fn is_gemini_blocked_region(code: &str) -> bool {
+    if code.len() == 2 {
+        GEMINI_BLOCKED_ALPHA2.contains(&code)
+    } else {
+        GEMINI_BLOCKED_ALPHA3.contains(&code)
+    }
+}
 /// Claude 封禁地区（ISO alpha-2，cdn-cgi/trace loc=）
 const CLAUDE_BLOCKED_REGIONS: [&str; 10] =
     ["AF", "BY", "CN", "CU", "HK", "IR", "KP", "MO", "RU", "SY"];
@@ -248,11 +262,31 @@ const DISNEY_AUTH: &str =
 /// Disney+ token 交换表单体（DISNEYASSERTION 占位符在运行时替换）
 const DISNEY_TOKEN_BODY: &str = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&latitude=0&longitude=0&platform=browser&subject_token=DISNEYASSERTION&subject_token_type=urn%3Abamtech%3Aparams%3Aoauth%3Atoken-type%3Adevice";
 
-/// Gemini 正文地区三字码提取，两种同族形态：
+/// Gemini 正文地区代码提取，包含三种形态：
+/// 0. HTML 头部前 2.5KB 处注入的 ISO-2 字母国家码 `"Vcenbf":"XX"`（极速早停主判据）
 /// 1. 政策层片段 `,2,1,200,"XXX"`（beck-8 / policies 页同族）
 /// 2. viewer session 层 `[1,null,null,<id>,<num>,"XXX"`（subs-check-pro 主用）
 fn extract_gemini_region(body: &str) -> Option<String> {
     let hay = body.as_bytes();
+
+    // 形态 0：优先匹配首部 2.5KB 处的 "Vcenbf":"XX"（2 字母大写国家码）
+    let needle_vce: &[u8] = b"\"Vcenbf\":\"";
+    if hay.len() >= needle_vce.len() + 3 {
+        for i in 0..=(hay.len() - needle_vce.len() - 3) {
+            if &hay[i..i + needle_vce.len()] == needle_vce {
+                let c = &hay[i + needle_vce.len()..i + needle_vce.len() + 2];
+                if let Ok(code) = std::str::from_utf8(c) {
+                    if code.chars().all(|ch| ch.is_ascii_uppercase())
+                        && hay[i + needle_vce.len() + 2] == b'"'
+                    {
+                        return Some(code.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // 形态 1：政策层片段 `,2,1,200,"XXX"`
     let needle: &[u8] = b",2,1,200,\"";
     if hay.len() >= needle.len() + 4 {
         for i in 0..=(hay.len() - needle.len() - 4) {
@@ -267,6 +301,7 @@ fn extract_gemini_region(body: &str) -> Option<String> {
             }
         }
     }
+
     // 形态 2：,null,null,<digits>,<digits>,"XXX"
     let head: &[u8] = b",null,null,";
     let mut search = 0usize;
@@ -334,7 +369,7 @@ fn extract_trace_loc(body: &str) -> Option<String> {
     None
 }
 
-/// Gemini 分类（主判据三字码 + 封禁列表；无三字码回退 settings marker）
+/// Gemini 分类（主判据地区码 + 封禁列表；无地区码回退 settings marker）
 fn classify_gemini(resp: &ServiceResponse, params: &UnlockCheckParams) -> UnlockStatus {
     // 403 在 Gemini 语境是 IP 风控（Google 蜜罐 IP 拦截）而非地区封锁
     if resp.status == 403 {
@@ -348,32 +383,52 @@ fn classify_gemini(resp: &ServiceResponse, params: &UnlockCheckParams) -> Unlock
     if resp.final_url.contains("/sorry/") {
         return UnlockStatus::Risky;
     }
+    // 1. 优先提取地区码（2 字母或 3 字母）
     if let Some(region) = extract_gemini_region(&resp.body) {
-        return if GEMINI_BLOCKED_ALPHA3.contains(&region.as_str()) {
+        return if is_gemini_blocked_region(&region) {
             UnlockStatus::No
         } else {
             UnlockStatus::Yes
         };
     }
-    // 回退：旧 marker（混淆 ID 轮换期间用户可在 settings 自救）
+    // 2. 回退：旧 marker（混淆 ID 轮换期间用户可在 settings 自救）
     if resp.body.contains(&params.gemini_marker) {
         return UnlockStatus::Yes;
     }
-    // 封锁页同样返回 200（Google 通用"not available in your country"页）。
-    // 返回 No 前调用方还会用 policies.google.com 再试一次地区判定。
+    // 3. 封锁文案特征命中即判 No
+    let lower = resp.body.to_lowercase();
+    if lower.contains("isn't currently supported")
+        || lower.contains("not available in your country")
+        || lower.contains("not supported in your country")
+    {
+        return UnlockStatus::No;
+    }
+    // 4. 若流式读取发生截断且未获取到任何有效判据，判 Failed 以便触发 policies 备用源
+    if resp.truncated {
+        return UnlockStatus::Failed;
+    }
+    // 5. 若未截断且返回 200，且落点在正常业务路径（如 /app），判 Yes
+    if resp.final_url.contains("/app") {
+        return UnlockStatus::Yes;
+    }
+    // 封锁页通常返回 200 但没有有效特征
     UnlockStatus::No
 }
 
-/// Gemini 地区回退分类：policies.google.com 的 `,200,"XXX"` 政策层片段。
+/// Gemini 地区回退分类：policies.google.com 的 `,200,"XXX"` 政策层片段或首部 Vcenbf。
 /// 页面无三字码且无 marker 时调用；有地区且非封禁即可用。
 fn classify_gemini_policies(resp: &ServiceResponse) -> UnlockStatus {
     if !(200..300).contains(&resp.status) {
         return UnlockStatus::No;
     }
-    match extract_policies_region(&resp.body) {
-        Some(region) if GEMINI_BLOCKED_ALPHA3.contains(&region.as_str()) => UnlockStatus::No,
-        Some(_) => UnlockStatus::Yes,
-        None => UnlockStatus::No,
+    if let Some(region) = extract_gemini_region(&resp.body).or_else(|| extract_policies_region(&resp.body)) {
+        if is_gemini_blocked_region(&region) {
+            UnlockStatus::No
+        } else {
+            UnlockStatus::Yes
+        }
+    } else {
+        UnlockStatus::No
     }
 }
 
@@ -546,7 +601,7 @@ async fn fetch_service_response(
     client: &reqwest::Client,
     url: &str,
 ) -> Result<ServiceResponse, AppError> {
-    fetch_service_response_with(client, url, &[]).await
+    fetch_service_response_streaming(client, url, &[], None).await
 }
 
 /// 带附加头的请求变体（ChatGPT origin/referer、iOS 客户端头等）
@@ -555,6 +610,29 @@ async fn fetch_service_response_with(
     url: &str,
     headers: &[(&str, &str)],
 ) -> Result<ServiceResponse, AppError> {
+    fetch_service_response_streaming(client, url, headers, None).await
+}
+
+/// 正文读取上限：1MB（Gemini 首页 ~853KB，扩至 1MB 防止截断导致漏匹配三字码）
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// 单请求等待响应头阶段超时
+const HEADERS_TIMEOUT: Duration = Duration::from_secs(12);
+/// 流式分块正文读取阶段总时间上限
+const STREAMING_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// 流式分块读取 + 早停谓词 + 超时容错的核心请求函数。
+///
+/// 针对慢速高延迟节点（如 200 Kbps = 25 KB/s、RTT 1068ms）进行优化：
+/// 1. 分阶段超时：等待响应头 12s，流式分块读取 12s。
+/// 2. 早停（Early-Stop）：每读到一个 chunk 调用 `early_stop`，若返回 true 立即提前截断。
+/// 3. 超时容错：若流式读取发生超时或截断错误，只要状态码为 200 且已读取非空正文，
+///    依然构造 Ok(ServiceResponse) 返回给分类器，避免直接判定为 Failed。
+async fn fetch_service_response_streaming(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &[(&str, &str)],
+    early_stop: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
+) -> Result<ServiceResponse, AppError> {
     let mut req = client
         .get(url)
         .header("user-agent", BROWSER_UA)
@@ -562,30 +640,90 @@ async fn fetch_service_response_with(
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| AppError::Network(format!("请求 {} 失败: {}", url, e)))?;
+
+    // 阶段1：等待响应头
+    let resp = match tokio::time::timeout(HEADERS_TIMEOUT, req.send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return Err(AppError::Network(format!("请求 {} 失败: {}", url, e))),
+        Err(_) => {
+            return Err(AppError::Network(format!(
+                "请求 {} 等待响应头超时 ({}s)",
+                url,
+                HEADERS_TIMEOUT.as_secs()
+            )))
+        }
+    };
 
     let status = resp.status().as_u16();
     let final_url = resp.url().to_string();
-    // 正文读上限 512KB：Gemini 首页 ~360KB 够用，防异常大响应拖内存
-    let raw_bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| AppError::Network(format!("读取 {} 响应失败: {}", url, e)))?;
-    const MAX_BODY_BYTES: usize = 512 * 1024;
-    let slice = if raw_bytes.len() > MAX_BODY_BYTES {
-        &raw_bytes[..MAX_BODY_BYTES]
-    } else {
-        &raw_bytes[..]
-    };
-    let body = String::from_utf8_lossy(slice).into_owned();
 
+    // 阶段2：流式分块读取，带早停与时间上限
+    let mut body_bytes = Vec::new();
+    let stream_deadline = tokio::time::Instant::now() + STREAMING_TIMEOUT;
+    let mut mut_resp = resp;
+    let mut read_interrupted = false;
+    let mut hit_early_stop = false;
+
+    while body_bytes.len() < MAX_BODY_BYTES {
+        let now = tokio::time::Instant::now();
+        if now >= stream_deadline {
+            read_interrupted = true;
+            break;
+        }
+        let remaining_time = stream_deadline - now;
+        match tokio::time::timeout(remaining_time, mut_resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                let to_take = chunk.len().min(MAX_BODY_BYTES - body_bytes.len());
+                body_bytes.extend_from_slice(&chunk[..to_take]);
+
+                if let Some(predicate) = early_stop {
+                    let current_text = String::from_utf8_lossy(&body_bytes);
+                    if predicate(&current_text) {
+                        hit_early_stop = true;
+                        break;
+                    }
+                }
+                if to_take < chunk.len() {
+                    break;
+                }
+            }
+            Ok(Ok(None)) => {
+                // 正常 EOF
+                break;
+            }
+            Ok(Err(_e)) => {
+                read_interrupted = true;
+                break;
+            }
+            Err(_) => {
+                read_interrupted = true;
+                break;
+            }
+        }
+    }
+
+    // 关键容错：若流式读取被中断（超时或网络错误），但已获得非空正文且状态码为 200，
+    // 依然构造有效响应交付分类器，不判 Failed
+    if read_interrupted && body_bytes.is_empty() {
+        return Err(AppError::Network(format!(
+            "读取 {} 流式响应未获取到数据即中断",
+            url
+        )));
+    }
+    if read_interrupted && status != 200 && body_bytes.is_empty() {
+        return Err(AppError::Network(format!(
+            "读取 {} 流式响应中断且状态码为 {}",
+            url, status
+        )));
+    }
+
+    let truncated = !hit_early_stop && (read_interrupted || body_bytes.len() >= MAX_BODY_BYTES);
+    let body = String::from_utf8_lossy(&body_bytes).into_owned();
     Ok(ServiceResponse {
         status,
         final_url,
         body,
+        truncated,
     })
 }
 
@@ -623,21 +761,58 @@ async fn probe_service(
 ) -> UnlockStatus {
     match service {
         UnlockService::Gemini => {
-            let resp = match fetch_service_response(client, service_url(service)).await {
-                Ok(r) => r,
-                Err(_) => return UnlockStatus::Failed,
+            // 早停条件：提取到地区码、回退 marker、或正向/负向明确文案（命中后无需再下载几百 KB 静态脚本）
+            let early_stop = |body: &str| {
+                extract_gemini_region(body).is_some()
+                    || body.contains(&params.gemini_marker)
+                    || {
+                        let lower = body.to_lowercase();
+                        lower.contains("isn't currently supported")
+                            || lower.contains("not available in your country")
+                            || lower.contains("not supported in your country")
+                    }
             };
-            match classify_gemini(&resp, params) {
-                UnlockStatus::No => {
-                    // 主页面无三字码且无回退 marker：policies.google.com 第二
-                    // 数据源再试一次（无 Cookie、不触发 bot 检测，Google 政策
-                    // 页对全地区开放）。封禁地区在两个源上都会确认 No。
-                    match fetch_service_response(client, GOOGLE_POLICIES_URL).await {
-                        Ok(p) => classify_gemini_policies(&p),
-                        Err(_) => UnlockStatus::No,
+            let main_res = fetch_service_response_streaming(
+                client,
+                service_url(service),
+                &[],
+                Some(&early_stop),
+            )
+            .await;
+
+            let main_status = match main_res {
+                Ok(resp) => classify_gemini(&resp, params),
+                Err(_) => UnlockStatus::Failed,
+            };
+
+            // 若主请求已确定 Yes 或 403/sorry 风控（Risky），直接返回
+            match main_status {
+                UnlockStatus::Yes | UnlockStatus::Risky => main_status,
+                UnlockStatus::No | UnlockStatus::Failed => {
+                    // 主请求返回 No 或 Failed（慢节点握手/读取彻底失败）：
+                    // 继续尝试轻量级的 policies.google.com（无 Cookie、不触发 bot 检测，全地区开放）
+                    let policies_early_stop = |body: &str| {
+                        extract_gemini_region(body).is_some()
+                            || extract_policies_region(body).is_some()
+                    };
+                    match fetch_service_response_streaming(
+                        client,
+                        GOOGLE_POLICIES_URL,
+                        &[],
+                        Some(&policies_early_stop),
+                    )
+                    .await
+                    {
+                        Ok(p) => {
+                            let pol_status = classify_gemini_policies(&p);
+                            match pol_status {
+                                UnlockStatus::Yes | UnlockStatus::No => pol_status,
+                                _ => main_status,
+                            }
+                        }
+                        Err(_) => main_status,
                     }
                 }
-                other => other,
             }
         }
         UnlockService::Claude => {
@@ -899,75 +1074,155 @@ pub struct EgressInfo {
     pub isp: Option<String>,
 }
 
-/// ip-api 出口信息查询（经出口端口，与连通性检测同一数据源形态）。
-///
-/// 免费限 45 req/min **按出口 IP 计数**。注意「每节点独立出口、批量天然分散」
-/// 这个假想并**不成立**：实测（2026-10-21，真实订阅 48 个可达节点）只落在
-/// **11 个去重出口 IP** 上，最热一个被 9 个节点共用——机场把多个名字挂在同
-/// 一台机器上很常见，所以限流计的是「共用这个出口的节点数之和」。
-///
-/// 但 45 是**每分钟**额度，批量耗时会把调用摊开：355 节点 / 并发 8 ≈ 3.7 分钟，
-/// 最热出口约 19 次/分，余量 2.4 倍。真正的边界是把
-/// `settings.unlock_test_concurrency` 拉到 clamp 上限 16 时约 37 次/分，
-/// 逼近额度；短时间内连点两批同理。
-///
-/// 因此**不做客户端节流**：调用前无从知道本节点的出口 IP，按 tag 限流也限不到
-/// 真正共用 IP 的那一组。触限（429）时换 freeipapi 单发重试一次
-/// （60 req/min、含 isProxy；`hosting` 字段缺失置 None——proxy 布尔可顶替
-/// 机房启发式语义）。若将来要把并发上限压到 8，需同时改这里与 settings clamp
-/// 的那处，别让两处不一致。
-pub async fn fetch_egress_info(client: &reqwest::Client) -> Result<EgressInfo, AppError> {
-    let resp = client
-        .get("http://ip-api.com/json?fields=query,countryCode,isp,proxy,hosting&lang=zh-CN")
-        .timeout(Duration::from_secs(8))
-        .send()
-        .await;
+/// 出口 GeoIP 轮询起点计数器（Round-Robin 均衡分摊请求，避免单源被限流或封禁）
+static EGRESS_SOURCE_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-    match resp {
-        Ok(r) if r.status().as_u16() == 429 => {
-            // 限速容错：freeipapi 单发重试（调研实测 2026-09-07：无 key、含 isProxy）
-            fetch_egress_info_freeipapi(client).await
-        }
-        Ok(r) if r.status().is_success() => {
-            let v: serde_json::Value = r
-                .json()
+async fn fetch_egress_info_source(client: &reqwest::Client, index: usize) -> Result<EgressInfo, AppError> {
+    match index % 4 {
+        0 => {
+            // Source 1: ip.sb
+            let resp = client
+                .get("https://api.ip.sb/geoip")
+                .header("user-agent", BROWSER_UA)
+                .timeout(Duration::from_secs(8))
+                .send()
                 .await
-                .map_err(|e| AppError::Network(format!("解析 ip-api 响应失败: {}", e)))?;
+                .map_err(|e| AppError::Network(format!("ip.sb 查询失败: {}", e)))?;
+            if !resp.status().is_success() {
+                return Err(AppError::Network(format!("ip.sb 返回 HTTP {}", resp.status())));
+            }
+            let v: serde_json::Value = resp.json().await
+                .map_err(|e| AppError::Network(format!("解析 ip.sb 响应失败: {}", e)))?;
+            let ip = str_field(&v, "ip");
+            if ip.is_none() {
+                return Err(AppError::Network("ip.sb 缺少 ip 字段".to_string()));
+            }
             Ok(EgressInfo {
-                ip: str_field(&v, "query"),
+                ip,
+                country_code: str_field(&v, "country_code").or_else(|| str_field(&v, "countryCode")),
+                hosting: None,
+                proxy_flag: None,
+                isp: str_field(&v, "isp").or_else(|| str_field(&v, "organization")),
+            })
+        }
+        1 => {
+            // Source 2: freeipapi
+            let resp = client
+                .get("https://free.freeipapi.com/api/v1/json")
+                .header("user-agent", BROWSER_UA)
+                .timeout(Duration::from_secs(8))
+                .send()
+                .await
+                .map_err(|e| AppError::Network(format!("freeipapi 查询失败: {}", e)))?;
+            if !resp.status().is_success() {
+                return Err(AppError::Network(format!("freeipapi 返回 HTTP {}", resp.status())));
+            }
+            let v: serde_json::Value = resp.json().await
+                .map_err(|e| AppError::Network(format!("解析 freeipapi 响应失败: {}", e)))?;
+            let ip = str_field(&v, "ipAddress").or_else(|| str_field(&v, "ip"));
+            if ip.is_none() {
+                return Err(AppError::Network("freeipapi 缺少 ip 字段".to_string()));
+            }
+            Ok(EgressInfo {
+                ip,
+                country_code: str_field(&v, "countryCode").or_else(|| str_field(&v, "country_code")),
+                hosting: None,
+                proxy_flag: bool_field(&v, "isProxy"),
+                isp: str_field(&v, "asnOrganization").or_else(|| str_field(&v, "isp")),
+            })
+        }
+        2 => {
+            // Source 3: ip-api.com
+            let resp = client
+                .get("http://ip-api.com/json?fields=status,query,countryCode,isp,proxy,hosting&lang=zh-CN")
+                .header("user-agent", BROWSER_UA)
+                .timeout(Duration::from_secs(8))
+                .send()
+                .await
+                .map_err(|e| AppError::Network(format!("ip-api 查询失败: {}", e)))?;
+            if !resp.status().is_success() {
+                return Err(AppError::Network(format!("ip-api 返回 HTTP {}", resp.status())));
+            }
+            let v: serde_json::Value = resp.json().await
+                .map_err(|e| AppError::Network(format!("解析 ip-api 响应失败: {}", e)))?;
+            if v.get("status").and_then(|s| s.as_str()) == Some("fail") {
+                return Err(AppError::Network("ip-api 查询状态为 fail".to_string()));
+            }
+            let ip = str_field(&v, "query");
+            if ip.is_none() {
+                return Err(AppError::Network("ip-api 缺少 query 字段".to_string()));
+            }
+            Ok(EgressInfo {
+                ip,
                 country_code: str_field(&v, "countryCode"),
                 hosting: bool_field(&v, "hosting"),
                 proxy_flag: bool_field(&v, "proxy"),
                 isp: str_field(&v, "isp"),
             })
         }
-        Ok(r) => Err(AppError::Network(format!("ip-api 返回 HTTP {}", r.status()))),
-        Err(e) => Err(AppError::Network(format!("ip-api 查询失败: {}", e))),
+        _ => {
+            // Source 4: ipwho.is
+            let resp = client
+                .get("https://ipwho.is/")
+                .header("user-agent", BROWSER_UA)
+                .timeout(Duration::from_secs(8))
+                .send()
+                .await
+                .map_err(|e| AppError::Network(format!("ipwho.is 查询失败: {}", e)))?;
+            if !resp.status().is_success() {
+                return Err(AppError::Network(format!("ipwho.is 返回 HTTP {}", resp.status())));
+            }
+            let v: serde_json::Value = resp.json().await
+                .map_err(|e| AppError::Network(format!("解析 ipwho.is 响应失败: {}", e)))?;
+            if v.get("success").and_then(|b| b.as_bool()) == Some(false) {
+                return Err(AppError::Network("ipwho.is 查询状态为失败".to_string()));
+            }
+            let ip = str_field(&v, "ip");
+            if ip.is_none() {
+                return Err(AppError::Network("ipwho.is 缺少 ip 字段".to_string()));
+            }
+            let isp = v.get("connection")
+                .and_then(|c| c.get("isp"))
+                .and_then(|s| s.as_str())
+                .map(String::from);
+            let hosting = v.get("security")
+                .and_then(|s| s.get("hosting"))
+                .and_then(|b| b.as_bool());
+            let proxy_flag = v.get("security")
+                .and_then(|s| s.get("proxy"))
+                .and_then(|b| b.as_bool());
+            Ok(EgressInfo {
+                ip,
+                country_code: str_field(&v, "country_code"),
+                hosting,
+                proxy_flag,
+                isp,
+            })
+        }
     }
 }
 
-/// freeipapi 备源（ip-api 429 时的单发重试；无 hosting 字段，isProxy 顶替）
-async fn fetch_egress_info_freeipapi(client: &reqwest::Client) -> Result<EgressInfo, AppError> {
-    let resp = client
-        .get("https://freeipapi.com/api/json")
-        .timeout(Duration::from_secs(8))
-        .send()
-        .await
-        .map_err(|e| AppError::Network(format!("freeipapi 查询失败: {}", e)))?;
-    if !resp.status().is_success() {
-        return Err(AppError::Network(format!("freeipapi 返回 HTTP {}", resp.status())));
+/// 出口信息查询（经出口端口）：采用 4 源 Round-Robin 均衡轮询与故障转移。
+/// 候选源包含：
+/// 0. api.ip.sb
+/// 1. free.freeipapi.com
+/// 2. ip-api.com
+/// 3. ipwho.is
+/// 若当前源发生限流、TCP Reset 或超时，自动故障转移至下一源，保障批量测速时 IP 解析的高可用性。
+pub async fn fetch_egress_info(client: &reqwest::Client) -> Result<EgressInfo, AppError> {
+    let start_idx = EGRESS_SOURCE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut last_err = None;
+    for attempt in 0..4 {
+        let idx = (start_idx + attempt) % 4;
+        match fetch_egress_info_source(client, idx).await {
+            Ok(info) => return Ok(info),
+            Err(e) => {
+                log::debug!("[unlock] 出口 GeoIP 数据源 [{}] 查询失败，故障转移至下一个: {}", idx, e);
+                last_err = Some(e);
+            }
+        }
     }
-    let v: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| AppError::Network(format!("解析 freeipapi 响应失败: {}", e)))?;
-    Ok(EgressInfo {
-        ip: str_field(&v, "ipAddress"),
-        country_code: str_field(&v, "countryCode"),
-        hosting: None, // freeipapi 无机房字段；isProxy 覆盖代理/VPN/机房启发式
-        proxy_flag: bool_field(&v, "isProxy"),
-        isp: str_field(&v, "asnOrganization"),
-    })
+    Err(last_err.unwrap_or_else(|| AppError::Network("所有出口 GeoIP 数据源查询均失败".to_string())))
 }
 
 fn str_field(v: &serde_json::Value, k: &str) -> Option<String> {
@@ -998,7 +1253,8 @@ pub async fn check_current_exit(
         .map_err(|e| AppError::Network(format!("创建本地代理客户端失败: {}", e)))?;
     let client = reqwest::Client::builder()
         .proxy(proxy)
-        .timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(25))
         .build()
         .map_err(|e| AppError::Network(e.to_string()))?;
 
@@ -1067,10 +1323,16 @@ pub async fn check_current_exit(
 /// 为单元测试暴露的响应构造器（生产代码不使用）
 #[cfg(test)]
 pub(crate) fn test_response(status: u16, final_url: &str, body: &str) -> ServiceResponse {
+    test_response_truncated(status, final_url, body, false)
+}
+
+#[cfg(test)]
+pub(crate) fn test_response_truncated(status: u16, final_url: &str, body: &str, truncated: bool) -> ServiceResponse {
     ServiceResponse {
         status,
         final_url: final_url.to_string(),
         body: body.to_string(),
+        truncated,
     }
 }
 
@@ -1082,7 +1344,35 @@ mod tests {
         UnlockCheckParams::default()
     }
 
-    // ---- Gemini：三字码主判据 + marker 回退 ----
+    // ---- Gemini：地区码主判据 + marker 回退 ----
+
+    #[test]
+    fn gemini_available_via_alpha2_vcenbf() {
+        // 首部 2.5KB 处注入的 "Vcenbf":"AE" / "US"
+        let body = r#"<!doctype html><html><head><script>window.WIZ_global_data={"Vcenbf":"AE"};</script></head><body>"#;
+        let resp = test_response(200, "https://gemini.google.com/", body);
+        assert_eq!(classify_gemini(&resp, &params()), UnlockStatus::Yes);
+    }
+
+    #[test]
+    fn gemini_blocked_via_alpha2_vcenbf() {
+        let body = r#"<!doctype html><html><head><script>window.WIZ_global_data={"Vcenbf":"CN"};</script></head><body>"#;
+        let resp = test_response(200, "https://gemini.google.com/", body);
+        assert_eq!(classify_gemini(&resp, &params()), UnlockStatus::No);
+    }
+
+    #[test]
+    fn gemini_truncated_stream_without_region_is_failed() {
+        // 慢节点流式超时截断，未拿到地区码且未命中明确文案时，返回 Failed 触发备用源
+        let resp = test_response_truncated(200, "https://gemini.google.com/", "<html><head><script>", true);
+        assert_eq!(classify_gemini(&resp, &params()), UnlockStatus::Failed);
+    }
+
+    #[test]
+    fn gemini_untruncated_app_url_is_yes() {
+        let resp = test_response_truncated(200, "https://gemini.google.com/app", "<html>normal app</html>", false);
+        assert_eq!(classify_gemini(&resp, &params()), UnlockStatus::Yes);
+    }
 
     #[test]
     fn gemini_available_via_alpha3_region() {
@@ -1513,5 +1803,88 @@ mod tests {
         // 未知条目忽略
         s.unlock_services_enabled = vec!["bogus".to_string()];
         assert!(services_from_settings(&s).is_empty());
+    }
+
+    // ---- 流式早停与部分正文提取测试 ----
+
+    #[test]
+    fn gemini_early_stop_predicate_matches_early_region() {
+        let p = params();
+        let early_stop = |body: &str| {
+            extract_gemini_region(body).is_some() || body.contains(&p.gemini_marker)
+        };
+
+        // 前期数据不完整时不会早停
+        assert!(!early_stop("<html><head><script>"));
+        // 出现三字码后立即早停
+        assert!(early_stop(r#"<html><head><script>var data = [,2,1,200,"USA"];"#));
+        // 出现回退 marker 时也能早停
+        assert!(early_stop("some prefix 45631641,null,true other suffix"));
+    }
+
+    #[test]
+    fn gemini_partial_body_extraction_on_truncated_stream() {
+        // 模拟慢速节点流式分块读取仅获取到前 40KB 便发生超时截断的情况
+        let mut simulated_truncated_body = String::with_capacity(40 * 1024);
+        simulated_truncated_body.push_str("<!doctype html><html><head>");
+        simulated_truncated_body.push_str(r#"window.WIZ_global_data = {,2,1,200,"USA"};"#);
+        simulated_truncated_body.push_str(&"x".repeat(30 * 1024));
+
+        let resp = test_response(200, "https://gemini.google.com/", &simulated_truncated_body);
+        assert_eq!(
+            classify_gemini(&resp, &params()),
+            UnlockStatus::Yes,
+            "截断的部分正文中含有三字码时必须判定为 Yes"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_service_response_streaming_early_stops() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        // 启动一个发送大响应体但首部带有三字码的假服务器
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\n\r\n";
+                let _ = stream.write_all(header.as_bytes()).await;
+
+                // 第一个 chunk 带有早停三字码
+                let chunk1_data = r#"prefix,2,1,200,"USA"suffix"#;
+                let chunk1 = format!("{:X}\r\n{}\r\n", chunk1_data.len(), chunk1_data);
+                let _ = stream.write_all(chunk1.as_bytes()).await;
+                let _ = stream.flush().await;
+
+                // 之后每隔 100ms 持续发送大 chunk
+                for _ in 0..50 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let dummy = "a".repeat(1024);
+                    let c = format!("{:X}\r\n{}\r\n", dummy.len(), dummy);
+                    if stream.write_all(c.as_bytes()).await.is_err() {
+                        // 客户端提前关闭连接即表明成功早停
+                        break;
+                    }
+                }
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://127.0.0.1:{}/gemini", port);
+        let early_stop = |body: &str| extract_gemini_region(body).is_some();
+
+        let started = std::time::Instant::now();
+        let res = fetch_service_response_streaming(&client, &url, &[], Some(&early_stop)).await;
+        let elapsed = started.elapsed();
+
+        assert!(res.is_ok(), "流式请求应成功返回: {:?}", res.err());
+        let resp = res.unwrap();
+        assert_eq!(resp.status, 200);
+        assert!(extract_gemini_region(&resp.body).is_some());
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "早停机制应在首个 chunk 命中后立即返回，耗时应远小于 5 秒，实际: {:?}",
+            elapsed
+        );
     }
 }

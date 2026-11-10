@@ -252,14 +252,119 @@ where
     }
 }
 
-/// 确保 outbound 的 server_ports 符合 sing-box 规范（DRY 共享组件）。
+/// 从 WebSocket 请求路径中提取 0-RTT early data 参数，并剥离参数规范化路径（DRY 共享组件）。
 ///
-/// 若包含 server_ports，则规范化为合法区间格式并移除互斥的 server_port；
-/// 若全部非法，则安全移除 server_ports，并尝试用 fallback_port 恢复单端口配置。
+/// 针对 Clash / Mihomo 中配置的 `ws-opts.path: "/?ed=2048"` 等格式：
+/// - 提取 `ed=` 参数对应的字节数（如 `2048`）作为 `max_early_data`；
+/// - 从路径中剔除 `ed=` 参数（例如 `"/?ed=2048"` 还原为 `"/"`，`"/ws?ed=2048"` 还原为 `"/ws"`，`"/ws?a=1&ed=2048"` 还原为 `"/ws?a=1"`）；
+/// - 若提取成功，sing-box 需配套配置 `early_data_header_name: "Sec-WebSocket-Protocol"`。
+pub fn extract_ws_early_data_from_path(raw_path: &str) -> (String, Option<u32>) {
+    if !raw_path.contains("ed=") {
+        return (raw_path.to_string(), None);
+    }
+
+    let (path_part, query_part) = match raw_path.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => return (raw_path.to_string(), None),
+    };
+
+    let mut ed_val: Option<u32> = None;
+    let mut remaining_query: Vec<&str> = Vec::new();
+
+    for param in query_part.split('&') {
+        if let Some(val_str) = param.strip_prefix("ed=") {
+            if let Ok(n) = val_str.parse::<u32>() {
+                if n > 0 {
+                    ed_val = Some(n);
+                    continue;
+                }
+            }
+        }
+        if !param.is_empty() {
+            remaining_query.push(param);
+        }
+    }
+
+    if ed_val.is_none() {
+        return (raw_path.to_string(), None);
+    }
+
+    let cleaned_path = if remaining_query.is_empty() {
+        if path_part.is_empty() {
+            "/".to_string()
+        } else {
+            path_part.to_string()
+        }
+    } else {
+        format!("{}?{}", if path_part.is_empty() { "/" } else { path_part }, remaining_query.join("&"))
+    };
+
+    (cleaned_path, ed_val)
+}
+
+/// 确保 outbound 的 server_ports 与 ws/httpupgrade 协议参数符合 sing-box 规范（DRY 共享组件）。
+///
+/// 1. 存量 ws / httpupgrade 节点的 ALPN 清洗修复：
+///    当 transport.type 为 ws 或 httpupgrade 时，若 tls.alpn 包含 "h2"（如 ["h2", "http/1.1"]），
+///    强制修正为 ["http/1.1"]，避免 Cloudflare 等 CDN 协商 h2 导致 WS 升级握手报 502 Bad Gateway；
+/// 2. 存量 WebSocket 节点的 0-RTT Early Data 清洗修复：
+///    若 transport.type == "ws" 且 path 中包含 ?ed=2048，自动剥离 path 并注入 max_early_data 与 early_data_header_name；
+/// 3. Hysteria / Hysteria2 端口跳跃清洗：
+///    若包含 server_ports，规范化为合法的 "min:max" 冒号区间并移除互斥的 server_port；
+///    若全部非法，安全移除 server_ports，并尝试用 fallback_port 恢复单端口配置。
 pub fn sanitize_outbound_server_ports(raw_json: &mut serde_json::Value, fallback_port: Option<u16>) {
     let Some(obj) = raw_json.as_object_mut() else { return; };
+
+    // 1. 存量 ws / httpupgrade 节点的 ALPN 与 Early Data 清洗
+    let is_ws_transport = obj.get("transport")
+        .and_then(|t| t.get("type"))
+        .and_then(|v| v.as_str())
+        .map(|s| matches!(s, "ws" | "httpupgrade"))
+        .unwrap_or(false);
+
+    if is_ws_transport {
+        if let Some(tls) = obj.get_mut("tls").and_then(|t| t.as_object_mut()) {
+            if let Some(alpn) = tls.get("alpn").and_then(|a| a.as_array()) {
+                let has_h2 = alpn.iter().any(|v| v.as_str() == Some("h2"));
+                if has_h2 {
+                    tls.insert("alpn".to_string(), serde_json::json!(["http/1.1"]));
+                }
+            }
+        }
+
+        // 存量 WebSocket 节点的 Early Data 清洗：若 path 包含 ?ed=2048，自动剥离并注入 max_early_data
+        if let Some(transport) = obj.get_mut("transport").and_then(|t| t.as_object_mut()) {
+            if transport.get("type").and_then(|v| v.as_str()) == Some("ws") {
+                if let Some(raw_p) = transport.get("path").and_then(|p| p.as_str()).map(|s| s.to_string()) {
+                    let (cleaned_path, ed_opt) = extract_ws_early_data_from_path(&raw_p);
+                    if let Some(ed) = ed_opt {
+                        transport.insert("path".to_string(), serde_json::json!(cleaned_path));
+                        if !transport.contains_key("max_early_data") {
+                            transport.insert("max_early_data".to_string(), serde_json::json!(ed));
+                        }
+                        if !transport.contains_key("early_data_header_name") {
+                            transport.insert("early_data_header_name".to_string(), serde_json::json!("Sec-WebSocket-Protocol"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 存量 anytls 节点的 ALPN 清洗：若误注入了旧默认的 ["h2", "http/1.1"]，将其移除以使用 sing-box 原生握手
+    if obj.get("type").and_then(|v| v.as_str()) == Some("anytls") {
+        if let Some(tls) = obj.get_mut("tls").and_then(|t| t.as_object_mut()) {
+            if let Some(alpn) = tls.get("alpn").and_then(|a| a.as_array()) {
+                if alpn.len() == 2 && alpn[0] == "h2" && alpn[1] == "http/1.1" {
+                    tls.remove("alpn");
+                }
+            }
+        }
+    }
+
+    // 2. 检查 server_ports
     let type_name = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if !matches!(type_name, "hysteria" | "hysteria2") {
+    if !matches!(type_name, "hysteria" | "hysteria2" | "hy2") && !obj.contains_key("server_ports") {
         return;
     }
 
@@ -396,7 +501,7 @@ mod tests {
         assert!(bad_raw.get("server_ports").is_none());
         assert_eq!(bad_raw["server_port"], 8443);
 
-        // 3. 非 hysteria 类型不受影响
+        // 3. 非 hysteria 类型不受影响（除非是 ws 节点的 alpn）
         let mut vless_raw = json!({
             "type": "vless",
             "server": "example.com",
@@ -404,6 +509,63 @@ mod tests {
         });
         sanitize_outbound_server_ports(&mut vless_raw, Some(443));
         assert_eq!(vless_raw["server_port"], 443);
+
+        // 4. ws 节点存量数据中含有 h2 alpn 时，强制修正为 ["http/1.1"]
+        let mut ws_raw = json!({
+            "type": "vless",
+            "server": "example.com",
+            "server_port": 443,
+            "transport": {
+                "type": "ws",
+                "path": "/test"
+            },
+            "tls": {
+                "enabled": true,
+                "server_name": "example.com",
+                "alpn": ["h2", "http/1.1"]
+            }
+        });
+        sanitize_outbound_server_ports(&mut ws_raw, Some(443));
+        assert_eq!(ws_raw["tls"]["alpn"], json!(["http/1.1"]));
+
+        // 5. ws 存量数据中含 ?ed=2048 时，剥离 path 并注入 max_early_data
+        let mut ws_ed_raw = json!({
+            "type": "vmess",
+            "server": "example.com",
+            "server_port": 443,
+            "transport": {
+                "type": "ws",
+                "path": "/?ed=2048"
+            }
+        });
+        sanitize_outbound_server_ports(&mut ws_ed_raw, Some(443));
+        assert_eq!(ws_ed_raw["transport"]["path"], "/");
+        assert_eq!(ws_ed_raw["transport"]["max_early_data"], 2048);
+        assert_eq!(ws_ed_raw["transport"]["early_data_header_name"], "Sec-WebSocket-Protocol");
+    }
+
+    #[test]
+    fn test_extract_ws_early_data_from_path() {
+        assert_eq!(
+            extract_ws_early_data_from_path("/?ed=2048"),
+            ("/".to_string(), Some(2048))
+        );
+        assert_eq!(
+            extract_ws_early_data_from_path("/ws?ed=2048"),
+            ("/ws".to_string(), Some(2048))
+        );
+        assert_eq!(
+            extract_ws_early_data_from_path("/ws?a=1&ed=2048"),
+            ("/ws?a=1".to_string(), Some(2048))
+        );
+        assert_eq!(
+            extract_ws_early_data_from_path("/ws?ed=2048&b=2"),
+            ("/ws?b=2".to_string(), Some(2048))
+        );
+        assert_eq!(
+            extract_ws_early_data_from_path("/regular/path"),
+            ("/regular/path".to_string(), None)
+        );
     }
 }
 

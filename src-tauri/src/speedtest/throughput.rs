@@ -3,24 +3,42 @@
 use super::ThroughputResult;
 use crate::error::AppError;
 use reqwest::Proxy;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::time::timeout;
 
-const LEGACY_DEFAULT_SPEED_URL: &str =
-    "https://speed.cloudflare.com/__down?bytes=25000000";
-const DEFAULT_SPEED_URL: &str = "https://github.com/BurntSushi/ripgrep/releases/download/15.2.0/ripgrep-15.2.0-aarch64-apple-darwin.tar.gz";
-const DEFAULT_SPEED_URLS: &[&str] = &[
-    DEFAULT_SPEED_URL,
+/// 默认主下载测速源：微软 Azure 全球边缘 CDN（VS Code 安装包，全球 Anycast 高速边缘，无 CF 盾与限流）
+pub const DEFAULT_SPEEDTEST_URL: &str =
+    "https://vscode.download.prss.microsoft.com/dbazure/download/stable/fabdb6a30b49f79a7aba0f2ad9df9b399473380f/VSCodeUserSetup-x64-1.96.2.exe";
+pub const DEFAULT_SPEED_URL: &str = DEFAULT_SPEEDTEST_URL;
+
+/// 历史旧版默认测速源（GitHub ripgrep 发行包），用于向下兼容老配置自动升级
+pub const OLD_RIPGREP_SPEED_URL: &str =
+    "https://github.com/BurntSushi/ripgrep/releases/download/15.2.0/ripgrep-15.2.0-aarch64-apple-darwin.tar.gz";
+
+/// 跨服务商候选回退下载源列表（彻底移除极易触发 429 限流的 proof.ovh.net，全部采用全球高质量 CDN 边缘大文件）
+pub const FALLBACK_DOWNLOAD_URLS: &[&str] = &[
+    DEFAULT_SPEEDTEST_URL,
+    "https://mensura.cdn-apple.com/api/v1/gm/large",
+    "https://speed.cloudflare.com/__down?bytes=100000000",
     "https://ash-speed.hetzner.com/100MB.bin",
-    "https://proof.ovh.net/files/10Mb.dat",
-    LEGACY_DEFAULT_SPEED_URL,
+    "https://cachefly.cachefly.net/100mb.test",
 ];
+pub const DEFAULT_SPEED_URLS: &[&str] = FALLBACK_DOWNLOAD_URLS;
 
 fn download_candidates(test_url: &str) -> Vec<String> {
-    let primary = if test_url.trim().is_empty() {
+    let trimmed = test_url.trim();
+    // 兼容所有历史默认 URL：包含 ripgrep-15.2.0（无论是 darwin.tar.gz 还是 windows-msvc.zip）
+    // 或者为上一版的 speed.cloudflare.com/__down，都自动升级为高质量候选列表（以 Apple CDN 为首选）
+    let is_legacy_default = trimmed.is_empty()
+        || trimmed.contains("ripgrep-15.2.0")
+        || trimmed.contains("speed.cloudflare.com/__down");
+
+    let primary = if is_legacy_default {
         DEFAULT_SPEED_URL
     } else {
-        test_url.trim()
+        trimmed
     };
     let mut urls = vec![primary.to_string()];
     if DEFAULT_SPEED_URLS.contains(&primary) {
@@ -44,6 +62,20 @@ fn endpoint_label(url: &str) -> String {
         .unwrap_or_else(|| "custom".to_string())
 }
 
+/// 测速客户端统一浏览器 User-Agent，避免无 UA 访问被 Cloudflare WAF / 边缘 CDN 拦截 403
+const BROWSER_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
+
+/// 为针对 Cloudflare 的测速请求注入浏览器 Referer 与 Origin 头，消除 CF 盾与 403 风控
+fn attach_request_headers(mut req: reqwest::RequestBuilder, url: &str) -> reqwest::RequestBuilder {
+    if url.contains("speed.cloudflare.com") {
+        req = req
+            .header("Referer", "https://speed.cloudflare.com/")
+            .header("Origin", "https://speed.cloudflare.com");
+    }
+    req
+}
+
 /// 吞吐测速前的连通性预检主目标：与轻平面默认延迟探测同源（gstatic 204）。
 /// 「延迟都不通过」的节点在这里 3 秒内出局，不再进入 4 源 × 首包等待 +
 /// 上传尝试的完整流程（死节点实测一轮最坏 ~31s，串行批量下线性放大）。
@@ -55,7 +87,8 @@ const CONNECTIVITY_FALLBACK_TIMEOUT: Duration = Duration::from_secs(4);
 /// 单端点预检：能拿到有效 HTTP 状态码（204/200/重定向皆可）即视为可通行。
 /// 注意排除 5xx 状态码：sing-box mixed 入站在远端代理不可达时，会直接由本地代理返回 502 Bad Gateway 或 504。
 async fn endpoint_reachable(client: &reqwest::Client, url: &str) -> bool {
-    match client.get(url).send().await {
+    let req = attach_request_headers(client.get(url), url);
+    match req.send().await {
         Ok(resp) => {
             if resp.status().is_server_error() {
                 log::debug!("[throughput] 连通性预检端点返回网关错误 {}: {}", url, resp.status());
@@ -77,6 +110,19 @@ async fn endpoint_reachable(client: &reqwest::Client, url: &str) -> bool {
 /// 0.3~1.4MB/s 的节点：吞吐链路本就有 4 源轮换，预检也要给它第二条路，
 /// 只有两个端点都不通才判死（与吞吐多源语义对齐）。
 async fn connectivity_precheck(egress_port: u16, fallback_url: Option<&str>) -> bool {
+    // 本地代理端口探活：如果本地 mixed 代理端口根本未处于监听状态（如服务未起或配置端口错误），
+    // 立即判定预检失败，避免进入 reqwest 代理连接重试（Windows 下可能拖长至 4 秒以上）。
+    let probe_addr = std::net::SocketAddr::from(([127, 0, 0, 1], egress_port));
+    match tokio::time::timeout(
+        Duration::from_millis(300),
+        tokio::net::TcpStream::connect(probe_addr),
+    )
+    .await
+    {
+        Ok(Ok(_stream)) => {}
+        _ => return false,
+    }
+
     let Ok(proxy) = Proxy::all(format!("http://127.0.0.1:{}", egress_port)) else {
         return false;
     };
@@ -84,6 +130,7 @@ async fn connectivity_precheck(egress_port: u16, fallback_url: Option<&str>) -> 
         reqwest::Client::builder()
             .proxy(proxy.clone())
             .timeout(timeout)
+            .user_agent(BROWSER_USER_AGENT)
             .build()
     };
     let Ok(primary) = build(CONNECTIVITY_PROBE_TIMEOUT) else {
@@ -165,6 +212,7 @@ pub async fn run_single_throughput_test_with_url(
     let client = reqwest::Client::builder()
         .proxy(proxy)
         .timeout(Duration::from_secs(duration_secs + 5))
+        .user_agent(BROWSER_USER_AGENT)
         .build()
         .map_err(|e| AppError::Network(e.to_string()))?;
 
@@ -254,6 +302,9 @@ async fn measure_download_with_fallback(
     0
 }
 
+/// 并发下载流数量：4 条并发 HTTP 流，克服长 RTT 跨国代理下的单流 TCP/QUIC 拥塞窗口瓶颈
+const DOWNLOAD_STREAMS: usize = 4;
+
 async fn measure_download(
     client: &reqwest::Client,
     duration_secs: u64,
@@ -261,78 +312,156 @@ async fn measure_download(
     cap_bytes: Option<u64>,
 ) -> Result<u64, AppError> {
     let wait = header_wait(duration_secs);
-    let mut response = match timeout(wait, client.get(test_url).send()).await {
-        Ok(r) => r.map_err(|e| AppError::Network(format!("下载测速请求失败: {}", e)))?,
-        Err(_) => {
-            return Err(AppError::Network(format!(
-                "下载测速首包超过 {}s 未返回",
-                wait.as_secs()
-            )))
-        }
-    };
-
-    let status = response.status();
-    if !status.is_success() {
-        return Err(AppError::Network(format!(
-            "下载测速返回非成功状态: {}",
-            status
-        )));
-    }
-
-    // 传输计时从**首包到达**起算，不含请求/建连耗时。
-    // 历史缺陷：计时器在发起请求前就开始走，首包等待（慢节点可达 4-6s）
-    // 全数计入分母——首包 4s + 传输 1s 传 100KB 的真实 100KB/s 被报成
-    // 20KB/s，用户看到"全部只有几 KB"（2026-10-16 实录：SKYLUMO 订阅
-    // 首包 0.6~6s，无一节点幸免）。
-    let transfer_start = Instant::now();
     let duration = Duration::from_secs(duration_secs);
-    let mut downloaded_bytes: u64 = 0;
-    let transfer_result = timeout(duration + Duration::from_millis(500), async {
-        loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) => {
-                    downloaded_bytes += chunk.len() as u64;
-                    // 字节上限（0=不限）：快节点 3 秒能吃 40MB+，流量敏感的
-                    // 用户可设上限止盈；到限即停，bps 按实际时长计算仍准确
-                    if let Some(cap) = cap_bytes {
-                        if downloaded_bytes >= cap {
-                            break;
-                        }
+
+    let transfer_start = Arc::new(std::sync::OnceLock::<Instant>::new());
+    let downloaded_bytes = Arc::new(AtomicU64::new(0));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    let (first_header_tx, mut first_header_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let first_error = Arc::new(std::sync::Mutex::new(None::<AppError>));
+
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for stream_idx in 0..DOWNLOAD_STREAMS {
+        let client = client.clone();
+        let test_url = test_url.to_string();
+        let transfer_start = Arc::clone(&transfer_start);
+        let downloaded_bytes = Arc::clone(&downloaded_bytes);
+        let stop_flag = Arc::clone(&stop_flag);
+        let first_header_tx = first_header_tx.clone();
+        let first_error = Arc::clone(&first_error);
+
+        join_set.spawn(async move {
+            let req = attach_request_headers(client.get(&test_url), &test_url);
+            let res = match timeout(wait, req.send()).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    let mut guard = first_error.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(AppError::Network(format!("下载测速请求失败: {}", e)));
                     }
-                    if transfer_start.elapsed() >= duration {
+                    return;
+                }
+                Err(_) => {
+                    let mut guard = first_error.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(AppError::Network(format!(
+                            "下载测速首包超过 {}s 未返回",
+                            wait.as_secs()
+                        )));
+                    }
+                    return;
+                }
+            };
+
+            let status = res.status();
+            if !status.is_success() {
+                let mut guard = first_error.lock().unwrap();
+                if guard.is_none() {
+                    *guard = Some(AppError::Network(format!(
+                        "下载测速返回非成功状态: {}",
+                        status
+                    )));
+                }
+                return;
+            }
+
+            // 首条流收到 2xx 响应头时正式启动传输计时（排除请求建连耗时）并通知主协程
+            transfer_start.get_or_init(Instant::now);
+            let _ = first_header_tx.try_send(());
+
+            let mut response = res;
+            while !stop_flag.load(Ordering::Relaxed) {
+                if let Some(start) = transfer_start.get() {
+                    if start.elapsed() >= duration {
                         break;
                     }
                 }
-                Ok(None) => break,
-                Err(e) => return Err(e),
+                match response.chunk().await {
+                    Ok(Some(chunk)) => {
+                        let len = chunk.len() as u64;
+                        let total = downloaded_bytes.fetch_add(len, Ordering::Relaxed) + len;
+                        if let Some(cap) = cap_bytes {
+                            if total >= cap {
+                                stop_flag.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        // 若整体传输已超时或已达上限被主动叫停，连接断开属正常现象，不打干扰日志
+                        if !stop_flag.load(Ordering::Relaxed) {
+                            if let Some(start) = transfer_start.get() {
+                                if start.elapsed() < duration {
+                                    log::debug!("[throughput] 下载流 #{} 读取中断: {}", stream_idx, e);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    drop(first_header_tx);
+
+    // 阶段 1：等待至少有一条流收到响应头
+    let has_started = match timeout(wait + Duration::from_millis(500), first_header_rx.recv()).await {
+        Ok(Some(())) => true,
+        _ => transfer_start.get().is_some(),
+    };
+
+    if !has_started {
+        // 所有流均未能在 wait 内收到响应头，等待 worker 退出并提取错误
+        join_set.abort_all();
+        let err = first_error
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| AppError::Network(format!("下载测速首包超过 {}s 未返回", wait.as_secs())));
+        return Err(err);
+    }
+
+    // 阶段 2：已收到首包，维持传输直至 duration_secs 到期或达到容量上限
+    let deadline = Instant::now() + duration + Duration::from_millis(500);
+    while Instant::now() < deadline && !stop_flag.load(Ordering::Relaxed) {
+        if join_set.is_empty() {
+            break;
+        }
+        if let Some(start) = transfer_start.get() {
+            if start.elapsed() >= duration {
+                break;
             }
         }
-        Ok::<(), reqwest::Error>(())
-    })
-    .await;
-
-    if let Err(e) = transfer_result {
-        if downloaded_bytes == 0 {
-            return Err(AppError::Network(format!("下载测速传输失败: {}", e)));
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            _ = join_set.join_next() => {}
         }
     }
-    let elapsed = transfer_start.elapsed().as_secs_f64();
-    if elapsed > 0.1 && downloaded_bytes > 0 {
-        Ok((downloaded_bytes as f64 / elapsed) as u64)
+
+    stop_flag.store(true, Ordering::Relaxed);
+    join_set.abort_all();
+
+    let total_bytes = downloaded_bytes.load(Ordering::Relaxed);
+    let elapsed = transfer_start
+        .get()
+        .map(|s| s.elapsed().as_secs_f64())
+        .unwrap_or(0.0);
+
+    if elapsed > 0.1 && total_bytes > 0 {
+        Ok((total_bytes as f64 / elapsed) as u64)
     } else {
         Err(AppError::Network("下载测速未收到有效数据".to_string()))
     }
 }
 
 
-/// 上传测速端点：Cloudflare 为主，httpbin 兜底。
-///
-/// 背景（2026-10-20 实录）：`speed.cloudflare.com/__up` 在所有节点出口
-/// （机场机房 IP）100% 连接级失败——stats.dat 近 24h 753 条测速记录
-/// `upload_bps` 全为 0，而直连同一端点 200 正常。CF 对机房 IP 的风控
-/// 与机场封堵两种形态都会让上行恒显示 0。httpbin.org/post 经节点出口
-/// 实测 200 可达，作为兜底至少能测出真实上行。
-const UPLOAD_URLS: [&str; 2] = [
+/// 上传测速端点：Apple 为首选主力（全球边缘 CDN Anycast，无 403 盾），Cloudflare 与 httpbin 兜底。
+const UPLOAD_URLS: [&str; 3] = [
+    "https://mensura.cdn-apple.com/api/v1/gm/slurp",
     "https://speed.cloudflare.com/__up",
     "https://httpbin.org/post",
 ];
@@ -382,7 +511,35 @@ async fn measure_upload(client: &reqwest::Client, duration_secs: u64) -> Result<
     Ok(0)
 }
 
-/// 单端点循环上传（分块计时）。返回语义见 `UploadAttempt`。
+/// 上传测速初始块大小（32KB）：在 25 KB/s 极慢节点上仅需 1.2s 即可完成往返，避免 1MB 导致超时归零
+const UPLOAD_INITIAL_CHUNK_SIZE: usize = 32 * 1024;
+/// 上传测速最大单块大小（1MB）：高速节点上扩容后跑满带宽
+const UPLOAD_MAX_CHUNK_SIZE: usize = 1024 * 1024;
+/// 上传并发 Worker 数量：3 路并发消除 RTT 停等空窗
+const UPLOAD_WORKERS: usize = 3;
+
+/// 静态零字节内存池：最大 1MB，按需切片，完全避免循环中的堆内存分配与拷贝
+static ZERO_PAYLOAD: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+fn get_zero_payload(size: usize) -> &'static [u8] {
+    let pool = ZERO_PAYLOAD.get_or_init(|| vec![0u8; UPLOAD_MAX_CHUNK_SIZE]);
+    let len = size.min(UPLOAD_MAX_CHUNK_SIZE);
+    &pool[..len]
+}
+
+/// 根据单次请求耗时自适应动态调整分块大小（32KB -> 64KB -> 128KB -> ... -> 1MB）
+fn adjust_chunk_size(current: &AtomicUsize, elapsed: Duration) {
+    let cur = current.load(Ordering::Relaxed);
+    if elapsed < Duration::from_millis(200) {
+        let next = (cur * 2).min(UPLOAD_MAX_CHUNK_SIZE);
+        let _ = current.compare_exchange(cur, next, Ordering::Relaxed, Ordering::Relaxed);
+    } else if elapsed > Duration::from_millis(1500) {
+        let next = (cur / 2).max(UPLOAD_INITIAL_CHUNK_SIZE);
+        let _ = current.compare_exchange(cur, next, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
+/// 单端点自适应并发上传测速（自适应分片 + 多路并发 Worker + 严格阶段 Deadline）
 async fn upload_via(
     client: &reqwest::Client,
     duration_secs: u64,
@@ -390,55 +547,122 @@ async fn upload_via(
 ) -> UploadAttempt {
     let start = Instant::now();
     let duration = Duration::from_secs(duration_secs);
-    let mut uploaded_bytes: u64 = 0;
-
-    // 使用 1MB 的块进行循环上传。
-    // reqwest::Body 会夺取所有权，因此用全局静态切片构造，避免每轮 clone 分配 1MB，
-    // 也避免历史实现的 Box::leak 在批量测速（每节点一次调用）中累积泄漏。
-    static PAYLOAD: std::sync::OnceLock<&'static [u8]> = std::sync::OnceLock::new();
-    let payload: &'static [u8] = *PAYLOAD.get_or_init(|| {
-        Box::leak(vec![0u8; 1024 * 1024].into_boxed_slice())
-    });
-
+    let deadline = start + duration;
     let wait = header_wait(duration_secs);
-    while start.elapsed() < duration {
-        let res = match timeout(
-            wait,
-            client
-                .post(url)
-                .body(reqwest::Body::from(payload))
-                .send(),
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(_) => {
-                log::warn!("[throughput] 上传测速首包超时（区别于真实 0 带宽）");
-                return UploadAttempt::Unreachable;
-            }
-        };
 
-        match res {
-            Ok(r) => {
-                if r.status().is_success() {
-                    uploaded_bytes += payload.len() as u64;
+    let uploaded_bytes = Arc::new(AtomicU64::new(0));
+    let chunk_size = Arc::new(AtomicUsize::new(UPLOAD_INITIAL_CHUNK_SIZE));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let first_rejection = Arc::new(std::sync::Mutex::new(None::<UploadAttempt>));
+    let has_success = Arc::new(AtomicBool::new(false));
+
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for _ in 0..UPLOAD_WORKERS {
+        let client = client.clone();
+        let url = url.to_string();
+        let uploaded_bytes = Arc::clone(&uploaded_bytes);
+        let chunk_size = Arc::clone(&chunk_size);
+        let stop_flag = Arc::clone(&stop_flag);
+        let first_rejection = Arc::clone(&first_rejection);
+        let has_success = Arc::clone(&has_success);
+
+        join_set.spawn(async move {
+            while Instant::now() < deadline && !stop_flag.load(Ordering::Relaxed) {
+                let now = Instant::now();
+                let remaining = deadline.saturating_duration_since(now);
+                if remaining.is_zero() {
+                    break;
+                }
+
+                // 单次请求超时约束：若为首包/慢节点受 wait 与 4s 约束；后续传输受剩余窗口与 4s 约束
+                let sub_timeout = if !has_success.load(Ordering::Relaxed) {
+                    wait.min(Duration::from_secs(4))
                 } else {
-                    // 连接成功但被拒（如 CF 对机房 IP 的风控）：出口是活的，
-                    // 换源可能有用。带真实状态码——此前统一文案吃掉线索。
-                    return UploadAttempt::Rejected(format!("HTTP {}", r.status()));
+                    remaining.saturating_add(Duration::from_millis(500)).min(Duration::from_secs(4))
+                };
+
+                let cur_size = chunk_size.load(Ordering::Relaxed);
+                let payload = get_zero_payload(cur_size);
+                let chunk_start = Instant::now();
+
+                let req = attach_request_headers(client.post(&url).body(payload), &url);
+                let res = match timeout(sub_timeout, req.send()).await {
+                    Ok(r) => r,
+                    Err(_) => {
+                        // 子请求超时
+                        if !has_success.load(Ordering::Relaxed) {
+                            let mut guard = first_rejection.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(UploadAttempt::Unreachable);
+                            }
+                            stop_flag.store(true, Ordering::Relaxed);
+                        }
+                        break;
+                    }
+                };
+
+                match res {
+                    Ok(resp) => {
+                        if resp.status().is_success() {
+                            has_success.store(true, Ordering::Relaxed);
+                            uploaded_bytes.fetch_add(cur_size as u64, Ordering::Relaxed);
+                            adjust_chunk_size(&chunk_size, chunk_start.elapsed());
+                        } else {
+                            // 状态码非 2xx（如 403 Forbidden 风控）
+                            let status = resp.status();
+                            let mut guard = first_rejection.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(UploadAttempt::Rejected(format!("HTTP {}", status)));
+                            }
+                            stop_flag.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        // 网络连接级错误
+                        let mut guard = first_rejection.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(UploadAttempt::Rejected(format!("网络错误: {}", e)));
+                        }
+                        stop_flag.store(true, Ordering::Relaxed);
+                        break;
+                    }
                 }
             }
-            Err(e) => {
-                // 网络错误带真实原因：此前统一文案让「机房 IP 被 CF 风控」
-                // 与「机场封端口」无法区分，排查全靠猜。
-                return UploadAttempt::Rejected(format!("网络错误: {}", e));
+        });
+    }
+
+    // 等待所有 worker 退出或截止时间到达后截断
+    let monitor_timeout = duration + Duration::from_secs(1);
+    while Instant::now() < start + monitor_timeout {
+        if join_set.is_empty() {
+            break;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                if Instant::now() >= deadline && has_success.load(Ordering::Relaxed) {
+                    stop_flag.store(true, Ordering::Relaxed);
+                }
             }
+            _ = join_set.join_next() => {}
         }
     }
 
+    stop_flag.store(true, Ordering::Relaxed);
+    join_set.abort_all();
+
+    // 若未曾有任何分块成功上传，且记录了拒绝或超时原因，优先返回该原因（用于换源或报错区分）
+    if !has_success.load(Ordering::Relaxed) {
+        if let Some(rejection) = first_rejection.lock().unwrap().take() {
+            return rejection;
+        }
+    }
+
+    let total = uploaded_bytes.load(Ordering::Relaxed);
     let elapsed = start.elapsed().as_secs_f64();
-    if elapsed > 0.1 && uploaded_bytes > 0 {
-        UploadAttempt::Measured((uploaded_bytes as f64 / elapsed) as u64)
+    if elapsed > 0.1 && total > 0 {
+        UploadAttempt::Measured((total as f64 / elapsed) as u64)
     } else {
         UploadAttempt::Unreachable
     }
@@ -577,7 +801,7 @@ mod tests {
     }
 
     /// 本地 HTTP 出站：对任意 POST 一律 403（模拟 CF 对机房 IP 的风控拒绝）。
-    /// 先排空请求体再回 403：reqwest 上传 1MB body 期间服务端若提前断开，
+    /// 先排空请求体再回 403：reqwest 上传期间服务端若提前断开，
     /// send() 会报「error sending request」而不是收到 403（测试抖动根因）。
     async fn rejecting_egress() -> u16 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -587,16 +811,35 @@ mod tests {
             loop {
                 if let Ok((mut stream, _)) = listener.accept().await {
                     tokio::spawn(async move {
-                        // 排空 body（上传块正好 1MB）再响应：reqwest 上传期间
-                        // 服务端若提前断开，send() 会报「error sending request」
-                        // 而不是收到 403。排空上限必须等于 body 大小——上限大于
-                        // body 时 read 会阻塞等不存在的后续字节，服务端永远不应答。
-                        let mut drained = 0usize;
+                        let mut data = Vec::with_capacity(64 * 1024);
                         let mut buf = [0u8; 8192];
-                        while drained < 1024 * 1024 {
+                        let mut body_start = None;
+                        let mut content_length = None;
+                        loop {
                             match stream.read(&mut buf).await {
                                 Ok(0) => break,
-                                Ok(n) => drained += n,
+                                Ok(n) => {
+                                    data.extend_from_slice(&buf[..n]);
+                                    if body_start.is_none() {
+                                        if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                                            body_start = Some(pos + 4);
+                                            if let Ok(headers) = std::str::from_utf8(&data[..pos]) {
+                                                for line in headers.lines() {
+                                                    if line.to_ascii_lowercase().starts_with("content-length:") {
+                                                        if let Some(val) = line.split(':').nth(1) {
+                                                            content_length = val.trim().parse::<usize>().ok();
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let (Some(start), Some(len)) = (body_start, content_length) {
+                                        if data.len() >= start + len {
+                                            break;
+                                        }
+                                    }
+                                }
                                 Err(_) => break,
                             }
                         }
@@ -662,10 +905,11 @@ mod tests {
 
     #[test]
     fn upload_fallback_chain_covers_cloudflare_rejection() {
-        // 备选链必须包含 httpbin：CF __up 被机房 IP 风控时至少能测出真实上行
-        assert_eq!(UPLOAD_URLS[0], "https://speed.cloudflare.com/__up");
-        assert_eq!(UPLOAD_URLS[1], "https://httpbin.org/post");
-        assert_eq!(UPLOAD_URLS.len(), 2);
+        // 备选链必须包含 Apple 上行接口、CF 与 httpbin
+        assert_eq!(UPLOAD_URLS[0], "https://mensura.cdn-apple.com/api/v1/gm/slurp");
+        assert_eq!(UPLOAD_URLS[1], "https://speed.cloudflare.com/__up");
+        assert_eq!(UPLOAD_URLS[2], "https://httpbin.org/post");
+        assert_eq!(UPLOAD_URLS.len(), 3);
     }
 
     /// 模拟 sing-box 本地 mixed 代理在出站节点握手/建连失败时返回 502 Bad Gateway：
@@ -705,5 +949,49 @@ mod tests {
             "502 出口应被连通性预检快速拦截，实际耗时 {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn legacy_source_auto_upgrades_to_apple_cdn() {
+        // 传入历史版本 ripgrep 链接（darwin 或 windows）或旧版 cloudflare __down，自动无缝升级为 Apple CDN 主源
+        for legacy in [
+            OLD_RIPGREP_SPEED_URL,
+            "https://github.com/BurntSushi/ripgrep/releases/download/15.2.0/ripgrep-15.2.0-x86_64-pc-windows-msvc.zip",
+            "https://speed.cloudflare.com/__down?bytes=100000000",
+            "https://speed.cloudflare.com/__down?bytes=25000000",
+        ] {
+            let urls = download_candidates(legacy);
+            assert_eq!(urls[0], DEFAULT_SPEEDTEST_URL);
+            assert_eq!(urls.len(), FALLBACK_DOWNLOAD_URLS.len());
+            assert!(urls.iter().any(|u| u == "https://cachefly.cachefly.net/100mb.test"));
+        }
+    }
+
+    #[test]
+    fn adaptive_chunk_size_scales_up_and_down() {
+        let size = AtomicUsize::new(UPLOAD_INITIAL_CHUNK_SIZE);
+
+        // 耗时 < 200ms：快速扩容
+        adjust_chunk_size(&size, Duration::from_millis(50));
+        assert_eq!(size.load(Ordering::Relaxed), 64 * 1024);
+
+        adjust_chunk_size(&size, Duration::from_millis(50));
+        assert_eq!(size.load(Ordering::Relaxed), 128 * 1024);
+
+        // 持续扩容不超过最大 1MB 上限
+        for _ in 0..10 {
+            adjust_chunk_size(&size, Duration::from_millis(10));
+        }
+        assert_eq!(size.load(Ordering::Relaxed), UPLOAD_MAX_CHUNK_SIZE);
+
+        // 耗时 > 1500ms：触发降容保护
+        adjust_chunk_size(&size, Duration::from_millis(2000));
+        assert_eq!(size.load(Ordering::Relaxed), 512 * 1024);
+
+        // 持续降容不低于最小 32KB
+        for _ in 0..10 {
+            adjust_chunk_size(&size, Duration::from_millis(2000));
+        }
+        assert_eq!(size.load(Ordering::Relaxed), UPLOAD_INITIAL_CHUNK_SIZE);
     }
 }

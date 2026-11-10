@@ -15,15 +15,16 @@
  *      （显式 opt-in：需 --clean，npm script 默认携带）
  *
  * 用法:
- *   npm run build:install                     # 打包 + 安装 + 清理 release（默认带 --clean）
+ *   npm run build:install                     # 打包 + 安装 + 清理 release（默认带 --clean，安装后自动拉起新应用）
  *   npm run build:install -- --skip-build     # 跳过打包，只安装已有产物
  *   npm run build:install -- --keep-release   # 安装后保留 release 构建缓存（--no-clean 同义）
+ *   npm run build:install -- --no-launch      # 安装完成后不自动拉起应用
  */
 
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 
 const ROOT = path.resolve(process.cwd());
 const APP_NAME = "Auroweave";
@@ -76,6 +77,8 @@ const skipBuild = args.includes("--skip-build");
 // 清理为显式 opt-in：npm script 默认携带 --clean；--keep-release / --no-clean 优先
 const cleanRelease = args.includes("--clean");
 const keepRelease = args.includes("--keep-release") || args.includes("--no-clean");
+// 默认在安装后自动拉起应用；显式传 --no-launch 时跳过拉起
+const noLaunch = args.includes("--no-launch");
 
 function log(msg: string) {
   console.log(`[build:install] ${msg}`);
@@ -389,6 +392,162 @@ function isAppRunning(): boolean {
   return false;
 }
 
+/**
+ * 定位已安装应用的绝对可执行路径。
+ * 覆盖当前用户 AppData、Program Files、Program Files (x86) 及注册表 Uninstall 项。
+ */
+function resolveInstalledExe(): string | null {
+  if (process.platform === "win32") {
+    const localAppData =
+      process.env.LOCALAPPDATA ||
+      (process.env.USERPROFILE ? path.join(process.env.USERPROFILE, "AppData", "Local") : "");
+    const programFiles = process.env.PROGRAMFILES || "C:\\Program Files";
+    const programFilesX86 = process.env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)";
+
+    const candidates = [
+      path.join(localAppData, APP_NAME, "auroweave.exe"),
+      path.join(localAppData, "Programs", APP_NAME, "auroweave.exe"),
+      path.join(programFiles, APP_NAME, "auroweave.exe"),
+      path.join(programFilesX86, APP_NAME, "auroweave.exe"),
+    ];
+
+    for (const p of candidates) {
+      if (p && fs.existsSync(p)) return p;
+    }
+
+    // 注册表 Uninstall 键检索（HKCU 与 HKLM）
+    try {
+      const regRes = spawnSync(
+        "powershell",
+        [
+          "-NoProfile",
+          "-Command",
+          `$entry = Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Auroweave','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Auroweave' -ErrorAction SilentlyContinue | Select-Object -First 1;
+          if ($entry) {
+            $loc = if ($entry.InstallLocation) { Join-Path ($entry.InstallLocation.Trim('"')) 'auroweave.exe' } else { $entry.DisplayIcon.Trim('"') };
+            if ($loc -and (Test-Path $loc)) { Write-Output $loc }
+          }`,
+        ],
+        { encoding: "utf8" }
+      );
+      const regPath = regRes.stdout?.trim();
+      if (regPath && fs.existsSync(regPath)) return regPath;
+    } catch {
+      // 忽略注册表查询异常
+    }
+  } else if (process.platform === "darwin") {
+    const target = path.join(MAC_APP_DIR, `${APP_NAME}.app`);
+    if (fs.existsSync(target)) return target;
+  } else if (process.platform === "linux") {
+    const bin = path.join(os.homedir(), ".local", "bin", APP_NAME.toLowerCase());
+    if (fs.existsSync(bin)) return bin;
+  }
+  return null;
+}
+
+/**
+ * 获取当前正在运行的应用进程 PID（若未运行返回 null）
+ */
+function getRunningAppPid(): number | null {
+  if (process.platform === "win32") {
+    try {
+      const res = spawnSync(
+        "powershell",
+        [
+          "-NoProfile",
+          "-Command",
+          "(Get-Process -Name 'auroweave' -ErrorAction SilentlyContinue | Select-Object -First 1).Id",
+        ],
+        { encoding: "utf8" }
+      );
+      const pid = parseInt(res.stdout?.trim() || "", 10);
+      return Number.isFinite(pid) ? pid : null;
+    } catch {
+      return null;
+    }
+  } else if (process.platform === "darwin") {
+    try {
+      const res = spawnSync("pgrep", ["-f", `${APP_NAME}.app/Contents/MacOS`], { encoding: "utf8" });
+      const pid = parseInt(res.stdout?.trim().split("\n")[0] || "", 10);
+      return Number.isFinite(pid) ? pid : null;
+    } catch {
+      return null;
+    }
+  } else if (process.platform === "linux") {
+    try {
+      const res = spawnSync("pgrep", ["-f", APP_NAME.toLowerCase()], { encoding: "utf8" });
+      const pid = parseInt(res.stdout?.trim().split("\n")[0] || "", 10);
+      return Number.isFinite(pid) ? pid : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * 后台脱离拉起新安装的应用，并轮询校验其实际进程是否真正启动成功（遵守红线：别信 exit 0）
+ */
+function launchInstalledApp(targetExe: string): boolean {
+  log(`正在后台脱离拉起新安装的 ${APP_NAME} (${targetExe})…`);
+  const workDir = path.dirname(targetExe);
+
+  if (process.platform === "win32") {
+    try {
+      // 优先通过 PowerShell 的 Start-Process 启动，指定 -WorkingDirectory 确保工作目录对齐，
+      // 通过 Windows Shell 启动能够彻底脱离 Node.js 的 Job Object 和父控制台生命周期
+      const launchRes = spawnSync(
+        "powershell",
+        [
+          "-NoProfile",
+          "-Command",
+          `Start-Process -FilePath '${targetExe}' -WorkingDirectory '${workDir}'`,
+        ],
+        { stdio: "ignore" }
+      );
+      if (launchRes.error) {
+        log(`⚠ PowerShell Start-Process 启动遇到异常: ${launchRes.error.message}，降级尝试 Node detached spawn…`);
+        const child = spawn(targetExe, [], {
+          cwd: workDir,
+          detached: true,
+          stdio: "ignore",
+        });
+        child.unref();
+      }
+    } catch (e) {
+      log(`⚠ 启动异常: ${(e as Error).message}，降级尝试 Node detached spawn…`);
+      const child = spawn(targetExe, [], {
+        cwd: workDir,
+        detached: true,
+        stdio: "ignore",
+      });
+      child.unref();
+    }
+  } else if (process.platform === "darwin") {
+    spawnSync("open", [targetExe], { stdio: "ignore" });
+  } else if (process.platform === "linux") {
+    spawnSync("gtk-launch", [APP_NAME.toLowerCase()], { stdio: "ignore" });
+  }
+
+  // 严格校验真实进程是否存活（别信 exit 0）
+  log("正在校验应用进程启动状态…");
+  const startTime = Date.now();
+  const timeoutMs = 6000;
+  while (Date.now() - startTime < timeoutMs) {
+    const pid = getRunningAppPid();
+    if (pid !== null) {
+      log(`✅ 成功拉起 ${APP_NAME} 进程 (PID: ${pid})，应用运行正常`);
+      return true;
+    }
+    spawnSync("powershell", ["-NoProfile", "-Command", "Start-Sleep -Milliseconds 300"], {
+      stdio: "ignore",
+    });
+  }
+
+  log(`⚠ 警告：在 ${timeoutMs / 1000} 秒内未检测到 ${APP_NAME} 活跃进程，请检查是否被安全软件拦截或路径异常`);
+  return false;
+}
+
 function installWindows() {
   const currentlyRunning = isAppRunning();
   const wasRunning = windowsWasRunningBeforeBuild || currentlyRunning;
@@ -423,20 +582,24 @@ function installWindows() {
     log("安装完成：MSI installed");
   }
 
-  if (wasRunning) {
-    log("Windows：检测到安装前应用处于运行状态，正在重新启动…");
-    const candidates = [
-      path.join(process.env.LOCALAPPDATA || "", APP_NAME, "auroweave.exe"),
-      path.join(process.env.LOCALAPPDATA || "", "Programs", APP_NAME, "auroweave.exe"),
-      path.join(process.env.PROGRAMFILES || "", APP_NAME, "auroweave.exe"),
-    ];
-    const targetExe = candidates.find((p) => fs.existsSync(p)) ?? null;
-    if (targetExe) {
-      spawnSync("cmd", ["/c", "start", "", targetExe], { stdio: "ignore" });
-    }
-  } else {
-    log("Windows：安装前未运行，保持退出状态");
+  if (noLaunch) {
+    log("Windows：指定了 --no-launch，跳过应用拉起");
+    return;
   }
+
+  const targetExe = resolveInstalledExe();
+  if (!targetExe) {
+    log("⚠ 未能定位到安装后的 auroweave.exe 路径，跳过自动拉起");
+    return;
+  }
+
+  if (wasRunning) {
+    log("Windows：检测到安装前应用处于运行状态，正在重新拉起…");
+  } else {
+    log("Windows：安装完成，正在后台拉起新安装的应用…");
+  }
+
+  launchInstalledApp(targetExe);
 }
 
 /** ditto 保留扩展属性与签名，比 cp -R 更适合 macOS .app 覆盖安装 */
@@ -486,12 +649,17 @@ function installMac() {
   spawnSync("xattr", ["-dr", "com.apple.quarantine", target], { stdio: "ignore" });
   log("安装完成：/Applications/Auroweave.app");
 
-  if (wasRunning) {
-    log("macOS：检测到安装前应用处于运行状态，正在重新启动…");
-    spawnSync("open", [target], { stdio: "ignore" });
-  } else {
-    log("macOS：安装前未运行，保持退出状态");
+  if (noLaunch) {
+    log("macOS：指定了 --no-launch，跳过应用拉起");
+    return;
   }
+
+  if (wasRunning) {
+    log("macOS：检测到安装前应用处于运行状态，正在重新拉起…");
+  } else {
+    log("macOS：安装完成，正在后台拉起新安装的应用…");
+  }
+  launchInstalledApp(target);
 }
 
 function installLinux() {
@@ -537,12 +705,18 @@ function installLinux() {
     }
   }
 
-  if (wasRunning) {
-    log("Linux：检测到安装前应用处于运行状态，正在重新启动…");
-    spawnSync("gtk-launch", [APP_NAME.toLowerCase()], { stdio: "ignore" });
-  } else {
-    log("Linux：安装前未运行，保持退出状态");
+  if (noLaunch) {
+    log("Linux：指定了 --no-launch，跳过应用拉起");
+    return;
   }
+
+  const bin = resolveInstalledExe() || path.join(os.homedir(), ".local", "bin", APP_NAME.toLowerCase());
+  if (wasRunning) {
+    log("Linux：检测到安装前应用处于运行状态，正在重新拉起…");
+  } else {
+    log("Linux：安装完成，正在后台拉起新安装的应用…");
+  }
+  launchInstalledApp(bin);
 }
 
 /** 递归统计目录占用（KB）。纯 JS 实现，跨平台；不可统计项跳过 */

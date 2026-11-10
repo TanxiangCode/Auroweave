@@ -57,10 +57,17 @@ pub async fn speedtest_run_latency(
         node_tags.len()
     );
 
+    // 先行过滤内置策略组/特殊出站与公告虚拟节点
+    let node_tags: Vec<String> = node_tags
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|tag| !tag.is_empty() && !is_untestable_node(tag))
+        .collect();
+
     // 空节点列表直接报错，避免启动"0 个节点"的空批次让前端误以为测试完成
     if node_tags.is_empty() {
         return Ok(ApiResponse::err(
-            AppError::Validation("节点列表为空，无需执行延迟测试".to_string()),
+            AppError::Validation("节点列表中不含可测试的真实物理节点".to_string()),
             400,
         ));
     }
@@ -284,6 +291,78 @@ fn is_group_type(t: &str) -> bool {
     )
 }
 
+/// 判断是否为内置策略组或特殊出站名称（如 auto、balance、proxy、GLOBAL、DIRECT、REJECT 等）
+pub fn is_builtin_or_special_group(tag: &str) -> bool {
+    let lower = tag.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "auto"
+            | "balance"
+            | "loadbalance"
+            | "load-balance"
+            | "fallback"
+            | "urltest"
+            | "url-test"
+            | "selector"
+            | "select"
+            | "proxy"
+            | "proxies"
+            | "global"
+            | "direct"
+            | "reject"
+            | "block"
+            | "dns"
+            | "compatible"
+            | "default"
+    ) || lower.ends_with("-auto")
+        || lower.ends_with("-fallback")
+        || lower.ends_with("-balance")
+}
+
+/// 判断节点是否为订阅服务商注入的虚假信息/公告节点（例如剩余流量、到期时间、官网地址等）
+pub fn is_announcement_or_fake_node(tag: &str) -> bool {
+    let s = tag.trim();
+    if s.is_empty() {
+        return true;
+    }
+    const FAKE_KEYWORDS: &[&str] = &[
+        "官网",
+        "网址",
+        "地址",
+        "到期",
+        "剩余",
+        "流量",
+        "距离下次重置",
+        "重置",
+        "套餐",
+        "通知",
+        "公告",
+        "更新",
+        "发布",
+        "客服",
+        "群组",
+        "频道",
+        "永久有效",
+        "expire",
+        "traffic",
+        "reset",
+        "website",
+        "notice",
+    ];
+    let lower = s.to_ascii_lowercase();
+    for kw in FAKE_KEYWORDS {
+        if lower.contains(kw) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 综合判断：是否为不可测速的虚拟/策略组/公告节点
+pub fn is_untestable_node(tag: &str) -> bool {
+    is_builtin_or_special_group(tag) || is_announcement_or_fake_node(tag)
+}
+
 /// 单节点延迟测量任务
 ///
 /// 并发预算由平面持有（与后台探测共用同一个信号量），本批不再另设：两个独立
@@ -371,6 +450,13 @@ pub async fn speedtest_run_single(
             400,
         ));
     }
+    if is_untestable_node(&node_tag) {
+        log::warn!("[speedtest] 拒绝为策略组/公告节点执行单点测速: [{}]", node_tag);
+        return Ok(ApiResponse::err(
+            AppError::Validation(format!("节点 [{}] 为策略组或公告节点，无法执行测速", node_tag)),
+            400,
+        ));
+    }
     info!("开始对节点 [{}] 运行单体吞吐量测速...", node_tag);
     let mixed_port = crate::speedtest::get_mixed_port(&app_handle);
     // 用户选择的下载数据源（设置页 speed_test_url；支持预设回退与自定义地址）
@@ -399,6 +485,13 @@ pub async fn speedtest_run_single(
         .cloned()
         .collect();
     let in_pool = valid_nodes.iter().any(|n| n.tag == node_tag);
+    if !in_pool {
+        log::warn!("[speedtest] 节点 [{}] 不在当前有效代理节点列表中，拒绝执行测速", node_tag);
+        return Ok(ApiResponse::err(
+            AppError::Validation(format!("节点 [{}] 不在当前有效代理节点列表中，无法执行测速", node_tag)),
+            400,
+        ));
+    }
     if in_pool {
         if plane
             .ensure_ready(&valid_nodes, settings.test_core_port_base)
@@ -532,14 +625,21 @@ pub async fn speedtest_run_batch(
     group_tag: String,
     node_tags: Vec<String>,
 ) -> Result<ApiResponse<()>, AppError> {
+    // 过滤非物理/策略组/公告虚拟节点
+    let node_tags: Vec<String> = node_tags
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|tag| !tag.is_empty() && !is_untestable_node(tag))
+        .collect();
+
     // 空节点列表直接报错，避免启动空批次（调度器会立刻"完成"让前端误判成功）
     if node_tags.is_empty() {
         return Ok(ApiResponse::err(
-            AppError::Validation("节点列表为空，无法启动批量测速".to_string()),
+            AppError::Validation("节点列表中不含可测试的真实物理节点".to_string()),
             400,
         ));
     }
-    info!("启动批量测速队列，分组: {}, 节点数量: {}", group_tag, node_tags.len());
+    info!("启动批量测速队列，分组: {}, 过滤后有效物理节点数量: {}", group_tag, node_tags.len());
     scheduler.run_batch(app_handle, group_tag, node_tags).await;
     Ok(ApiResponse::ok(()))
 }
@@ -591,6 +691,8 @@ pub async fn speedtest_get_history(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn group_type_detection_covers_all_sing_box_group_kinds() {
         // 策略组一律不可测延迟：对它取 delay 得到的是「组当前所选节点」的延迟，
@@ -606,6 +708,28 @@ mod tests {
         assert!(is_group_type("selector") && is_group_type("URLTEST"));
     }
 
-    use super::*;
-
+    #[test]
+    fn untestable_node_filters_special_groups_and_announcements() {
+        for group in ["auto", "balance", "SG-auto", "HK-fallback", "GLOBAL", "DIRECT", "REJECT", "PROXY"] {
+            assert!(is_builtin_or_special_group(group), "{} 应被识别为特殊组", group);
+            assert!(is_untestable_node(group), "{} 应被识别为不可测节点", group);
+        }
+        for fake in [
+            "认准官网地址：abc.com",
+            "套餐到期：2026-12-31",
+            "剩余流量：100GB",
+            "通知：近期节点维护",
+            "发布页",
+            "官方客服",
+            "永久有效",
+        ] {
+            assert!(is_announcement_or_fake_node(fake), "{} 应被识别为虚假/公告节点", fake);
+            assert!(is_untestable_node(fake), "{} 应被识别为不可测节点", fake);
+        }
+        for real in ["香港 01 [Hysteria2]", "日本 02 [AnyTLS]", "新加坡 03 [Shadowsocks]", "美国 04 [VLESS]"] {
+            assert!(!is_builtin_or_special_group(real), "{} 是真实节点", real);
+            assert!(!is_announcement_or_fake_node(real), "{} 是真实节点", real);
+            assert!(!is_untestable_node(real), "{} 不应被过滤", real);
+        }
+    }
 }

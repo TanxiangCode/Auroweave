@@ -304,6 +304,9 @@ impl ActiveHealthGuard {
         if let Ok(mut w) = self.window.lock() {
             w.clear();
         }
+        if let Ok(mut last) = LAST_MANUAL_WARN.lock() {
+            *last = (String::new(), String::new(), 0);
+        }
     }
 
     /// 注册故障转移切换监听器（如与负载均衡管理器协同感知）
@@ -610,10 +613,18 @@ impl ActiveHealthGuard {
             let mut t = self.table.write().await;
             t.demote_failed_active(&from, class, now_ms());
         }
-        log::warn!(
-            "[guard] 顶层当前为用户手选节点 {}（{}），保持当前选择，绝不静默回退 {}",
-            root_now, reason, selector_group
-        );
+        let now = now_ms().max(0) as u64;
+        if should_throttle_manual_warn(&root_now, reason, now) {
+            log::debug!(
+                "[guard] 顶层当前为用户手选节点 {}（{}），保持当前选择，绝不静默回退 {}（已节流）",
+                root_now, reason, selector_group
+            );
+        } else {
+            log::warn!(
+                "[guard] 顶层当前为用户手选节点 {}（{}），保持当前选择，绝不静默回退 {}",
+                root_now, reason, selector_group
+            );
+        }
         GuardOutcome::UserPinned {
             node: root_now,
         }
@@ -669,6 +680,24 @@ fn root_group_now(path: &EffectivePath) -> String {
 /// 困守死节点 = 100% 断网，且切换不离开用户选择的组。
 fn switch_exempt_by_pin(user_pinned: bool, confirmed_dead: bool) -> bool {
     user_pinned && !confirmed_dead
+}
+
+/// 上次手选失败告警状态（节点名, 失败原因, 上次告警时间戳毫秒）
+/// 用于节流防刷屏（30s 内相同节点与相同原因降级为 debug 日志）
+static LAST_MANUAL_WARN: std::sync::Mutex<(String, String, u64)> =
+    std::sync::Mutex::new((String::new(), String::new(), 0));
+
+/// 判断是否需要对手选失败告警进行节流
+/// 相同节点与相同原因在 30 秒（30,000ms）内返回 true，并降级为 debug；否则记录时间戳并返回 false
+fn should_throttle_manual_warn(root_now: &str, reason: &str, now: u64) -> bool {
+    let mut last = LAST_MANUAL_WARN.lock().unwrap_or_else(|e| e.into_inner());
+    let (ref last_node, ref last_reason, last_ts) = *last;
+    if last_node == root_now && last_reason == reason && now.saturating_sub(last_ts) < 30_000 {
+        true
+    } else {
+        *last = (root_now.to_string(), reason.to_string(), now);
+        false
+    }
 }
 
 #[cfg(test)]
@@ -863,5 +892,32 @@ mod tests {
         let n = t.get("A").unwrap();
         assert_eq!(n.rtt_ms, Some(456));
         assert_eq!(n.tier, crate::probe::table::ProbeTier::Active);
+    }
+
+    #[test]
+    fn manual_warn_throttles_duplicate_logs_within_30s() {
+        // 重置节流状态
+        if let Ok(mut last) = LAST_MANUAL_WARN.lock() {
+            *last = (String::new(), String::new(), 0);
+        }
+
+        let t0 = 100_000u64;
+        // 1. 首次触发手选告警，不节流
+        assert!(!should_throttle_manual_warn("node-hk", "timeout", t0));
+
+        // 2. 1秒后相同节点与相同原因，应节流（降级为 debug）
+        assert!(should_throttle_manual_warn("node-hk", "timeout", t0 + 1000));
+
+        // 3. 29.9 秒后依然节流
+        assert!(should_throttle_manual_warn("node-hk", "timeout", t0 + 29_999));
+
+        // 4. 节点改变时不节流
+        assert!(!should_throttle_manual_warn("node-jp", "timeout", t0 + 5000));
+
+        // 5. 原因改变时不节流
+        assert!(!should_throttle_manual_warn("node-jp", "connect_reset", t0 + 6000));
+
+        // 6. 超过 30 秒（30,001ms）后不节流
+        assert!(!should_throttle_manual_warn("node-jp", "connect_reset", t0 + 6000 + 30_001));
     }
 }

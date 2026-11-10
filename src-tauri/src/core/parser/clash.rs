@@ -65,23 +65,6 @@ fn extract_port(proxy: &YamlValue) -> Option<u16> {
     }
 }
 
-/// 从 ws path 的 "?ed=2048" 后缀拆出 early data 参数（v2rayN 生态惯例）：
-/// `/ws?ed=2048` → path=`/ws` + max_early_data=2048 + early_data_header_name=Sec-WebSocket-Protocol
-/// （sing-box 早期数据默认走 path，与 Xray 服务端兼容必须指定 header 名，见 shared/v2ray-transport.md）
-fn split_ws_early_data(path: &str) -> (String, Option<u32>) {
-    match path.rsplit_once("?ed=") {
-        Some((pure, n)) => {
-            let max_early = n.parse::<u32>().unwrap_or(0);
-            if max_early > 0 {
-                (pure.to_string(), Some(max_early))
-            } else {
-                (path.to_string(), None)
-            }
-        }
-        None => (path.to_string(), None),
-    }
-}
-
 /// 构建 Clash YAML 的 ws/grpc 传输层 JSON（vmess/vless/trojan 共用）。
 /// 关键字段：ws-opts.headers.Host（CDN 回源必需，历史缺陷丢失导致节点不可用）。
 fn build_clash_transport(net: &str, proxy: &YamlValue) -> Option<serde_json::Value> {
@@ -89,7 +72,7 @@ fn build_clash_transport(net: &str, proxy: &YamlValue) -> Option<serde_json::Val
         "ws" => {
             let ws_opts = proxy.get("ws-opts");
             let raw_path = ws_opts.and_then(|v| v.get("path")).and_then(|v| v.as_str()).unwrap_or("/");
-            let (path, max_early) = split_ws_early_data(raw_path);
+            let (path, max_early) = super::extract_ws_early_data_from_path(raw_path);
             let mut t = json!({ "type": "ws", "path": path });
             if let Some(host) = ws_opts
                 .and_then(|v| v.get("headers"))
@@ -103,6 +86,46 @@ fn build_clash_transport(net: &str, proxy: &YamlValue) -> Option<serde_json::Val
             if let Some(ed) = max_early {
                 t["max_early_data"] = json!(ed);
                 t["early_data_header_name"] = json!("Sec-WebSocket-Protocol");
+            }
+            Some(t)
+        }
+        "httpupgrade" => {
+            let opts = proxy
+                .get("http-upgrade-opts")
+                .or_else(|| proxy.get("httpupgrade-opts"))
+                .or_else(|| proxy.get("ws-opts"));
+            let path = opts.and_then(|v| v.get("path")).and_then(|v| v.as_str()).unwrap_or("/");
+            let mut t = json!({ "type": "httpupgrade", "path": path });
+            let host = opts
+                .and_then(|v| {
+                    v.get("host")
+                        .or_else(|| v.get("headers").and_then(|h| h.get("Host").or_else(|| h.get("host"))))
+                })
+                .and_then(|v| v.as_str());
+            if let Some(h) = host {
+                if !h.is_empty() {
+                    t["host"] = json!(h);
+                }
+            }
+            Some(t)
+        }
+        "h2" | "http" => {
+            let opts = proxy.get("h2-opts").or_else(|| proxy.get("http-opts"));
+            let path = opts.and_then(|v| v.get("path")).and_then(|v| v.as_str()).unwrap_or("/");
+            let mut t = json!({ "type": "http", "path": path });
+            if let Some(hosts) = opts.and_then(|v| v.get("host")) {
+                match hosts {
+                    YamlValue::Sequence(seq) => {
+                        let list: Vec<String> = seq.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect();
+                        if !list.is_empty() {
+                            t["host"] = json!(list);
+                        }
+                    }
+                    YamlValue::String(s) if !s.is_empty() => {
+                        t["host"] = json!([s]);
+                    }
+                    _ => {}
+                }
             }
             Some(t)
         }
@@ -120,7 +143,7 @@ fn build_clash_transport(net: &str, proxy: &YamlValue) -> Option<serde_json::Val
 
 /// 构建 Clash YAML 的 multiplex JSON（vmess/vless/trojan 等共用）。
 /// smux 编码（Mihomo 生态）→ sing-box protocol；max-connections/min-streams/max-streams 透传。
-/// 对应 docs/sing-box_docs/shared/multiplex.md：max_connections/min_streams 与 max_streams 互斥。
+/// 对应 docs/sing-box_docs/shared/multiplex.md：max_streams 与 max_connections/min_streams 严格互斥。
 fn build_clash_multiplex(proxy: &YamlValue) -> Option<serde_json::Value> {
     let smux = proxy.get("smux")?;
     if smux.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -130,14 +153,17 @@ fn build_clash_multiplex(proxy: &YamlValue) -> Option<serde_json::Value> {
             _ => "smux",
         };
         let mut m = json!({ "enabled": true, "protocol": protocol });
-        if let Some(n) = smux.get("max-connections").and_then(|v| v.as_u64()) {
-            m["max_connections"] = json!(n);
-        }
-        if let Some(n) = smux.get("min-streams").and_then(|v| v.as_u64()) {
-            m["min_streams"] = json!(n);
-        }
         if let Some(n) = smux.get("max-streams").and_then(|v| v.as_u64()) {
-            m["max_streams"] = json!(n);
+            if n > 0 {
+                m["max_streams"] = json!(n);
+            }
+        } else {
+            if let Some(n) = smux.get("max-connections").and_then(|v| v.as_u64()) {
+                m["max_connections"] = json!(n);
+            }
+            if let Some(n) = smux.get("min-streams").and_then(|v| v.as_u64()) {
+                m["min_streams"] = json!(n);
+            }
         }
         if smux.get("padding").and_then(|v| v.as_bool()).unwrap_or(false) {
             m["padding"] = json!(true);
@@ -146,6 +172,92 @@ fn build_clash_multiplex(proxy: &YamlValue) -> Option<serde_json::Value> {
     } else {
         None
     }
+}
+
+/// 为 Clash 节点应用标准的 TLS 配置（vmess / vless / trojan / anytls 等共用，遵循 DRY 原则）
+fn apply_clash_tls(
+    proxy: &YamlValue,
+    default_server: &str,
+    with_utls: bool,
+) -> serde_json::Value {
+    let network = proxy.get("network").and_then(|v| v.as_str());
+    let mut sni = proxy
+        .get("servername")
+        .or_else(|| proxy.get("sni"))
+        .and_then(|v| v.as_str());
+
+    // 当 sni 和 servername 均为空时，若 network == "ws"，尝试从 ws-opts.headers.Host 回退
+    if sni.is_none() && network == Some("ws") {
+        sni = proxy
+            .get("ws-opts")
+            .and_then(|v| v.get("headers"))
+            .and_then(|h| h.get("Host").or_else(|| h.get("host")))
+            .and_then(|v| v.as_str());
+    }
+    let server_name = sni.unwrap_or(default_server);
+
+    let skip_verify = proxy
+        .get("skip-cert-verify")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let mut tls_obj = json!({
+        "enabled": true,
+        "server_name": server_name
+    });
+
+    if skip_verify {
+        tls_obj["insecure"] = json!(true);
+    }
+
+    if with_utls {
+        let fingerprint = proxy
+            .get("client-fingerprint")
+            .and_then(|v| v.as_str())
+            .unwrap_or("chrome");
+        tls_obj["utls"] = json!({
+            "enabled": true,
+            "fingerprint": fingerprint
+        });
+    }
+
+    // ALPN 精确处理：
+    let explicit_alpn: Option<Vec<String>> = proxy
+        .get("alpn")
+        .and_then(|v| v.as_sequence())
+        .map(|seq| {
+            seq.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect::<Vec<String>>()
+        })
+        .filter(|list: &Vec<String>| !list.is_empty());
+
+    if let Some(mut list) = explicit_alpn {
+        if matches!(network, Some("ws") | Some("httpupgrade")) {
+            // 如果是 ws / httpupgrade，剔除其中的 h2，确保包含 http/1.1
+            list.retain(|x| x != "h2");
+            if !list.iter().any(|x| x == "http/1.1") {
+                list.push("http/1.1".to_string());
+            }
+        }
+        tls_obj["alpn"] = json!(list);
+    } else {
+        match network {
+            Some("ws") | Some("httpupgrade") => {
+                // 未显式配置时，ws / httpupgrade 绝不能协商 h2，否则 CDN 协商 h2 导致 WS 报 502
+                tls_obj["alpn"] = json!(["http/1.1"]);
+            }
+            Some("grpc") | Some("h2") => {
+                tls_obj["alpn"] = json!(["h2"]);
+            }
+            _ => {
+                // 其余情况（Reality, TCP VLESS, Trojan, AnyTLS 等未显式声明时）不写 alpn 字段，
+                // 让 sing-box 和 uTLS 走原生默认握手
+            }
+        }
+    }
+
+    tls_obj
 }
 
 fn convert_clash_proxy_to_singbox(proxy: &YamlValue) -> Option<ParsedOutbound> {
@@ -193,12 +305,7 @@ fn convert_clash_proxy_to_singbox(proxy: &YamlValue) -> Option<ParsedOutbound> {
             });
             if let Some(tls) = proxy.get("tls").and_then(|v| v.as_bool()) {
                 if tls {
-                    let sni = proxy.get("servername").or_else(|| proxy.get("sni")).and_then(|v| v.as_str());
-                    let skip_verify = proxy.get("skip-cert-verify").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let mut tls_obj = json!({ "enabled": true });
-                    if let Some(s) = sni { tls_obj["server_name"] = json!(s); }
-                    if skip_verify { tls_obj["insecure"] = json!(true); }
-                    obj["tls"] = tls_obj;
+                    obj["tls"] = apply_clash_tls(proxy, &server, false);
                 }
             }
             if let Some(net) = proxy.get("network").and_then(|v| v.as_str()) {
@@ -220,6 +327,14 @@ fn convert_clash_proxy_to_singbox(proxy: &YamlValue) -> Option<ParsedOutbound> {
                 "server_port": port,
                 "uuid": uuid
             });
+            let packet_encoding = proxy
+                .get("packet-encoding")
+                .or_else(|| proxy.get("packet_encoding"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("xudp");
+            if !packet_encoding.is_empty() {
+                obj["packet_encoding"] = json!(packet_encoding);
+            }
             if let Some(flow) = proxy.get("flow").and_then(|v| v.as_str()) {
                 // vless flow 白名单：sing-box 1.14 仅支持 xtls-rprx-vision，
                 // 旧值（xtls-rprx-direct 等）会被服务端拒绝，直接丢弃
@@ -258,36 +373,23 @@ fn convert_clash_proxy_to_singbox(proxy: &YamlValue) -> Option<ParsedOutbound> {
                 if let Some(s) = sni { reality["server_name"] = json!(s); }
                 obj["tls"] = reality;
             } else if proxy.get("tls").and_then(|v| v.as_bool()).unwrap_or(false) {
-                let sni = proxy.get("servername").or_else(|| proxy.get("sni")).and_then(|v| v.as_str());
-                let skip_verify = proxy.get("skip-cert-verify").and_then(|v| v.as_bool()).unwrap_or(false);
-                let fingerprint = proxy.get("client-fingerprint").and_then(|v| v.as_str()).unwrap_or("chrome");
-                let mut tls_obj = json!({
-                    "enabled": true,
-                    "utls": { "enabled": true, "fingerprint": fingerprint }
-                });
-                if let Some(s) = sni { tls_obj["server_name"] = json!(s); }
-                if skip_verify { tls_obj["insecure"] = json!(true); }
-                obj["tls"] = tls_obj;
+                obj["tls"] = apply_clash_tls(proxy, &server, true);
             }
             ("vless".to_string(), obj)
         }
         "trojan" => {
             let password = proxy.get("password")?.as_str()?.to_string();
-            let sni = proxy.get("sni").or_else(|| proxy.get("servername")).and_then(|v| v.as_str()).unwrap_or(&server);
-            let skip_verify = proxy.get("skip-cert-verify").and_then(|v| v.as_bool()).unwrap_or(false);
-            let mut tls_obj = json!({
-                "enabled": true,
-                "server_name": sni
-            });
-            if skip_verify { tls_obj["insecure"] = json!(true); }
+            let tls_enabled = proxy.get("tls").and_then(|v| v.as_bool()).unwrap_or(true);
             let mut obj = json!({
                 "type": "trojan",
                 "tag": name,
                 "server": server,
                 "server_port": port,
-                "password": password,
-                "tls": tls_obj
+                "password": password
             });
+            if tls_enabled {
+                obj["tls"] = apply_clash_tls(proxy, &server, false);
+            }
             if let Some(net) = proxy.get("network").and_then(|v| v.as_str()) {
                 if let Some(transport) = build_clash_transport(net, proxy) {
                     obj["transport"] = transport;
@@ -357,6 +459,24 @@ fn convert_clash_proxy_to_singbox(proxy: &YamlValue) -> Option<ParsedOutbound> {
                     log::warn!("[parser] Clash hy2 节点 [{}] 的非法 BBR 档位 {} 已丢弃", name, bp);
                 }
             }
+            // 提取 up/down 带宽（Clash 中常写 "100 Mbps"、"100" 等，解析数字部分为 u64）
+            let parse_mbps = |k1: &str, k2: &str| -> Option<u64> {
+                let v = proxy.get(k1).or_else(|| proxy.get(k2))?;
+                match v {
+                    YamlValue::Number(n) => n.as_u64(),
+                    YamlValue::String(s) => {
+                        let num_str = s.split_whitespace().next().unwrap_or(s);
+                        num_str.parse::<u64>().ok()
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(up) = parse_mbps("up", "up-mbps") {
+                if up > 0 { obj["up_mbps"] = json!(up); }
+            }
+            if let Some(down) = parse_mbps("down", "down-mbps") {
+                if down > 0 { obj["down_mbps"] = json!(down); }
+            }
             // 1.14.0 兼容刚需：默认伪装 Chrome QUIC 握手对 Ed25519 证书服务器不可用
             if proxy.get("disable-chrome-parrot").or_else(|| proxy.get("disable_chrome_parrot")).and_then(|v| v.as_bool()).unwrap_or(false) {
                 obj["disable_chrome_parrot"] = json!(true);
@@ -365,40 +485,48 @@ fn convert_clash_proxy_to_singbox(proxy: &YamlValue) -> Option<ParsedOutbound> {
         }
         "anytls" => {
             let password = proxy.get("password").or_else(|| proxy.get("uuid")).and_then(|v| v.as_str()).unwrap_or("");
-            let sni = proxy.get("sni").or_else(|| proxy.get("servername")).and_then(|v| v.as_str());
-            let insecure = proxy.get("skip-cert-verify").and_then(|v| v.as_bool()).unwrap_or(false);
-            let fingerprint = proxy.get("client-fingerprint").and_then(|v| v.as_str()).unwrap_or("chrome");
+            let tls_obj = apply_clash_tls(proxy, &server, true);
 
-            let mut tls_obj = json!({
-                "enabled": true,
-                "insecure": insecure,
-                "utls": {
-                    "enabled": true,
-                    "fingerprint": fingerprint
-                }
-            });
-            if let Some(s) = sni {
-                tls_obj["server_name"] = json!(s);
-            } else {
-                tls_obj["server_name"] = json!(server);
-            }
-            if let Some(alpn_seq) = proxy.get("alpn").and_then(|v| v.as_sequence()) {
-                let alpn_list: Vec<String> = alpn_seq.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect();
-                if !alpn_list.is_empty() {
-                    tls_obj["alpn"] = json!(alpn_list);
-                }
-            } else {
-                tls_obj["alpn"] = json!(["h2", "http/1.1"]);
-            }
-
-            ("anytls".to_string(), json!({
+            let mut obj = json!({
                 "type": "anytls",
                 "tag": name,
                 "server": server,
                 "server_port": port,
                 "password": password,
                 "tls": tls_obj
-            }))
+            });
+
+            // 会话池参数映射（对照 docs/sing-box_docs/outbound/anytls.zh.md）
+            let parse_duration_str = |k1: &str, k2: &str| -> Option<String> {
+                if let Some(v) = proxy.get(k1).or_else(|| proxy.get(k2)) {
+                    match v {
+                        YamlValue::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                        YamlValue::Number(n) => n.as_u64().map(|sec| format!("{}s", sec)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            };
+
+            if let Some(interval) = parse_duration_str("idle-session-check-interval", "idle_session_check_interval") {
+                obj["idle_session_check_interval"] = json!(interval);
+            }
+            if let Some(timeout) = parse_duration_str("idle-session-timeout", "idle_session_timeout") {
+                obj["idle_session_timeout"] = json!(timeout);
+            }
+            if let Some(v) = proxy.get("min-idle-session").or_else(|| proxy.get("min_idle_session")) {
+                let n_opt = match v {
+                    YamlValue::Number(n) => n.as_u64(),
+                    YamlValue::String(s) => s.trim().parse::<u64>().ok(),
+                    _ => None,
+                };
+                if let Some(n) = n_opt {
+                    obj["min_idle_session"] = json!(n);
+                }
+            }
+
+            ("anytls".to_string(), obj)
         }
         "tuic" => {
             let uuid = proxy.get("uuid")?.as_str()?.to_string();
@@ -450,6 +578,16 @@ fn convert_clash_proxy_to_singbox(proxy: &YamlValue) -> Option<ParsedOutbound> {
                 "tls": tls_obj
             });
             if !password.is_empty() { obj["password"] = json!(password); }
+            let zero_rtt = proxy
+                .get("reduce-rtt")
+                .or_else(|| proxy.get("reduce_rtt"))
+                .or_else(|| proxy.get("zero-rtt-handshake"))
+                .or_else(|| proxy.get("zero_rtt_handshake"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if zero_rtt {
+                obj["zero_rtt_handshake"] = json!(true);
+            }
             if let Some(ip_prefer) = proxy.get("ip-version") {
                 // Mihomo ip-version 映射到 sing-box network 并不语义等价，忽略即可
                 let _ = ip_prefer;
@@ -755,5 +893,147 @@ proxies:
         assert_eq!(outbounds[1].raw_json["multiplex"]["padding"], true);
         // 未启用 smux 的节点不应生成 multiplex 块
         assert!(outbounds[2].raw_json.get("multiplex").is_none());
+    }
+
+    #[test]
+    fn test_parse_clash_vless_ws_alpn_and_sni_fallback() {
+        // 当 VLESS + ws + tls 未显式指定 alpn 时，默认 ALPN 必须为 ["http/1.1"]（绝不能含 h2）
+        // 且当 sni/servername 为空时，应回退使用 ws-opts.headers.Host
+        let yaml = r#"
+proxies:
+  - name: '🇨🇦 加拿大07-全解锁-CDN-Ultra'
+    type: vless
+    server: xxsha951.zf-cdn-07.9966690.xyz
+    port: 443
+    uuid: bd9410fb-d829-4827-b3ad-70039f228b5f
+    tls: true
+    network: ws
+    ws-opts:
+      path: /video-old-LsrLMpCn
+      headers:
+        Host: co-8ce91c.9966690.xyz
+  - name: 'grpc-node'
+    type: vless
+    server: grpc.example.com
+    port: 443
+    uuid: uuid-grpc
+    tls: true
+    network: grpc
+    grpc-opts:
+      grpc-service-name: test
+"#;
+        let outbounds = parse_clash_yaml(yaml).unwrap();
+        let ws_node = &outbounds[0];
+        assert_eq!(ws_node.raw_json["tls"]["alpn"], json!(["http/1.1"]));
+        assert_eq!(ws_node.raw_json["tls"]["server_name"], "co-8ce91c.9966690.xyz");
+        assert_eq!(ws_node.raw_json["transport"]["headers"]["Host"], "co-8ce91c.9966690.xyz");
+
+        let grpc_node = &outbounds[1];
+        assert_eq!(grpc_node.raw_json["tls"]["alpn"], json!(["h2"]));
+    }
+
+    #[test]
+    fn test_parse_clash_hy2_up_down_mbps() {
+        let yaml = r#"
+proxies:
+  - name: 'hy2-bw'
+    type: hysteria2
+    server: h2.example.com
+    port: 443
+    password: pw
+    up: '150 Mbps'
+    down: '300'
+"#;
+        let outbounds = parse_clash_yaml(yaml).unwrap();
+        let raw = &outbounds[0].raw_json;
+        assert_eq!(raw["up_mbps"], 150);
+        assert_eq!(raw["down_mbps"], 300);
+    }
+
+    #[test]
+    fn test_parse_clash_anytls_session_pool_and_default_alpn() {
+        let yaml = r#"
+proxies:
+  - name: 'anytls-pool'
+    type: anytls
+    server: any.example.com
+    port: 443
+    password: pw
+    idle-session-check-interval: 45
+    idle-session-timeout: '60s'
+    min-idle-session: 3
+"#;
+        let outbounds = parse_clash_yaml(yaml).unwrap();
+        let raw = &outbounds[0].raw_json;
+        assert_eq!(raw["idle_session_check_interval"], "45s");
+        assert_eq!(raw["idle_session_timeout"], "60s");
+        assert_eq!(raw["min_idle_session"], 3);
+        // AnyTLS 未显式声明 alpn 时，tls 块中不应含有 alpn
+        assert!(raw["tls"].get("alpn").is_none());
+    }
+
+    #[test]
+    fn test_parse_clash_vless_packet_encoding_and_httpupgrade() {
+        let yaml = r#"
+proxies:
+  - name: 'vless-httpupgrade'
+    type: vless
+    server: hu.example.com
+    port: 443
+    uuid: uuid-hu
+    network: httpupgrade
+    packet-encoding: packetaddr
+    http-upgrade-opts:
+      path: /hu-path
+      host: hu-host.com
+"#;
+        let outbounds = parse_clash_yaml(yaml).unwrap();
+        let raw = &outbounds[0].raw_json;
+        assert_eq!(raw["packet_encoding"], "packetaddr");
+        assert_eq!(raw["transport"]["type"], "httpupgrade");
+        assert_eq!(raw["transport"]["path"], "/hu-path");
+        assert_eq!(raw["transport"]["host"], "hu-host.com");
+    }
+
+    #[test]
+    fn test_parse_clash_tuic_zero_rtt() {
+        let yaml = r#"
+proxies:
+  - name: 'tuic-zrtt'
+    type: tuic
+    server: t.example.com
+    port: 443
+    uuid: uuid-tuic
+    reduce-rtt: true
+"#;
+        let outbounds = parse_clash_yaml(yaml).unwrap();
+        let raw = &outbounds[0].raw_json;
+        assert_eq!(raw["zero_rtt_handshake"], true);
+    }
+
+    #[test]
+    fn test_parse_clash_multiplex_max_streams_exclusion() {
+        let yaml = r#"
+proxies:
+  - name: 'vless-smux'
+    type: vless
+    server: v.example.com
+    port: 443
+    uuid: uuid-x
+    smux:
+      enabled: true
+      protocol: h2mux
+      max-streams: 16
+      max-connections: 4
+      min-streams: 2
+"#;
+        let outbounds = parse_clash_yaml(yaml).unwrap();
+        let mux = &outbounds[0].raw_json["multiplex"];
+        assert_eq!(mux["enabled"], true);
+        assert_eq!(mux["protocol"], "h2mux");
+        assert_eq!(mux["max_streams"], 16);
+        // max_streams 存在时与 max_connections / min_streams 严格互斥
+        assert!(mux.get("max_connections").is_none());
+        assert!(mux.get("min_streams").is_none());
     }
 }

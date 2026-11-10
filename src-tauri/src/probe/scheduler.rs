@@ -85,16 +85,14 @@ impl Default for ProbeConfig {
             // 会把大量慢但可用的节点判死 → 退避拉长 → 候选池持续饥饿
             // （表现为"候选 10/57"常年不动、故障转移"无健康候选"）。
             timeout_ms: 8000,
-            concurrency: 64,
-            max_per_round: 64,
+            // 性能优化：温和并发度（从 64 降为 12），绝不挤占主代理通道与机场中转机连接池
+            concurrency: 12,
+            max_per_round: 16,
             tick_ms: 1000,
             url: "http://www.gstatic.com/generate_204".to_string(),
             fresh_ms: 120_000,
-            // 120s：与 fresh_ms 对齐——探测间隔 > 新鲜度窗口时，任何时刻
-            // 只有约 40% 的健康节点有新鲜数据，候选池慢性饥饿。120s 下
-            // 每个成功探测过的节点始终新鲜，池子规模反映真实健康度。
-            // 370 节点 = 3.1 次/秒，对独立探测面仍属细流。
-            standby_interval_ms: 120_000,
+            // 600s（10分钟）：放宽备用节点后台探测周期，释放共享中转机并发与带宽
+            standby_interval_ms: 600_000,
             persistent_reuse: true,
         }
     }
@@ -275,6 +273,11 @@ fn classify_status(status: reqwest::StatusCode) -> Option<FailureClass> {
     }
 }
 
+/// 第二阶段 RTT 测量所需的最低剩余预算时长。
+/// 若第一阶段预热耗时过长，剩余预算低于此阈值，则不发起第二发探测，避免大概率抖动超时；
+/// 此时直接回退采用第一阶段已获得的耗时作为有效延迟结果。
+const MIN_SECOND_STAGE_BUDGET: Duration = Duration::from_millis(1500);
+
 /// 轻平面延迟测量：预热一次，再测第二次 RTT
 ///
 /// **后台分层探测与用户手动批共用这一个函数。** 此前两者各有一套实现
@@ -286,21 +289,27 @@ fn classify_status(status: reqwest::StatusCode) -> Option<FailureClass> {
 /// - `persistent_reuse = true`：复用预热建立的连接测第二次 RTT（稳态延迟）
 /// - `persistent_reuse = false`：丢弃预热客户端，以全新冷连接测第二次 RTT
 ///
-/// 预热与被测请求都按 [`classify_status`] 判定：5xx 即失败，不做第二次测量。
-///
-/// 最坏耗时是两次请求各吃满 timeout，但只有「预热成功却测第二次失败」的慢
-/// 节点会走到——预热就失败的死节点只花一次 timeout，与合并前一致。
+/// 超时精细分配与高延迟慢节点容错：
+/// 1. 总体时间预算为 `timeout`（默认 8000ms）。第一阶段（预热建连）和第二阶段（RTT 测量）
+///    共享此总体预算。
+/// 2. 若第一阶段成功拿到 200/204 等非 5xx 响应，记录耗时 `first_ms`。
+///    - 若剩余预算不足 `1500ms`，直接回退采用 `first_ms` 作为 `ProbeOutcome::Success`！
+///    - 若剩余预算充足，则在剩余预算内执行第二阶段探测。若第二阶段发生超时，
+///      但第一发已经成功拿到 200/204，同样回退采用 `first_ms`，避免慢节点误判为死节点。
 async fn measure_latency(
     port: u16,
     url: &str,
     timeout: Duration,
     persistent_reuse: bool,
 ) -> ProbeOutcome {
+    let overall_start = std::time::Instant::now();
+
     let Some(client) = build_probe_client(port, timeout) else {
         return ProbeOutcome::Failure(FailureClass::Unknown);
     };
 
-    // 预热：建立并暖起客户端/节点连接。必须完整消费响应才能可靠复用连接。
+    // 第一阶段（预热）：建立并暖起客户端/节点连接。必须完整消费响应才能可靠复用连接。
+    let first_start = std::time::Instant::now();
     match client.get(url).send().await {
         Ok(resp) => {
             if let Some(c) = classify_status(resp.status()) {
@@ -312,29 +321,57 @@ async fn measure_latency(
         }
         Err(e) => return ProbeOutcome::Failure(classify_error(&e)),
     }
+    let first_ms = first_start.elapsed().as_millis().clamp(1, u16::MAX as u128) as u16;
+
+    // 检查剩余时间预算：
+    // 若总 timeout > 1500ms 且剩余不足 1500ms，不再冒险发起第二发，回退采用第一发耗时；
+    // 若总 timeout <= 1500ms（如特定单测），只要剩余时间能支撑发包（> 50ms），仍继续测第二发
+    let elapsed = overall_start.elapsed();
+    if timeout > MIN_SECOND_STAGE_BUDGET && elapsed + MIN_SECOND_STAGE_BUDGET > timeout {
+        return ProbeOutcome::Success(first_ms);
+    }
+    let remaining = timeout.saturating_sub(elapsed);
+    if remaining < Duration::from_millis(50) {
+        return ProbeOutcome::Success(first_ms);
+    }
 
     let target = if persistent_reuse {
         client
     } else {
         drop(client);
-        match build_probe_client(port, timeout) {
+        match build_probe_client(port, remaining) {
             Some(c) => c,
             None => return ProbeOutcome::Failure(FailureClass::Unknown),
         }
     };
 
-    let started = std::time::Instant::now();
-    match target.get(url).send().await {
-        Ok(resp) => {
-            if let Some(c) = classify_status(resp.status()) {
-                return ProbeOutcome::Failure(c);
-            }
-            // 读完 body：确认响应完整，同时让连接可复用
-            let _ = resp.bytes().await;
-            let ms = started.elapsed().as_millis().clamp(1, u16::MAX as u128) as u16;
-            ProbeOutcome::Success(ms)
+    // 第二阶段：在剩余预算内测第二次 RTT（稳态延迟）
+    let second_start = std::time::Instant::now();
+    let second_probe = async {
+        let resp = target.get(url).send().await?;
+        if let Some(c) = classify_status(resp.status()) {
+            return Ok(ProbeOutcome::Failure(c));
         }
-        Err(e) => ProbeOutcome::Failure(classify_error(&e)),
+        let _ = resp.bytes().await;
+        let second_ms = second_start.elapsed().as_millis().clamp(1, u16::MAX as u128) as u16;
+        Ok(ProbeOutcome::Success(second_ms))
+    };
+
+    match tokio::time::timeout(remaining, second_probe).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(e)) => {
+            let err_class = classify_error(&e);
+            if err_class == FailureClass::Timeout {
+                // 第二发抖动超时，但第一发已成功拿到有效响应：回退采用第一发耗时，避免慢节点误判为死节点
+                ProbeOutcome::Success(first_ms)
+            } else {
+                ProbeOutcome::Failure(err_class)
+            }
+        }
+        Err(_elapsed) => {
+            // 第二发在剩余时间内超时，但第一发已经成功拿到 200/204：回退采用第一发耗时
+            ProbeOutcome::Success(first_ms)
+        }
     }
 }
 
@@ -932,8 +969,8 @@ mod tests {
             c.fresh_ms > c.timeout_ms as i64,
             "结果有效期须大于单次超时"
         );
-        // 64 并发下 370 节点约 6 波，与实测（64 并发 5.15s 收尾）吻合
-        assert!((32..=128).contains(&c.concurrency));
+        // 温和后台并发度：防挤爆共享中转机连接池
+        assert!((8..=128).contains(&c.concurrency));
     }
 
     #[tokio::test]
@@ -1181,8 +1218,8 @@ mod tests {
 
         let sch = Arc::new(ProbeScheduler::default());
         sch.update_config(ProbeConfig {
-            url: "http://127.0.0.1:9/generate_204".to_string(),
-            timeout_ms: 1_000,
+            url: "http://198.18.0.1/generate_204".to_string(),
+            timeout_ms: 3_000,
             ..ProbeConfig::default()
         })
         .await;
@@ -1375,5 +1412,120 @@ mod tests {
         assert!(gate.is_cooling().await);
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(!gate.is_cooling().await, "重复失败不得累积成永久冷却");
+    }
+
+    /// 两阶段探测：第一发成功但剩余预算不足 1500ms 时，直接回退第一发耗时，不发第二发
+    #[tokio::test]
+    async fn second_stage_budget_insufficient_falls_back_to_first_ms() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reqs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let r_counter = reqs.clone();
+
+        tokio::spawn(async move {
+            let reply = b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let r_counter = r_counter.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 512];
+                    while let Ok(n) = stream.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        while let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            r_counter.fetch_add(1, Ordering::SeqCst);
+                            buf.drain(..pos + 4);
+                            // 第一发故意延迟 800ms，使得总用时超过 800ms
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                            let _ = stream.write_all(reply).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let sch = Arc::new(ProbeScheduler::default());
+        // 总超时 2000ms：第一发耗时约 800ms，剩余约 1200ms < 1500ms，直接回退第一发成功耗时，不再发第二发
+        sch.update_config(ProbeConfig {
+            url: "http://127.0.0.1:9/generate_204".to_string(),
+            timeout_ms: 2_000,
+            persistent_reuse: true,
+            ..ProbeConfig::default()
+        })
+        .await;
+        let mut ports = HashMap::new();
+        ports.insert("慢节点".to_string(), port);
+        sch.plane.set_ports(ports).await;
+
+        let outcome = sch.measure_node("慢节点").await;
+        assert!(
+            matches!(outcome, Some(ProbeOutcome::Success(_))),
+            "剩余预算不足时应直接回退第一发成功耗时，实际: {:?}",
+            outcome
+        );
+        assert_eq!(
+            reqs.load(Ordering::SeqCst),
+            1,
+            "剩余预算不足 1500ms 时不得再发第二发，请求数应为 1"
+        );
+    }
+
+    /// 两阶段探测：第二发抖动挂起超时，回退采用第一发的耗时作为 Success
+    #[tokio::test]
+    async fn second_stage_timeout_falls_back_to_first_ms() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        // 假代理：第一发正常返回 204，第二发读取请求后静默挂起直到超时
+        tokio::spawn(async move {
+            let reply = b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 512];
+                    let mut count = 0;
+                    while let Ok(n) = stream.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        while let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            count += 1;
+                            buf.drain(..pos + 4);
+                            if count == 1 {
+                                let _ = stream.write_all(reply).await;
+                            } else {
+                                // 第二发挂起不应答，模拟慢节点网络抖动挂起
+                                tokio::time::sleep(Duration::from_secs(10)).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let sch = Arc::new(ProbeScheduler::default());
+        // 总超时 2000ms：第一发秒回，剩余 >1500ms 会发起第二发，第二发在剩余时间内超时
+        sch.update_config(ProbeConfig {
+            url: "http://127.0.0.1:9/generate_204".to_string(),
+            timeout_ms: 2_000,
+            persistent_reuse: true,
+            ..ProbeConfig::default()
+        })
+        .await;
+        let mut ports = HashMap::new();
+        ports.insert("高延迟抖动节点".to_string(), port);
+        sch.plane.set_ports(ports).await;
+
+        let outcome = sch.measure_node("高延迟抖动节点").await;
+        assert!(
+            matches!(outcome, Some(ProbeOutcome::Success(_))),
+            "第二发抖动超时时应回退第一发成功耗时，不得判死节点，实际: {:?}",
+            outcome
+        );
     }
 }
