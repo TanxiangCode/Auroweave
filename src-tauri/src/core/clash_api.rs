@@ -458,59 +458,76 @@ impl ClashApiClient {
 
         Ok(body)
     }
+}
 
-    /// 仅切断经过代理节点的活跃连接（保留直连）
-    pub async fn close_proxied_connections(&self) -> Result<usize, AppError> {
+/// 判断单条 ClashAPI 连接是否属于纯直连（仅经过 direct / dns-out，或无链路但命中 direct 规则）
+fn is_pure_direct_connection(conn: &serde_json::Value) -> bool {
+    // sing-box 在 ClashAPI 的 chains 字段记录连接经过的 outbound 标签链，例如 ["direct"]
+    let chains: Vec<&str> = conn
+        .get("chains")
+        .and_then(|c| c.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+
+    if chains.is_empty() {
+        let rule = conn.get("rule").and_then(|r| r.as_str()).unwrap_or("");
+        rule.to_lowercase().contains("direct")
+    } else {
+        chains
+            .iter()
+            .all(|tag| tag.eq_ignore_ascii_case("direct") || tag.eq_ignore_ascii_case("dns-out"))
+    }
+}
+
+/// 判断单条 ClashAPI 连接是否经过指定出站（匹配 chains 中任意一跳或顶层 outbound 字段）
+fn connection_uses_outbound(conn: &serde_json::Value, outbound_tag: &str) -> bool {
+    if outbound_tag.is_empty() {
+        return false;
+    }
+    if let Some(chains) = conn.get("chains").and_then(|c| c.as_array()) {
+        if chains.iter().any(|v| v.as_str() == Some(outbound_tag)) {
+            return true;
+        }
+    }
+    conn.get("outbound").and_then(|o| o.as_str()) == Some(outbound_tag)
+}
+
+/// 从 `/connections` 响应体中筛出满足条件的连接 ID 列表
+fn filter_matching_connection_ids<F>(data: &serde_json::Value, predicate: F) -> Vec<String>
+where
+    F: Fn(&serde_json::Value) -> bool,
+{
+    let Some(connections) = data.get("connections").and_then(|c| c.as_array()) else {
+        return Vec::new();
+    };
+    connections
+        .iter()
+        .filter(|conn| predicate(conn))
+        .filter_map(|conn| conn.get("id").and_then(|id| id.as_str()).map(String::from))
+        .collect()
+}
+
+impl ClashApiClient {
+    /// 通用按条件批量关闭活跃连接（复用查询、筛选与并发 DELETE 逻辑）
+    async fn close_matching_connections<F>(&self, action_label: &str, predicate: F) -> Result<usize, AppError>
+    where
+        F: Fn(&serde_json::Value) -> bool,
+    {
         let data = match self.get_connections().await {
             Ok(d) => d,
             Err(e) => {
-                log::warn!("[clash_api] 获取连接列表失败，跳过切断连接: {}", e);
+                log::warn!("[clash_api] 获取连接列表失败，跳过{}切断连接: {}", action_label, e);
                 return Ok(0);
             }
         };
 
-        let empty_vec = Vec::new();
-        let connections = data
-            .get("connections")
-            .and_then(|c| c.as_array())
-            .unwrap_or(&empty_vec);
-
-        let mut to_close = Vec::new();
-
-        for conn in connections {
-            let id = match conn.get("id").and_then(|id| id.as_str()) {
-                Some(id) => id,
-                None => continue,
-            };
-
-            // 判断是否是直连连接：
-            // sing-box 在 clash API 的 chains 字段记录连接经过的 outbound 标签链，例如 ["direct"]。
-            // 若 chains 仅包含 "direct" 或 "dns-out"，或 chains 为空且 rule 明确为 direct，则为直连；
-            // 否则（经过 proxy 或具体代理节点）为代理连接，需要打断。
-            let chains: Vec<&str> = conn
-                .get("chains")
-                .and_then(|c| c.as_array())
-                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
-                .unwrap_or_default();
-
-            let is_pure_direct = if chains.is_empty() {
-                let rule = conn.get("rule").and_then(|r| r.as_str()).unwrap_or("");
-                rule.to_lowercase().contains("direct")
-            } else {
-                chains.iter().all(|tag| tag.eq_ignore_ascii_case("direct") || tag.eq_ignore_ascii_case("dns-out"))
-            };
-
-            if !is_pure_direct {
-                to_close.push(id.to_string());
-            }
-        }
-
+        let to_close = filter_matching_connection_ids(&data, predicate);
         let count = to_close.len();
         if count == 0 {
             return Ok(0);
         }
 
-        log::info!("[clash_api] 切换节点: 正在切断 {} 条经过代理的旧连接（保留直连）", count);
+        log::info!("[clash_api] {}: 正在切断 {} 条匹配连接", action_label, count);
 
         let mut set = tokio::task::JoinSet::new();
         for id in to_close {
@@ -522,6 +539,50 @@ impl ClashApiClient {
         while set.join_next().await.is_some() {}
 
         Ok(count)
+    }
+
+    /// 仅切断经过代理节点的活跃连接（保留直连）
+    pub async fn close_proxied_connections(&self) -> Result<usize, AppError> {
+        self.close_matching_connections("切换节点（保留直连）", |conn| {
+            !is_pure_direct_connection(conn)
+        })
+        .await
+    }
+
+    /// 仅切断当前仍经过指定出站的活跃连接（不影响其他健康节点与直连连接）
+    pub async fn close_connections_for_outbound(&self, outbound_tag: &str) -> Result<usize, AppError> {
+        if outbound_tag.is_empty() {
+            return Ok(0);
+        }
+        let label = format!("故障转移清理失效节点 [{}]", outbound_tag);
+        self.close_matching_connections(&label, |conn| {
+            connection_uses_outbound(conn, outbound_tag)
+        })
+        .await
+    }
+
+    /// 故障转移后的失效出站连接清理（带超时保护，不阻塞切换与守卫循环）
+    pub async fn cleanup_failed_outbound_connections(&self, outbound_tag: &str) {
+        if outbound_tag.is_empty() {
+            return;
+        }
+        match tokio::time::timeout(
+            Duration::from_millis(1500),
+            self.close_connections_for_outbound(outbound_tag),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => log::warn!(
+                "[clash_api] 清理失效节点 [{}] 连接失败: {}",
+                outbound_tag,
+                e
+            ),
+            Err(_) => log::warn!(
+                "[clash_api] 清理失效节点 [{}] 连接超时（1500ms），已跳过",
+                outbound_tag
+            ),
+        }
     }
 }
 
@@ -649,5 +710,133 @@ mod effective_path_tests {
         snap["proxies"]["balance"]["type"] = json!("LoadBalance");
         snap["proxies"]["balance"]["now"] = json!(serde_json::Value::Null);
         assert!(resolve_path_from_snapshot(&snap["proxies"], "proxy", 8).is_none());
+    }
+}
+
+#[cfg(test)]
+mod connection_cleanup_tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn sample_connections_payload() -> serde_json::Value {
+        json!({
+            "connections": [
+                {
+                    "id": "c-dead",
+                    "chains": ["proxy", "auto", "dead-node"],
+                    "rule": "Match"
+                },
+                {
+                    "id": "c-alive",
+                    "chains": ["proxy", "auto", "healthy-node"],
+                    "rule": "Match"
+                },
+                {
+                    "id": "c-direct",
+                    "chains": ["direct"],
+                    "rule": "GeoSite -> cn"
+                },
+                {
+                    "id": "c-fallback-outbound",
+                    "outbound": "dead-node",
+                    "rule": "Match"
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn filters_connections_by_outbound_tag_and_direct_flag() {
+        let payload = sample_connections_payload();
+
+        let dead_ids = filter_matching_connection_ids(&payload, |conn| {
+            connection_uses_outbound(conn, "dead-node")
+        });
+        assert_eq!(dead_ids, vec!["c-dead", "c-fallback-outbound"]);
+
+        let empty_ids = filter_matching_connection_ids(&payload, |conn| {
+            connection_uses_outbound(conn, "")
+        });
+        assert!(empty_ids.is_empty());
+
+        let proxied_ids =
+            filter_matching_connection_ids(&payload, |conn| !is_pure_direct_connection(conn));
+        assert_eq!(
+            proxied_ids,
+            vec!["c-dead", "c-alive", "c-fallback-outbound"]
+        );
+    }
+
+    #[tokio::test]
+    async fn close_connections_for_outbound_only_deletes_matching_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let deleted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let deleted_srv = deleted.clone();
+
+        let payload_str = json!({
+            "connections": [
+                { "id": "c-dead", "chains": ["proxy", "auto", "dead-node"], "rule": "Match" },
+                { "id": "c-alive", "chains": ["proxy", "auto", "healthy-node"], "rule": "Match" },
+                { "id": "c-direct", "chains": ["direct"], "rule": "RuleSet" }
+            ]
+        })
+        .to_string();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let deleted_srv = deleted_srv.clone();
+                let payload_str = payload_str.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+
+                    let resp = if method == "GET" && path == "/connections" {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload_str.len(),
+                            payload_str
+                        )
+                    } else if method == "DELETE" && path.starts_with("/connections/") {
+                        let id = path.trim_start_matches("/connections/").to_string();
+                        deleted_srv.lock().unwrap().push(id);
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let client = ClashApiClient::new(Some(format!("http://{}", addr)));
+        let closed = client.close_connections_for_outbound("dead-node").await.unwrap();
+        assert_eq!(closed, 1);
+        assert_eq!(*deleted.lock().unwrap(), vec!["c-dead".to_string()]);
+
+        // 对照验证 close_proxied_connections 仍会关闭全部代理连接并保留直连
+        deleted.lock().unwrap().clear();
+        let closed_proxied = client.close_proxied_connections().await.unwrap();
+        assert_eq!(closed_proxied, 2);
+        let mut got = deleted.lock().unwrap().clone();
+        got.sort();
+        assert_eq!(got, vec!["c-alive".to_string(), "c-dead".to_string()]);
+
+        server.abort();
     }
 }
