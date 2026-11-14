@@ -720,6 +720,9 @@ pub fn rebuild_config_from_settings(
         .get_mut("outbounds")
         .and_then(|o| o.as_array_mut())
     {
+        if crate::core::config_builder::patch_auto_selector_interrupt_setting(outbounds) {
+            modified = true;
+        }
         for out in outbounds.iter_mut() {
             let otype = out.get("type").and_then(|t| t.as_str()).unwrap_or("");
             if matches!(otype, "selector" | "urltest" | "dns" | "dns-out") {

@@ -442,16 +442,16 @@ pub fn make_region_group_tag(region: &str) -> String {
         // `default` 指向首个有效节点：仅在 cache 无记录时兜底。
         let auto_members = pool_tags.clone();
         if !auto_members.is_empty() {
-            // interrupt_exist_connections=true：故障转移切到新节点后，挂在
-            // 死节点上的存量连接已被 black-hole，保留只会让用户等待 TCP 超时
-            // （表现为「已切换但网页仍转圈」）。auto 由 AutoSelector 低频驱动
-            // （50ms 增益阈值 + 300s 驻留），切换代价可接受。手动组保持 false。
+            // interrupt_exist_connections=false：常规优选或收敛切换时保留存量健康
+            // 连接（避免打断 Antigravity 等长连接/流式请求），新连接无缝路由至新节点；
+            // 仅在故障转移确认原节点失效时，由 AutoSelector / ActiveHealthGuard 通过
+            // ClashAPI 定向清理挂在失效节点上的存量连接。
             final_outbounds.push(json!({
                 "type": "selector",
                 "tag": "auto",
                 "outbounds": auto_members,
                 "default": pool_tags[0],
-                "interrupt_exist_connections": true
+                "interrupt_exist_connections": false
             }));
         }
 
@@ -884,6 +884,28 @@ pub fn make_region_group_tag(region: &str) -> String {
 
         Ok(config)
     }
+}
+
+/// 将存量配置中的 `auto` selector 出站同步为 `interrupt_exist_connections: false`
+///
+/// 供 `rebuild_config_from_settings` 在修补既有 `config.json` 时调用，确保无需
+/// 重新导入订阅即可关闭常规优选对存量健康长连接的全局中断；返回值表示是否发生改动。
+pub fn patch_auto_selector_interrupt_setting(outbounds: &mut [Value]) -> bool {
+    let mut modified = false;
+    for out in outbounds.iter_mut() {
+        let is_auto_selector = out.get("tag").and_then(|t| t.as_str()) == Some("auto")
+            && out.get("type").and_then(|t| t.as_str()) == Some("selector");
+        if !is_auto_selector {
+            continue;
+        }
+        if out.get("interrupt_exist_connections").and_then(|v| v.as_bool()) != Some(false) {
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("interrupt_exist_connections".to_string(), json!(false));
+                modified = true;
+            }
+        }
+    }
+    modified
 }
 
 /// 国旗 emoji → 地区码
@@ -2680,12 +2702,38 @@ mod tests {
         let outbounds = config["outbounds"].as_array().unwrap();
         let auto = outbounds.iter().find(|o| o["tag"] == "auto").unwrap();
         assert_eq!(auto["type"], "selector");
+        assert_eq!(
+            auto["interrupt_exist_connections"], false,
+            "auto 组应保持 interrupt_exist_connections=false，避免常规优选打断健康长连接"
+        );
         let members = auto["outbounds"].as_array().unwrap();
         assert_eq!(members.len(), 2, "auto 成员应为全部有效节点");
         assert_eq!(
             auto["default"], members[0].as_str().unwrap(),
             "default 应指向首个成员，作为 cache 无记录时的兜底"
         );
+    }
+
+    #[test]
+    fn test_patch_auto_selector_interrupt_setting_updates_legacy_config() {
+        let mut outbounds = vec![
+            json!({
+                "type": "selector",
+                "tag": "auto",
+                "outbounds": ["n1", "n2"],
+                "interrupt_exist_connections": true
+            }),
+            json!({
+                "type": "selector",
+                "tag": "proxy",
+                "outbounds": ["auto", "n1"]
+            }),
+        ];
+        assert!(patch_auto_selector_interrupt_setting(&mut outbounds));
+        assert_eq!(outbounds[0]["interrupt_exist_connections"], false);
+        assert!(outbounds[1].get("interrupt_exist_connections").is_none());
+        // 幂等：再次修补返回 false
+        assert!(!patch_auto_selector_interrupt_setting(&mut outbounds));
     }
 
     /// 地区组成员是 auto 成员的子集——这正是「组不再自己探测」的收益前提。

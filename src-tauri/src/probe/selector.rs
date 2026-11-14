@@ -691,7 +691,7 @@ impl AutoSelector {
             &current,
         );
 
-        if let Decision::Switch { to, rtt_ms, emergency, fast, .. } = &d {
+        if let Decision::Switch { from, to, rtt_ms, emergency, fast } = &d {
             match self.client.select_node(&cfg.group_tag, to).await {
                 Ok(()) => {
                     *self.last_switch_at.write().await = Some(now);
@@ -701,6 +701,9 @@ impl AutoSelector {
                     // 切换成功即作废该组的手选 pin（内核选择已变，pin 失去对象）
                     self.user_pins.write().await.remove(&cfg.group_tag);
                     if *emergency {
+                        // 仅在故障转移（当前节点已确认失效）时定向切断仍挂在旧节点上的连接；
+                        // 常规优选与 fast 切换保留存量健康连接，避免长连接被无故打断。
+                        self.client.cleanup_failed_outbound_connections(from).await;
                         if *rtt_ms == 0 {
                             log::warn!(
                                 "[selector] 紧急回退：{} 已失效且无新鲜健康候选，{} -> {}（陈旧/未探测节点，试通）",
@@ -1369,5 +1372,142 @@ mod tests {
         assert!(sel.is_pinned("proxy", "NodeAlive", now).await, "存活节点的 Pin 应保留");
         assert!(sel.is_pinned("group2", "auto", now).await, "auto 策略组的 Pin 应保留");
         assert!(sel.is_pinned("group3", "HK-auto", now).await, "地区组 HK-auto 的 Pin 应保留");
+    }
+
+    async fn spawn_mock_clash_server(
+        current_node: Arc<std::sync::Mutex<String>>,
+        deleted_conns: Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let current_node = current_node.clone();
+                let deleted_conns = deleted_conns.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+
+                    let resp = if method == "GET" && path == "/proxies" {
+                        let cur = current_node.lock().unwrap().clone();
+                        let body = serde_json::json!({
+                            "proxies": {
+                                "proxy": { "type": "Selector", "now": "auto", "all": ["auto"] },
+                                "auto": { "type": "Selector", "now": cur, "all": ["NodeA", "NodeB"] }
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if method == "PUT" && path == "/proxies/auto" {
+                        if let Some((_, body)) = req.split_once("\r\n\r\n") {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+                                if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                                    *current_node.lock().unwrap() = name.to_string();
+                                }
+                            }
+                        }
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if method == "GET" && path == "/connections" {
+                        let body = serde_json::json!({
+                            "connections": [
+                                { "id": "conn-on-a", "chains": ["proxy", "auto", "NodeA"], "rule": "Match" },
+                                { "id": "conn-on-b", "chains": ["proxy", "auto", "NodeB"], "rule": "Match" },
+                                { "id": "conn-direct", "chains": ["direct"], "rule": "Match" }
+                            ]
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if method == "DELETE" && path.starts_with("/connections/") {
+                        let id = path.trim_start_matches("/connections/").to_string();
+                        deleted_conns.lock().unwrap().push(id);
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn regular_switch_preserves_connections_while_emergency_cleans_dead_outbound() {
+        let now = now_ms();
+        let current_node = Arc::new(std::sync::Mutex::new("NodeA".to_string()));
+        let deleted_conns = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (addr, server) =
+            spawn_mock_clash_server(current_node.clone(), deleted_conns.clone()).await;
+
+        let mut t = ProbeTable::new();
+        let members = vec!["NodeA".to_string(), "NodeB".to_string()];
+        t.reset_to(&members, now);
+        t.get_mut("NodeA").unwrap().record_success(300, now);
+        t.get_mut("NodeB").unwrap().record_success(100, now);
+        let table = Arc::new(RwLock::new(t));
+
+        let client = Arc::new(ClashApiClient::new(Some(format!("http://{}", addr))));
+        let sel = AutoSelector::new(cfg(), table.clone()).with_client(client);
+        sel.set_members(members).await;
+
+        // 1. 常规优选切换（NodeA 健康，只是 NodeB 更快）：不应关闭任何存量连接
+        let d1 = sel.run_once().await;
+        assert!(
+            matches!(d1, Decision::Switch { ref from, ref to, emergency: false, .. } if from == "NodeA" && to == "NodeB"),
+            "预期常规优选切换 NodeA -> NodeB，实际 {:?}",
+            d1
+        );
+        assert!(
+            deleted_conns.lock().unwrap().is_empty(),
+            "常规优选切换不得中断存量健康连接: {:?}",
+            *deleted_conns.lock().unwrap()
+        );
+
+        // 2. 故障转移切换（NodeB 确认失效，回切 NodeA）：应仅清理挂在 NodeB 上的连接
+        {
+            let mut tbl = table.write().await;
+            tbl.get_mut("NodeB")
+                .unwrap()
+                .record_failure(FailureClass::Unreachable, now + 1000);
+            tbl.get_mut("NodeA")
+                .unwrap()
+                .record_success(150, now + 1000);
+        }
+        let d2 = sel.run_once().await;
+        assert!(
+            matches!(d2, Decision::Switch { ref from, ref to, emergency: true, .. } if from == "NodeB" && to == "NodeA"),
+            "预期故障转移 NodeB -> NodeA，实际 {:?}",
+            d2
+        );
+        assert_eq!(
+            *deleted_conns.lock().unwrap(),
+            vec!["conn-on-b".to_string()],
+            "故障转移必须只清理失效节点 NodeB 的存量连接"
+        );
+
+        server.abort();
     }
 }

@@ -529,12 +529,17 @@ impl ActiveHealthGuard {
         //     auto 组的手选 pin 由 selector 内部按组查询，此处不重复判断。
         if host == selector_group {
             return match self.selector.run_once().await {
-                Decision::Switch { to, .. } => {
+                Decision::Switch { to, emergency, .. } => {
                     self.no_candidate_logged.store(false, Ordering::Relaxed);
                     {
                         let mut t = self.table.write().await;
                         t.demote_failed_active(&from, class, now_ms());
                         t.pin_active(&to, now_ms());
+                    }
+                    // selector.run_once() 在 emergency=true 时已清理失效节点连接；
+                    // 若因节点不在表等边界情况走了非 emergency 分支但守卫已确认失效，补一次定向清理。
+                    if !emergency {
+                        self.client.cleanup_failed_outbound_connections(&from).await;
                     }
                     GuardOutcome::Failover { from, to }
                 }
@@ -585,6 +590,9 @@ impl ActiveHealthGuard {
                                     t.demote_failed_active(&from, class, now_ms());
                                     t.pin_active(&to, now_ms());
                                 }
+                                // 地区组/自定义组均配置为 interrupt_exist_connections=false，
+                                // 故障转移后需定向切断仍挂在已失效叶子节点上的存量连接。
+                                self.client.cleanup_failed_outbound_connections(&from).await;
                                 log::warn!(
                                     "[guard] 故障转移（子组 {}）: {} -> {}（{}）",
                                     host, from, to, reason
@@ -616,6 +624,8 @@ impl ActiveHealthGuard {
         if !is_system_group && !table_contains_root_now {
             if let Err(e) = self.client.select_node(&self.cfg.root_group, &selector_group).await {
                 log::warn!("[guard] 自愈切换回 [{}] 失败: {}", selector_group, e);
+            } else {
+                self.client.cleanup_failed_outbound_connections(&from).await;
             }
             self.selector.clear_pin(&self.cfg.root_group).await;
             self.reset_observation();
@@ -1033,5 +1043,116 @@ mod tests {
                 node: "HK-auto".to_string(),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn region_group_failover_cleans_only_dead_leaf_connections() {
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let deleted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let deleted_srv = deleted.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let deleted_srv = deleted_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+
+                    let resp = if method == "GET" && path == "/proxies" {
+                        let body = serde_json::json!({
+                            "proxies": {
+                                "proxy": { "type": "Selector", "now": "HK-auto", "all": ["auto", "HK-auto"] },
+                                "HK-auto": { "type": "Selector", "now": "hk-dead", "all": ["hk-dead", "hk-alive"] }
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if method == "PUT" && path == "/proxies/HK-auto" {
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if method == "GET" && path == "/connections" {
+                        let body = serde_json::json!({
+                            "connections": [
+                                { "id": "conn-hk-dead", "chains": ["proxy", "HK-auto", "hk-dead"], "rule": "Match" },
+                                { "id": "conn-hk-alive", "chains": ["proxy", "HK-auto", "hk-alive"], "rule": "Match" },
+                                { "id": "conn-direct", "chains": ["direct"], "rule": "Match" }
+                            ]
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if method == "DELETE" && path.starts_with("/connections/") {
+                        let id = path.trim_start_matches("/connections/").to_string();
+                        deleted_srv.lock().unwrap().push(id);
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let now = now_ms();
+        let mut t = ProbeTable::new();
+        t.reset_to(&["hk-dead".to_string(), "hk-alive".to_string()], now);
+        t.get_mut("hk-dead")
+            .unwrap()
+            .record_failure(FailureClass::Unreachable, now);
+        t.get_mut("hk-alive").unwrap().record_success(80, now);
+        let table = Arc::new(RwLock::new(t));
+
+        let sel = Arc::new(AutoSelector::new(
+            super::super::selector::SelectorConfig::default(),
+            table.clone(),
+        ));
+        let client = Arc::new(ClashApiClient::new(Some(format!("http://{}", addr))));
+        let g = ActiveHealthGuard::new(HealthGuardConfig::default(), table, sel).with_client(client);
+
+        let path = EffectivePath {
+            groups: vec!["proxy".to_string(), "HK-auto".to_string()],
+            leaf: "hk-dead".to_string(),
+        };
+        let outcome = g
+            .failover(&path, "连续 2 次探测失败", true, FailureClass::Unreachable)
+            .await;
+
+        assert_eq!(
+            outcome,
+            GuardOutcome::Failover {
+                from: "hk-dead".to_string(),
+                to: "hk-alive".to_string(),
+            }
+        );
+        assert_eq!(
+            *deleted.lock().unwrap(),
+            vec!["conn-hk-dead".to_string()],
+            "地区组故障转移必须仅切断失效叶子 hk-dead 的存量连接"
+        );
+
+        server.abort();
     }
 }
