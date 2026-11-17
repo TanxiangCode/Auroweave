@@ -4,7 +4,7 @@ use crate::error::ApiResponse;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use crate::core::config_builder::{RULE_SET_URL_GEOSITE_CN, RULE_SET_URL_GEOIP_CN};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -556,6 +556,39 @@ fn canonical_remote_dns_server(addr: &str, detour_tag: Option<&str>) -> serde_js
     crate::core::config_builder::canonical_remote_doh_server_value(addr, detour_tag)
 }
 
+/// 同步 `outbounds` 中的拨号默认值（`auto` selector 不中断存量连接、节点解析防负缓存、`connect_timeout=4s`、`direct` 兜底 `local`）
+/// 及 `custom-{name}` 自定义真实策略组，返回是否发生实际修改。
+pub(crate) fn sync_outbounds_dial_and_custom_groups(
+    outbounds: &mut Vec<serde_json::Value>,
+    rules: &[serde_json::Value],
+    unlock_state: &std::collections::HashMap<String, serde_json::Value>,
+) -> bool {
+    let mut modified = crate::core::config_builder::patch_auto_selector_interrupt_setting(outbounds);
+    for out in outbounds.iter_mut() {
+        let otype = out.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        if otype == "direct" {
+            if out.get("domain_resolver").is_none() {
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("domain_resolver".to_string(), serde_json::json!("local"));
+                    modified = true;
+                }
+            }
+            continue;
+        }
+        if crate::core::config_builder::apply_node_dial_defaults(out, None, true) {
+            modified = true;
+        }
+    }
+    if crate::core::config_builder::sync_custom_groups_in_outbounds(
+        outbounds,
+        rules,
+        unlock_state,
+    ) {
+        modified = true;
+    }
+    modified
+}
+
 /// 核心重构函数：将 AppSettings 中的全部可配置项（端口、TUN、路由等）统一同步到 config.json
 pub fn rebuild_config_from_settings(
     app_handle: &tauri::AppHandle,
@@ -708,41 +741,17 @@ pub fn rebuild_config_from_settings(
         }
     }
 
-    // 2.6 P0 修复：为存量 config 回填 domain_resolver（老版本生成的 config.json
-    // 里 direct 与各节点出站都没有该字段，而 default_domain_resolver 已被移除，
-    // 1.14 会对「server 为域名且无解析器」的出站直接 FATAL 拒载）。
-    // 规则：节点类出站（除 direct/block/策略组外）→ bootstrap（直连 DoH）；
-    // direct → local。策略组（selector/urltest）与 dns 出站无 server 字段，无需处理。
-    // ConfigBuilder 全量重建时亦写入同一组值（防两路径漂移）。
-    // 后续步骤 5 必定会校准并补齐 dns.servers 中的 bootstrap 与 local 服务器，
-    // 此处无需依赖当前存量 dns.servers 的状态，直接无条件补齐以保证 sing-box 1.14+ 正常加载。
+    // 2.6 + 2.7 对存量出站做统一的拨号安全项补齐与自定义真实策略组（custom-{name}）同步
     if let Some(outbounds) = config_val
         .get_mut("outbounds")
         .and_then(|o| o.as_array_mut())
     {
-        if crate::core::config_builder::patch_auto_selector_interrupt_setting(outbounds) {
+        if sync_outbounds_dial_and_custom_groups(
+            outbounds,
+            &settings.custom_group_rules,
+            &crate::core::config_builder::load_unlock_state_map(),
+        ) {
             modified = true;
-        }
-        for out in outbounds.iter_mut() {
-            let otype = out.get("type").and_then(|t| t.as_str()).unwrap_or("");
-            if matches!(otype, "selector" | "urltest" | "dns" | "dns-out") {
-                continue;
-            }
-            if out.get("domain_resolver").is_some() {
-                continue;
-            }
-            let resolver = match otype {
-                "direct" => Some("local"),
-                "block" => None,
-                // 其余均为节点出站，1.14 强制要求显式 domain_resolver
-                _ => Some("bootstrap"),
-            };
-            if let Some(tag) = resolver {
-                if let Some(obj) = out.as_object_mut() {
-                    obj.insert("domain_resolver".to_string(), serde_json::json!(tag));
-                    modified = true;
-                }
-            }
         }
     }
 
@@ -780,144 +789,6 @@ pub fn rebuild_config_from_settings(
                             }
                         }
                         modified = true;
-                    }
-                }
-            }
-        }
-    }
-
-    // 2.7 同步自定义真实策略组（custom-{name}）：若 settings.custom_group_rules 中包含
-    // enabled 且 group_type != "virtual" 的规则，而当前 config.json 尚未包含该出站组，
-    // 则自动从现有真实节点池匹配并补齐，同时挂入主选择器 proxy。
-    if !settings.custom_group_rules.is_empty() {
-        if let Some(outbounds) = config_val
-            .get_mut("outbounds")
-            .and_then(|o| o.as_array_mut())
-        {
-            let real_nodes: Vec<(String, String)> = outbounds
-                .iter()
-                .filter_map(|o| {
-                    let otype = o.get("type").and_then(|t| t.as_str())?;
-                    if matches!(otype, "selector" | "urltest" | "direct" | "block" | "dns") {
-                        return None;
-                    }
-                    let tag = o.get("tag").and_then(|t| t.as_str())?;
-                    Some((tag.to_string(), otype.to_lowercase()))
-                })
-                .collect();
-
-            let mut newly_added_tags = Vec::new();
-            for rule in &settings.custom_group_rules {
-                let enabled = rule.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
-                let name = rule
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim();
-                let group_type = rule
-                    .get("group_type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("virtual");
-                if !enabled || name.is_empty() || !matches!(group_type, "selector" | "urltest" | "balance") {
-                    continue;
-                }
-                let group_tag = format!("custom-{}", name);
-                if outbounds
-                    .iter()
-                    .any(|o| o.get("tag").and_then(|t| t.as_str()) == Some(group_tag.as_str()))
-                {
-                    continue;
-                }
-                let match_type = rule
-                    .get("match_type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("keyword");
-                let keywords: Vec<String> = rule
-                    .get("keywords")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|k| k.as_str())
-                            .map(|s| s.to_lowercase())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let protocols: Vec<String> = rule
-                    .get("protocols")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|k| k.as_str())
-                            .map(|s| s.to_lowercase())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let compiled = if match_type == "regex" {
-                    rule.get("pattern")
-                        .and_then(|v| v.as_str())
-                        .and_then(|p| regex::Regex::new(p).ok())
-                } else {
-                    None
-                };
-
-                let member_tags: Vec<String> = real_nodes
-                    .iter()
-                    .filter(|(tag, otype)| match match_type {
-                        "keyword" => {
-                            !keywords.is_empty()
-                                && keywords.iter().any(|kw| tag.to_lowercase().contains(kw))
-                        }
-                        "regex" => compiled.as_ref().is_some_and(|re| re.is_match(tag)),
-                        "protocol" => {
-                            !protocols.is_empty() && protocols.iter().any(|p| p == otype)
-                        }
-                        _ => false,
-                    })
-                    .map(|(tag, _)| tag.clone())
-                    .collect();
-
-                if member_tags.is_empty() {
-                    continue;
-                }
-                let first = member_tags[0].clone();
-                outbounds.push(serde_json::json!({
-                    "type": "selector",
-                    "tag": group_tag,
-                    "outbounds": member_tags,
-                    "default": first,
-                    "interrupt_exist_connections": false
-                }));
-                newly_added_tags.push(group_tag);
-                modified = true;
-            }
-
-            if !newly_added_tags.is_empty() {
-                let policy_tags: std::collections::HashSet<String> = outbounds
-                    .iter()
-                    .filter(|o| {
-                        matches!(
-                            o.get("type").and_then(|t| t.as_str()),
-                            Some("selector") | Some("urltest")
-                        )
-                    })
-                    .filter_map(|o| o.get("tag").and_then(|t| t.as_str()).map(String::from))
-                    .collect();
-                if let Some(proxy_obj) = outbounds
-                    .iter_mut()
-                    .find(|o| o.get("tag").and_then(|t| t.as_str()) == Some("proxy"))
-                {
-                    if let Some(arr) = proxy_obj.get_mut("outbounds").and_then(|v| v.as_array_mut())
-                    {
-                        let at = arr
-                            .iter()
-                            .position(|t| !policy_tags.contains(t.as_str().unwrap_or_default()))
-                            .unwrap_or(arr.len());
-                        arr.splice(
-                            at..at,
-                            newly_added_tags
-                                .into_iter()
-                                .map(serde_json::Value::String),
-                        );
                     }
                 }
             }
@@ -1333,6 +1204,17 @@ pub async fn sync_config_to_service(_app_handle: &tauri::AppHandle) -> Result<()
     Ok(())
 }
 
+/// 计算当前 config.json 内容哈希（供设置保存与解锁同步等复用，避免配置未变时冗余重启内核）
+pub(crate) fn config_file_hash() -> Option<u64> {
+    let config_path = crate::get_config_dir().join("config.json");
+    std::fs::read(&config_path).ok().map(|bytes| {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        hasher.finish()
+    })
+}
+
 /// 保存设置
 ///
 /// 生效判定：`update_settings_internal` 会把全部可配置项同步进 config.json
@@ -1350,16 +1232,7 @@ pub async fn settings_save(
 
     // 记录保存前的设置与配置文件内容哈希
     let old_settings = settings_get_internal(&app_handle);
-    let config_path = crate::get_config_dir().join("config.json");
-    let hash_config = || -> Option<u64> {
-        std::fs::read(&config_path).ok().map(|bytes| {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            bytes.hash(&mut hasher);
-            hasher.finish()
-        })
-    };
-    let old_config_hash = hash_config();
+    let old_config_hash = config_file_hash();
 
     if let Err(e) = update_settings_internal(&app_handle, patch) {
         return ApiResponse::err(format!("写入设置失败: {}", e), 500);
@@ -1367,7 +1240,7 @@ pub async fn settings_save(
 
     // 读取保存后的设置与配置文件内容哈希
     let new_settings = settings_get_internal(&app_handle);
-    let new_config_hash = hash_config();
+    let new_config_hash = config_file_hash();
 
     // 配置内容变化（含端口/TUN/DNS/分组等一切写入 config.json 的字段）即需重启
     let core_changed = old_config_hash != new_config_hash
@@ -1391,6 +1264,13 @@ pub async fn settings_save(
         }
     } else {
         log::info!("[settings] 配置内容未变化，跳过内核重启");
+    }
+
+    if core_changed
+        || old_settings.custom_group_rules != new_settings.custom_group_rules
+        || old_settings.region_group_exclusions != new_settings.region_group_exclusions
+    {
+        let _ = app_handle.emit("proxy-groups-updated", "settings-saved");
     }
 
     // 分组测速配置（interval/tolerance/url）作用于探测面/选点器而非内核：
@@ -2174,5 +2054,53 @@ mod tests {
             }
         }
         assert_eq!(settings.proxy_mode, "direct");
+    }
+
+    #[test]
+    fn test_sync_outbounds_dial_and_custom_groups_upgrades_and_refreshes() {
+        let mut outbounds = vec![
+            serde_json::json!({ "type": "direct", "tag": "direct" }),
+            serde_json::json!({ "type": "selector", "tag": "proxy", "outbounds": ["auto", "custom-旧组", "n1", "n2"], "default": "custom-旧组" }),
+            serde_json::json!({ "type": "selector", "tag": "auto", "outbounds": ["n1", "n2"], "interrupt_exist_connections": true }),
+            serde_json::json!({ "type": "selector", "tag": "custom-旧组", "outbounds": ["n1"], "default": "n1" }),
+            serde_json::json!({ "type": "hysteria2", "tag": "n1", "domain_resolver": "bootstrap" }),
+            serde_json::json!({ "type": "anytls", "tag": "n2" }),
+        ];
+        let mut unlock_state = std::collections::HashMap::new();
+        unlock_state.insert("n2".to_string(), serde_json::json!({ "gemini": "yes" }));
+        let rules = vec![serde_json::json!({
+            "name": "Gemini可用",
+            "enabled": true,
+            "group_type": "selector",
+            "match_type": "unlock",
+            "unlock": { "service": "gemini", "status": "yes" }
+        })];
+
+        assert!(sync_outbounds_dial_and_custom_groups(
+            &mut outbounds,
+            &rules,
+            &unlock_state
+        ));
+        // direct 补 local；auto 降为 false；n1 升级 canonical resolver + 4s 超时
+        assert_eq!(outbounds[0]["domain_resolver"], "local");
+        let n1 = outbounds.iter().find(|o| o["tag"] == "n1").unwrap();
+        assert_eq!(
+            n1["domain_resolver"],
+            crate::core::config_builder::canonical_node_domain_resolver()
+        );
+        assert_eq!(n1["connect_timeout"], "4s");
+        // 旧组被删，新组生成，proxy.default 自动自愈回退
+        assert!(outbounds.iter().all(|o| o["tag"] != "custom-旧组"));
+        let gemini = outbounds
+            .iter()
+            .find(|o| o["tag"] == "custom-Gemini可用")
+            .unwrap();
+        assert_eq!(gemini["outbounds"], serde_json::json!(["n2"]));
+        let proxy = outbounds.iter().find(|o| o["tag"] == "proxy").unwrap();
+        assert_eq!(proxy["default"], "auto");
+        assert_eq!(
+            proxy["outbounds"],
+            serde_json::json!(["auto", "custom-Gemini可用", "n1", "n2"])
+        );
     }
 }

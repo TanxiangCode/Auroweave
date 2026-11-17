@@ -425,7 +425,45 @@ async fn run_selector_loop(
     false
 }
 
-/// 批次收尾：攒批落库 + 终止事件（与延迟测速攒批同模式）
+/// 解锁结果落库后同步自定义解锁策略组（仅在包含 unlock 真实分组规则时校验重建 `config.json` 并重载内核）
+async fn sync_after_unlock_update(app: &tauri::AppHandle, reason: &str) {
+    let settings = crate::commands::settings::settings_get_internal(app);
+    let has_unlock_real_group = settings.custom_group_rules.iter().any(|rule| {
+        let enabled = rule.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        let gtype = rule
+            .get("group_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("virtual");
+        let mtype = rule
+            .get("match_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        enabled && gtype != "virtual" && mtype == "unlock"
+    });
+
+    if has_unlock_real_group {
+        let old_hash = crate::commands::settings::config_file_hash();
+        if let Err(e) = crate::commands::settings::rebuild_config_from_settings(app) {
+            warn!("[unlock] 解锁更新后同步 config.json 失败: {}", e);
+        } else if crate::commands::settings::config_file_hash() != old_hash {
+            let core_running = crate::commands::settings::core_query_running(app.clone())
+                .await
+                .data
+                .unwrap_or(false);
+            if core_running {
+                if let Err(e) = crate::system::startup::apply_core_mode_with_fallback(app).await {
+                    warn!("[unlock] 解锁分组变更重载内核失败: {}", e);
+                }
+            } else {
+                crate::probe::spawn_pipeline_refresh(app);
+            }
+        }
+    }
+
+    let _ = app.emit("proxy-groups-updated", reason);
+}
+
+/// 批次收尾：等待攒批落库 → 按需同步解锁策略组 → 广播终止与策略组更新事件
 async fn finish_batch(
     app: &tauri::AppHandle,
     persist_batch: Vec<UnlockCheckResult>,
@@ -433,10 +471,12 @@ async fn finish_batch(
     cancelled: bool,
 ) {
     if !persist_batch.is_empty() {
-        tokio::task::spawn_blocking(move || {
+        let _ = tokio::task::spawn_blocking(move || {
             crate::core::stats_db::add_unlock_records_batch(persist_batch);
-        });
+        })
+        .await;
     }
+    sync_after_unlock_update(app, "unlock-batch").await;
     let _ = app.emit(
         "unlock-check-progress",
         UnlockBatchProgress {
@@ -522,11 +562,13 @@ pub async fn unlock_check_single(
                             failed_result(&node_tag, &services)
                         }
                     };
-                    // 落库（失败仅记日志，见 add_unlock_record）
+                    // 等待落库完成再同步自定义解锁策略组，保证读到的解锁状态是最新的
                     let rec = result.clone();
-                    tokio::task::spawn_blocking(move || {
+                    let _ = tokio::task::spawn_blocking(move || {
                         crate::core::stats_db::add_unlock_record(&rec);
-                    });
+                    })
+                    .await;
+                    sync_after_unlock_update(&app_handle, "unlock-single").await;
                     info!("[unlock] 单节点检测完成（轻平面）: [{}]", node_tag);
                     return Ok(ApiResponse::ok(result));
                 }
@@ -600,11 +642,12 @@ async fn check_single_via_selector(
     };
     result.node_tag = node_tag.to_string();
 
-    // 落库
+    // 等待落库完成
     let rec = result.clone();
-    tokio::task::spawn_blocking(move || {
+    let _ = tokio::task::spawn_blocking(move || {
         crate::core::stats_db::add_unlock_record(&rec);
-    });
+    })
+    .await;
 
     if let Some((g_tag, original_now)) = restored {
         crate::core::egress_rotation::restore_egress(
@@ -616,6 +659,7 @@ async fn check_single_via_selector(
         .await;
     }
 
+    sync_after_unlock_update(&app_handle, "unlock-single").await;
     info!("[unlock] 单节点检测完成（selector 路径）: [{}]", node_tag);
     Ok(ApiResponse::ok(result))
 }

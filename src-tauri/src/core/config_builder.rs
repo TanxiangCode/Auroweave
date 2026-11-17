@@ -33,6 +33,12 @@ pub const RULE_SET_URL_GEOSITE_CN: &str =
 pub const RULE_SET_URL_GEOIP_CN: &str =
     "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/cn.srs";
 
+/// 节点出站默认 TCP/QUIC 建连超时（低于 Go net/http 默认 10s TLSHandshakeTimeout，避免坏节点拖死请求）
+pub const DEFAULT_NODE_CONNECT_TIMEOUT: &str = "4s";
+
+/// 节点出站域名解析单次超时（限制 bootstrap 偶发卡顿导致的拨号停滞）
+pub const DEFAULT_NODE_RESOLVER_TIMEOUT: &str = "3s";
+
 /// 生成最小默认配置（无代理节点时使用）
 ///
 /// 当用户尚未导入订阅时，生成一个仅包含 direct/block 出站的基础配置，
@@ -323,20 +329,10 @@ impl ConfigBuilder {
 
             let mut raw_json = out.raw_json.clone();
             raw_json["tag"] = json!(tag);
-            // P0 修复（2026-09-27）：显式绑定 domain_resolver=bootstrap。
-            //
-            // 背景：1.14 中 `route.default_domain_resolver` 一旦指定 tag，出站解析会被
-            // dialer 固定绑定到该 DNS transport 并**完全绕过 dns.rules**
-            // （common/dialer/dialer.go → resolve.go initServer() 填 queryOptions.Transport，
-            //  dns/router.go Lookup 走 `if options.Transport != nil` 分支直接查，不进规则匹配）。
-            // 因此原先挂在 dns.rules 的节点域名主备对冲链在出站路径上从未生效，
-            // 节点域名实际由系统 local 解析器解析（最需要防污染的一类域名反而裸奔）。
-            //
-            // 修复：给每个节点出站显式指定 bootstrap（直连 DoH，绕开运营商递归与
-            // proxy 回环），并移除 route.default_domain_resolver（见 build() 阶段4/5）。
-            // bootstrap 服务器自身若填域名，canonical_direct_doh_server 已挂
-            // domain_resolver=local，不会形成解析环。
-            raw_json["domain_resolver"] = json!("bootstrap");
+            // P0 修复（2026-09-27）+ DNS 防负缓存加固：
+            // 显式绑定 domain_resolver={server: "bootstrap", disable_cache: true, timeout: "3s"} 并补齐 connect_timeout="4s"。
+            // 不直接绑字符串 "bootstrap"，避免短 TTL 节点域名的瞬时 NXDOMAIN 被 sing-box 缓存为长期 0ms 失败。
+            apply_node_dial_defaults(&mut raw_json, Some(&out.r#type), false);
             // 防御性校验与规范化：确保 outbound server_ports 严格符合 sing-box 规范
             crate::core::parser::sanitize_outbound_server_ports(&mut raw_json, out.server_port);
             all_node_tags.push(tag.clone());
@@ -510,184 +506,16 @@ pub fn make_region_group_tag(region: &str) -> String {
             }
         }
 
-        // 2d-2. 自定义分组（settings.custom_group_rules，前端「自定义区域管理」维护）：
-        // group_type=virtual 不生成真实组；selector/urltest/balance 生成内核真实策略组，
-        // 其中 balance 当前仍按 URLTest 兼容语义生成，tag = custom-{name}。
-        // 并挂入 proxy 主组成员。匹配空集不生成（sing-box 拒载空成员组）；
-        // tag 与既有组/节点撞名时跳过；unlock 匹配依赖 with_unlock_state 传入的最新检测结果。
-        let mut custom_group_tags: Vec<String> = Vec::new();
-        for rule in &self.custom_group_rules {
-            let enabled = rule
-                .get("enabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let name = rule
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if !enabled || name.is_empty() {
-                continue;
-            }
-            let group_type = rule
-                .get("group_type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("virtual")
-                .to_string();
-            if group_type == "virtual" {
-                continue;
-            }
-            let match_type = rule
-                .get("match_type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("keyword")
-                .to_string();
-
-            // 匹配参数预提取（与前端语义对齐：keyword 包含 / regex 正则 / protocol 协议 / unlock 状态）
-            let compiled = if match_type == "regex" {
-                rule.get("pattern")
-                    .and_then(|v| v.as_str())
-                    .and_then(|p| regex::Regex::new(p).ok())
-            } else {
-                None
-            };
-            let keywords: Vec<String> = rule
-                .get("keywords")
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|k| k.as_str())
-                        .map(|s| s.to_lowercase())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let protocols: Vec<String> = rule
-                .get("protocols")
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|k| k.as_str())
-                        .map(|s| s.to_lowercase())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let unlock_service = rule
-                .get("unlock")
-                .and_then(|u| u.get("service"))
-                .and_then(|s| s.as_str())
-                .unwrap_or("")
-                .to_string();
-            let unlock_status = rule
-                .get("unlock")
-                .and_then(|u| u.get("status"))
-                .and_then(|s| s.as_str())
-                .unwrap_or("")
-                .to_string();
-
-            let mut member_tags: Vec<String> = Vec::new();
-            for out in &self.outbounds {
-                let hit = match match_type.as_str() {
-                    "keyword" => {
-                        !keywords.is_empty()
-                            && keywords
-                                .iter()
-                                .any(|kw| out.tag.to_lowercase().contains(kw))
-                    }
-                    "regex" => compiled
-                        .as_ref()
-                        .map(|re| re.is_match(&out.tag))
-                        .unwrap_or(false),
-                    "protocol" => {
-                        !protocols.is_empty()
-                            && protocols.iter().any(|p| out.r#type.to_lowercase() == *p)
-                    }
-                    "unlock" => {
-                        !unlock_service.is_empty()
-                            && !unlock_status.is_empty()
-                            && self
-                                .unlock_state
-                                .get(&out.tag)
-                                .and_then(|s| s.get(&unlock_service))
-                                .and_then(|v| v.as_str())
-                                .map(|st| st == unlock_status)
-                                .unwrap_or(false)
-                    }
-                    _ => false,
-                };
-                if hit {
-                    member_tags.push(out.tag.clone());
-                }
-            }
-            if member_tags.is_empty() {
-                log::warn!("[config] 自定义分组 [{}] 无匹配节点，跳过生成", name);
-                continue;
-            }
-
-            let group_tag = format!("custom-{}", name);
-            // tag 冲突：与既有出站组/节点 tag 撞名则跳过
-            let conflict = final_outbounds
-                .iter()
-                .any(|o| o.get("tag").and_then(|t| t.as_str()) == Some(group_tag.as_str()))
-                || all_node_tags.iter().any(|t| t == &group_tag);
-            if conflict {
-                log::warn!(
-                    "[config] 自定义分组 tag [{}] 与既有出站冲突，跳过生成",
-                    group_tag
-                );
-                continue;
-            }
-
-            // 三种类型统一降级为 selector：自定义组成员本就取自 auto 池，
-            // 保留 urltest 只会让同一批节点再被探一轮（实测
-            // custom-Gemini可用 65 成员 ≈ 每轮 65 次冗余探测）。
-            // 「组内自动选最快」由 AutoSelector 按 tag 驱动，语义不变。
-            let first = member_tags[0].clone();
-            let group_json = match group_type.as_str() {
-                "selector" | "urltest" | "balance" => json!({
-                    "type": "selector", "tag": group_tag, "outbounds": member_tags,
-                    "default": first,
-                    "interrupt_exist_connections": false
-                }),
-                _ => continue,
-            };
-            final_outbounds.push(group_json);
-            custom_group_tags.push(group_tag);
-        }
-        // 自定义组挂入 proxy 主组：插在其他策略组（auto / balance / {region}-auto）之后、
-        // 实体节点之前。尾部追加会让它沉在数百个成员末尾，面板里等同于看不见。
-        if !custom_group_tags.is_empty() {
-            let policy_tags: std::collections::HashSet<String> = final_outbounds
-                .iter()
-                .filter(|o| {
-                    matches!(
-                        o.get("type").and_then(|t| t.as_str()),
-                        Some("selector") | Some("urltest")
-                    )
-                })
-                .filter_map(|o| o.get("tag").and_then(|t| t.as_str()).map(|s| s.to_string()))
-                .collect();
-            for ob in final_outbounds.iter_mut() {
-                if ob.get("tag").and_then(|t| t.as_str()) != Some("proxy") {
-                    continue;
-                }
-                if let Some(arr) = ob.get_mut("outbounds").and_then(|o| o.as_array_mut()) {
-                    let at = arr
-                        .iter()
-                        .position(|t| !policy_tags.contains(t.as_str().unwrap_or_default()))
-                        .unwrap_or(arr.len());
-                    arr.splice(
-                        at..at,
-                        custom_group_tags
-                            .iter()
-                            .map(|t| serde_json::Value::String(t.clone())),
-                    );
-                }
-            }
-        }
-
         // 2e. 节点具体出站
         final_outbounds.extend(raw_outbounds);
+
+        // 2d-2. 自定义分组（settings.custom_group_rules，前端「自定义区域管理」维护）：
+        // 与增量重建复用同一套 sync_custom_groups_in_outbounds 逻辑，确保两路径语义完全一致。
+        sync_custom_groups_in_outbounds(
+            &mut final_outbounds,
+            &self.custom_group_rules,
+            &self.unlock_state,
+        );
 
         // ---- 阶段3: 构建 DNS 规则 ----
         let mut server_domains = Vec::new();
@@ -905,6 +733,388 @@ pub fn patch_auto_selector_interrupt_setting(outbounds: &mut [Value]) -> bool {
             }
         }
     }
+    modified
+}
+
+/// 节点出站标准 `domain_resolver`：显式关闭负缓存并限制单次解析超时
+pub fn canonical_node_domain_resolver() -> Value {
+    json!({
+        "server": "bootstrap",
+        "disable_cache": true,
+        "timeout": DEFAULT_NODE_RESOLVER_TIMEOUT
+    })
+}
+
+/// 判断出站类型是否属于实体代理节点（非策略组 / direct / block / dns）
+pub fn is_proxy_node_outbound_type(otype: &str) -> bool {
+    !otype.is_empty()
+        && !matches!(
+            otype,
+            "selector" | "urltest" | "direct" | "block" | "dns" | "dns-out"
+        )
+}
+
+/// 为实体代理节点补齐或升级 `domain_resolver` 与 `connect_timeout` 默认值
+///
+/// - `preserve_explicit_resolver == true` 时保留订阅自带的非 `bootstrap` 解析器；
+///   若缺失或仍为旧版纯字符串 `"bootstrap"`，升级为关闭负缓存的 `canonical_node_domain_resolver()`。
+/// - 除 legacy `wireguard` 外，若缺失或为空 `connect_timeout`，统一写入 `"4s"`。
+pub fn apply_node_dial_defaults(
+    raw: &mut Value,
+    fallback_type: Option<&str>,
+    preserve_explicit_resolver: bool,
+) -> bool {
+    let otype = raw
+        .get("type")
+        .and_then(|t| t.as_str())
+        .filter(|s| !s.is_empty())
+        .or(fallback_type)
+        .unwrap_or("")
+        .to_string();
+    if !is_proxy_node_outbound_type(&otype) {
+        return false;
+    }
+
+    let Some(obj) = raw.as_object_mut() else {
+        return false;
+    };
+    let mut modified = false;
+    let desired_resolver = canonical_node_domain_resolver();
+
+    let should_write_resolver = match obj.get("domain_resolver") {
+        None => true,
+        Some(Value::String(s)) => !preserve_explicit_resolver || s == "bootstrap",
+        Some(Value::Object(map)) => {
+            !preserve_explicit_resolver
+                || map.get("server").and_then(|v| v.as_str()) == Some("bootstrap")
+        }
+        Some(_) => !preserve_explicit_resolver,
+    };
+    if should_write_resolver && obj.get("domain_resolver") != Some(&desired_resolver) {
+        obj.insert("domain_resolver".to_string(), desired_resolver);
+        modified = true;
+    }
+
+    if otype != "wireguard" {
+        let missing_timeout = obj
+            .get("connect_timeout")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        if missing_timeout {
+            obj.insert(
+                "connect_timeout".to_string(),
+                Value::String(DEFAULT_NODE_CONNECT_TIMEOUT.to_string()),
+            );
+            modified = true;
+        }
+    }
+
+    modified
+}
+
+/// 从 `stats_db` 读取各节点最近一次解锁检测映射（供 `ConfigBuilder` 与增量同步共用）
+pub fn load_unlock_state_map() -> HashMap<String, Value> {
+    crate::core::stats_db::get_latest_unlock_per_node()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|r| {
+            r.services
+                .as_object()
+                .map(|m| (r.node_tag, Value::Object(m.clone())))
+        })
+        .collect()
+}
+
+fn is_generated_custom_group_outbound(out: &Value) -> bool {
+    out.get("type").and_then(|t| t.as_str()) == Some("selector")
+        && out
+            .get("tag")
+            .and_then(|t| t.as_str())
+            .is_some_and(|t| t.starts_with("custom-"))
+}
+
+fn extract_lowercase_string_array(val: Option<&Value>) -> Vec<String> {
+    val.and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str())
+                .map(|s| s.to_lowercase())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+struct CompiledCustomMatcher<'a> {
+    match_type: &'a str,
+    keywords: Vec<String>,
+    protocols: Vec<String>,
+    compiled_regex: Option<regex::Regex>,
+    unlock_service: &'a str,
+    unlock_status: &'a str,
+}
+
+impl<'a> CompiledCustomMatcher<'a> {
+    fn from_rule(rule: &'a Value) -> Self {
+        let match_type = rule
+            .get("match_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("keyword");
+        let compiled_regex = if match_type == "regex" {
+            rule.get("pattern")
+                .and_then(|v| v.as_str())
+                .and_then(|p| regex::Regex::new(p).ok())
+        } else {
+            None
+        };
+        let keywords = extract_lowercase_string_array(rule.get("keywords"));
+        let protocols = extract_lowercase_string_array(rule.get("protocols"));
+        let unlock_service = rule
+            .get("unlock")
+            .and_then(|u| u.get("service"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("");
+        let unlock_status = rule
+            .get("unlock")
+            .and_then(|u| u.get("status"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("");
+        Self {
+            match_type,
+            keywords,
+            protocols,
+            compiled_regex,
+            unlock_service,
+            unlock_status,
+        }
+    }
+
+    fn matches(&self, tag: &str, protocol_lower: &str, unlock_state: &HashMap<String, Value>) -> bool {
+        match self.match_type {
+            "keyword" => {
+                if self.keywords.is_empty() {
+                    return false;
+                }
+                let tag_lower = tag.to_lowercase();
+                self.keywords.iter().any(|kw| tag_lower.contains(kw))
+            }
+            "regex" => self
+                .compiled_regex
+                .as_ref()
+                .is_some_and(|re| re.is_match(tag)),
+            "protocol" => {
+                !self.protocols.is_empty() && self.protocols.iter().any(|p| p == protocol_lower)
+            }
+            "unlock" => {
+                !self.unlock_service.is_empty()
+                    && !self.unlock_status.is_empty()
+                    && unlock_state
+                        .get(tag)
+                        .and_then(|s| s.get(self.unlock_service))
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|st| st == self.unlock_status)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// 将 `custom_group_rules` + `unlock_state` 全量同步到 `outbounds`（支持新增、成员刷新、清理失效组并维护 `proxy` 引用）
+///
+/// 全量构建（`ConfigBuilder::build`）与增量设置/解锁同步（`rebuild_config_from_settings`）共用此函数，
+/// 避免两处维护不同的规则匹配或 `proxy.outbounds` 拼接逻辑；返回值表示是否发生实际修改。
+pub fn sync_custom_groups_in_outbounds(
+    outbounds: &mut Vec<Value>,
+    rules: &[Value],
+    unlock_state: &HashMap<String, Value>,
+) -> bool {
+    let old_defaults: HashMap<String, String> = outbounds
+        .iter()
+        .filter(|o| is_generated_custom_group_outbound(o))
+        .filter_map(|o| {
+            let tag = o.get("tag").and_then(|t| t.as_str())?;
+            let def = o.get("default").and_then(|d| d.as_str())?;
+            Some((tag.to_string(), def.to_string()))
+        })
+        .collect();
+
+    let old_custom_tags: std::collections::HashSet<String> = outbounds
+        .iter()
+        .filter(|o| is_generated_custom_group_outbound(o))
+        .filter_map(|o| o.get("tag").and_then(|t| t.as_str()).map(String::from))
+        .collect();
+
+    let existing_custom_objs: Vec<Value> = outbounds
+        .iter()
+        .filter(|o| is_generated_custom_group_outbound(o))
+        .cloned()
+        .collect();
+
+    let real_nodes: Vec<(String, String)> = outbounds
+        .iter()
+        .filter_map(|o| {
+            let otype = o.get("type").and_then(|t| t.as_str())?;
+            if !is_proxy_node_outbound_type(otype) {
+                return None;
+            }
+            let tag = o.get("tag").and_then(|t| t.as_str())?;
+            Some((tag.to_string(), otype.to_lowercase()))
+        })
+        .collect();
+
+    let non_custom_tags: std::collections::HashSet<String> = outbounds
+        .iter()
+        .filter(|o| !is_generated_custom_group_outbound(o))
+        .filter_map(|o| o.get("tag").and_then(|t| t.as_str()).map(String::from))
+        .collect();
+
+    let mut desired_custom_objs: Vec<Value> = Vec::new();
+    let mut desired_custom_tags: Vec<String> = Vec::new();
+    let mut seen_custom_tags: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for rule in rules {
+        let enabled = rule
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let name = rule
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let group_type = rule
+            .get("group_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("virtual");
+        if !enabled || name.is_empty() || !matches!(group_type, "selector" | "urltest" | "balance")
+        {
+            continue;
+        }
+
+        let matcher = CompiledCustomMatcher::from_rule(rule);
+        let member_tags: Vec<String> = real_nodes
+            .iter()
+            .filter(|(tag, otype)| matcher.matches(tag, otype, unlock_state))
+            .map(|(tag, _)| tag.clone())
+            .collect();
+        if member_tags.is_empty() {
+            log::warn!("[config] 自定义分组 [{}] 无匹配节点，跳过生成", name);
+            continue;
+        }
+
+        let group_tag = format!("custom-{}", name);
+        if non_custom_tags.contains(&group_tag) || !seen_custom_tags.insert(group_tag.clone()) {
+            log::warn!(
+                "[config] 自定义分组 tag [{}] 与既有出站冲突，跳过生成",
+                group_tag
+            );
+            continue;
+        }
+
+        // 若旧默认选中节点仍在新成员列表内则保留，避免无关刷新重置选中状态
+        let default_tag = old_defaults
+            .get(&group_tag)
+            .filter(|d| member_tags.iter().any(|m| m == *d))
+            .cloned()
+            .unwrap_or_else(|| member_tags[0].clone());
+
+        // 三种类型统一降级为 selector：组成员本就取自 auto 池，「组内自动选最快」由 AutoSelector 驱动
+        desired_custom_objs.push(json!({
+            "type": "selector",
+            "tag": group_tag,
+            "outbounds": member_tags,
+            "default": default_tag,
+            "interrupt_exist_connections": false
+        }));
+        desired_custom_tags.push(group_tag);
+    }
+
+    let mut modified = false;
+    if existing_custom_objs != desired_custom_objs {
+        outbounds.retain(|o| !is_generated_custom_group_outbound(o));
+        if !desired_custom_objs.is_empty() {
+            let insert_idx = outbounds
+                .iter()
+                .position(|o| {
+                    o.get("type")
+                        .and_then(|t| t.as_str())
+                        .is_some_and(is_proxy_node_outbound_type)
+                })
+                .unwrap_or(outbounds.len());
+            outbounds.splice(insert_idx..insert_idx, desired_custom_objs);
+        }
+        modified = true;
+    }
+
+    // 同步 proxy 主组中的自定义组引用，并确保 custom-* 排在实体节点之前
+    let policy_tags: std::collections::HashSet<String> = outbounds
+        .iter()
+        .filter(|o| {
+            matches!(
+                o.get("type").and_then(|t| t.as_str()),
+                Some("selector") | Some("urltest")
+            )
+        })
+        .filter_map(|o| o.get("tag").and_then(|t| t.as_str()).map(String::from))
+        .collect();
+    let all_valid_tags: std::collections::HashSet<String> = outbounds
+        .iter()
+        .filter_map(|o| o.get("tag").and_then(|t| t.as_str()).map(String::from))
+        .collect();
+    let desired_tag_set: std::collections::HashSet<&str> =
+        desired_custom_tags.iter().map(|s| s.as_str()).collect();
+
+    if let Some(proxy_obj) = outbounds
+        .iter_mut()
+        .find(|o| o.get("tag").and_then(|t| t.as_str()) == Some("proxy"))
+    {
+        if let Some(arr) = proxy_obj.get_mut("outbounds").and_then(|o| o.as_array_mut()) {
+            let mut target_arr: Vec<Value> = arr
+                .iter()
+                .filter(|v| {
+                    let tag = v.as_str().unwrap_or_default();
+                    !old_custom_tags.contains(tag)
+                        && !desired_tag_set.contains(tag)
+                        && !(tag.starts_with("custom-") && !non_custom_tags.contains(tag))
+                })
+                .cloned()
+                .collect();
+            if !desired_custom_tags.is_empty() {
+                let at = target_arr
+                    .iter()
+                    .position(|t| !policy_tags.contains(t.as_str().unwrap_or_default()))
+                    .unwrap_or(target_arr.len());
+                target_arr.splice(
+                    at..at,
+                    desired_custom_tags
+                        .iter()
+                        .map(|t| Value::String(t.clone())),
+                );
+            }
+            if *arr != target_arr {
+                *arr = target_arr;
+                modified = true;
+            }
+        }
+
+        // 若 proxy.default 指向已删除/失效的 custom-* 组，回退到首项（如 auto）防内核校错
+        let default_invalid = proxy_obj
+            .get("default")
+            .and_then(|v| v.as_str())
+            .is_some_and(|d| !all_valid_tags.contains(d));
+        if default_invalid {
+            if let Some(first_valid) = proxy_obj
+                .get("outbounds")
+                .and_then(|o| o.as_array())
+                .and_then(|a| a.first())
+                .cloned()
+            {
+                proxy_obj["default"] = first_valid;
+                modified = true;
+            }
+        }
+    }
+
     modified
 }
 
@@ -2793,8 +3003,14 @@ mod tests {
             .find(|o| o["tag"] == "🇯🇵 日本-01")
             .expect("应包含节点出站");
         assert_eq!(
-            node["domain_resolver"], "bootstrap",
-            "节点出站必须显式绑定 bootstrap（直连 DoH），否则 1.14 拒载"
+            node["domain_resolver"],
+            canonical_node_domain_resolver(),
+            "节点出站必须显式绑定带 disable_cache 与 timeout 的 bootstrap（直连 DoH），否则 1.14 拒载或负缓存毒化"
+        );
+        assert_eq!(
+            node["connect_timeout"],
+            DEFAULT_NODE_CONNECT_TIMEOUT,
+            "节点出站必须设置 4s connect_timeout，低于 Go 客户端默认 10s TLSHandshakeTimeout"
         );
 
         let direct = outbounds
@@ -3053,5 +3269,102 @@ mod tests {
             }
             assert!(r.get("ip_cidr").is_none());
         }
+    }
+
+    #[test]
+    fn test_sync_custom_groups_adds_updates_and_removes() {
+        let mut outbounds = vec![
+            json!({ "type": "direct", "tag": "direct" }),
+            json!({ "type": "selector", "tag": "proxy", "outbounds": ["auto", "🇯🇵 日本-1", "🇺🇸 美国-1"], "default": "auto" }),
+            json!({ "type": "selector", "tag": "auto", "outbounds": ["🇯🇵 日本-1", "🇺🇸 美国-1"] }),
+            json!({ "type": "vless", "tag": "🇯🇵 日本-1" }),
+            json!({ "type": "vless", "tag": "🇺🇸 美国-1" }),
+        ];
+        let mut unlock_state = HashMap::new();
+        unlock_state.insert("🇯🇵 日本-1".to_string(), json!({ "gemini": "yes" }));
+
+        let rules_v1 = vec![json!({
+            "name": "Gemini可用",
+            "enabled": true,
+            "group_type": "urltest",
+            "match_type": "unlock",
+            "unlock": { "service": "gemini", "status": "yes" }
+        })];
+        assert!(sync_custom_groups_in_outbounds(
+            &mut outbounds,
+            &rules_v1,
+            &unlock_state
+        ));
+        assert!(
+            !sync_custom_groups_in_outbounds(&mut outbounds, &rules_v1, &unlock_state),
+            "幂等重复同步不应返回修改"
+        );
+        let gemini_v1 = outbounds
+            .iter()
+            .find(|o| o["tag"] == "custom-Gemini可用")
+            .expect("应新增 unlock 自定义组");
+        assert_eq!(gemini_v1["outbounds"], json!(["🇯🇵 日本-1"]));
+        assert_eq!(
+            outbounds
+                .iter()
+                .find(|o| o["tag"] == "proxy")
+                .unwrap()["outbounds"],
+            json!(["auto", "custom-Gemini可用", "🇯🇵 日本-1", "🇺🇸 美国-1"])
+        );
+
+        // 解锁结果变化：美国节点变为 yes，日本节点失效 -> 现有组原地更新成员与 default
+        unlock_state.insert("🇯🇵 日本-1".to_string(), json!({ "gemini": "no" }));
+        unlock_state.insert("🇺🇸 美国-1".to_string(), json!({ "gemini": "yes" }));
+        assert!(sync_custom_groups_in_outbounds(
+            &mut outbounds,
+            &rules_v1,
+            &unlock_state
+        ));
+        let gemini_v2 = outbounds
+            .iter()
+            .find(|o| o["tag"] == "custom-Gemini可用")
+            .unwrap();
+        assert_eq!(gemini_v2["outbounds"], json!(["🇺🇸 美国-1"]));
+        assert_eq!(gemini_v2["default"], "🇺🇸 美国-1");
+
+        // 规则关闭后应同步清理出站本体及 proxy 引用
+        let rules_v3 = vec![json!({
+            "name": "Gemini可用",
+            "enabled": false,
+            "group_type": "urltest",
+            "match_type": "unlock",
+            "unlock": { "service": "gemini", "status": "yes" }
+        })];
+        assert!(sync_custom_groups_in_outbounds(
+            &mut outbounds,
+            &rules_v3,
+            &unlock_state
+        ));
+        assert!(outbounds.iter().all(|o| o["tag"] != "custom-Gemini可用"));
+        assert_eq!(
+            outbounds
+                .iter()
+                .find(|o| o["tag"] == "proxy")
+                .unwrap()["outbounds"],
+            json!(["auto", "🇯🇵 日本-1", "🇺🇸 美国-1"])
+        );
+    }
+
+    #[test]
+    fn test_apply_node_dial_defaults_upgrades_legacy_bootstrap_and_preserves_custom() {
+        let mut legacy = json!({ "type": "anytls", "tag": "n1", "domain_resolver": "bootstrap" });
+        assert!(apply_node_dial_defaults(&mut legacy, None, true));
+        assert_eq!(legacy["domain_resolver"], canonical_node_domain_resolver());
+        assert_eq!(legacy["connect_timeout"], DEFAULT_NODE_CONNECT_TIMEOUT);
+
+        let mut custom = json!({
+            "type": "vless",
+            "tag": "n2",
+            "domain_resolver": "local",
+            "connect_timeout": "2s"
+        });
+        assert!(!apply_node_dial_defaults(&mut custom, None, true));
+        assert_eq!(custom["domain_resolver"], "local");
+        assert_eq!(custom["connect_timeout"], "2s");
     }
 }

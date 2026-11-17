@@ -323,11 +323,9 @@ pub fn build_test_config(
         }));
         let mut raw = node.raw_json.clone();
         raw["tag"] = json!(format!("t-node-{i}"));
-        // 与主实例对齐：ConfigBuilder 阶段1 给每个节点出站补 bootstrap。
-        // raw_json 已带 domain_resolver 时尊重订阅侧显式指定，缺失才补。
-        if raw.get("domain_resolver").is_none() {
-            raw["domain_resolver"] = json!("bootstrap");
-        }
+        // 与主实例对齐：调用共享 apply_node_dial_defaults（保留 raw_json 自带非 bootstrap 解析器，
+        // 缺失或旧 bootstrap 升级为 disable_cache + 3s timeout，同时补齐 4s connect_timeout）。
+        crate::core::config_builder::apply_node_dial_defaults(&mut raw, Some(&node.r#type), true);
         // 防御性校验与规范化：确保测试内核 outbound server_ports 严格符合 sing-box 规范
         crate::core::parser::sanitize_outbound_server_ports(&mut raw, node.server_port);
         outbounds.push(raw);
@@ -1037,9 +1035,14 @@ mod tests {
         // 每个出站自带解析器，route 上不再有 default_domain_resolver
         // （留着它会让出站解析绕过 dns.rules）。
         assert!(cfg["route"].get("default_domain_resolver").is_none());
-        // 2026-10-20 修复：节点出站解析器补 bootstrap（与主实例同链），
+        // 2026-10-20 修复：节点出站解析器补 canonical bootstrap（含防负缓存设置，与主实例同链），
         // 不再一律覆盖为 local——两者会落到不同入口 IP。
-        assert_eq!(outbounds[0]["domain_resolver"], json!("bootstrap"));
+        let expected_resolver = crate::core::config_builder::canonical_node_domain_resolver();
+        assert_eq!(outbounds[0]["domain_resolver"], expected_resolver);
+        assert_eq!(
+            outbounds[0]["connect_timeout"],
+            json!(crate::core::config_builder::DEFAULT_NODE_CONNECT_TIMEOUT)
+        );
         assert_eq!(outbounds[3]["domain_resolver"], json!("local"));
         let dns_servers = cfg["dns"]["servers"].as_array().unwrap();
         assert_eq!(dns_servers[0]["tag"], json!("bootstrap"));
@@ -1063,10 +1066,11 @@ mod tests {
         ];
         let cfg = build_test_config(&nodes, 40040, "", "").unwrap();
 
-        // 出站解析器 = bootstrap（raw_json 未带时补齐；带则保留，见另一测试）
+        // 出站解析器 = canonical bootstrap（raw_json 未带时补齐；带则保留，见另一测试）
+        let expected_resolver = crate::core::config_builder::canonical_node_domain_resolver();
         let outbounds = cfg["outbounds"].as_array().unwrap();
-        assert_eq!(outbounds[0]["domain_resolver"], json!("bootstrap"));
-        assert_eq!(outbounds[1]["domain_resolver"], json!("bootstrap"));
+        assert_eq!(outbounds[0]["domain_resolver"], expected_resolver);
+        assert_eq!(outbounds[1]["domain_resolver"], expected_resolver);
         // direct 兜底仍走系统 local（与主实例 direct 出站同语义）
         assert_eq!(outbounds[2]["domain_resolver"], json!("local"));
 
@@ -1139,7 +1143,10 @@ mod tests {
         let mut ip_node = mock_node("ip1", "1.2.3.4");
         ip_node.server = Some("1.2.3.4".to_string());
         let cfg = build_test_config(&[ip_node], 40040, "", "").unwrap();
-        assert_eq!(cfg["outbounds"][0]["domain_resolver"], json!("bootstrap"));
+        assert_eq!(
+            cfg["outbounds"][0]["domain_resolver"],
+            crate::core::config_builder::canonical_node_domain_resolver()
+        );
         let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
         // 仅剩 clash_mode 基础规则（无 evaluate 链）
         assert!(dns_rules

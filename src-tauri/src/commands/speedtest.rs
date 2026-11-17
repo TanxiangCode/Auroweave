@@ -317,6 +317,7 @@ pub fn is_builtin_or_special_group(tag: &str) -> bool {
     ) || lower.ends_with("-auto")
         || lower.ends_with("-fallback")
         || lower.ends_with("-balance")
+        || lower.starts_with("custom-")
 }
 
 /// 判断节点是否为订阅服务商注入的虚假信息/公告节点（例如剩余流量、到期时间、官网地址等）
@@ -710,7 +711,7 @@ mod tests {
 
     #[test]
     fn untestable_node_filters_special_groups_and_announcements() {
-        for group in ["auto", "balance", "SG-auto", "HK-fallback", "GLOBAL", "DIRECT", "REJECT", "PROXY"] {
+        for group in ["auto", "balance", "SG-auto", "HK-fallback", "custom-Gemini可用", "GLOBAL", "DIRECT", "REJECT", "PROXY"] {
             assert!(is_builtin_or_special_group(group), "{} 应被识别为特殊组", group);
             assert!(is_untestable_node(group), "{} 应被识别为不可测节点", group);
         }
