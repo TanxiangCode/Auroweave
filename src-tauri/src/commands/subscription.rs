@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SubscriptionUserInfo {
@@ -24,7 +24,7 @@ pub struct SubscriptionUserInfo {
     pub expire_timestamp: Option<i64>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct SubscriptionFilterRule {
     pub include_pattern: Option<String>,
     pub exclude_pattern: Option<String>,
@@ -43,6 +43,10 @@ pub struct Subscription {
     pub local_file_path: Option<String>,
     pub user_agent: Option<String>,
     pub auto_update_interval_hours: Option<u32>,
+    /// 分钟级自动更新周期（可选；0=关闭，5~10080=有效分钟数）。
+    /// 未设置时回退兼容 `auto_update_interval_hours * 60`。
+    #[serde(default)]
+    pub auto_update_interval_minutes: Option<u32>,
     pub last_updated: Option<i64>,
     pub node_count: Option<u32>,
     #[serde(default)]
@@ -56,6 +60,96 @@ pub struct Subscription {
     /// 改动后触发从节点池重建（2026-10-17：取代设置页全局开关语义）。
     #[serde(default = "default_auto_group")]
     pub auto_group: bool,
+}
+
+/// 订阅自动更新最小/最大分钟数（5 分钟 ~ 7 天）
+pub const MIN_AUTO_UPDATE_MINUTES: u32 = 5;
+pub const MAX_AUTO_UPDATE_MINUTES: u32 = 10_080;
+/// 后台自动更新轮询节拍（60 秒，消除旧 30 分钟大步长盲区与休眠恢复迟滞）
+const AUTO_UPDATE_POLL_SECS: u64 = 60;
+/// 触发容差窗口（30 秒）：避免因上次刷新收尾耗时几秒写盘，下周期差几秒错失轮询而多等一拍
+const AUTO_UPDATE_DUE_TOLERANCE_MS: i64 = 30_000;
+/// 到期/流量告警节流间隔（30 分钟）
+const SUBSCRIPTION_ALERT_INTERVAL_MS: i64 = 1_800_000;
+
+/// 计算订阅的有效自动更新周期（毫秒）；0 或未启用返回 None
+pub fn effective_auto_update_interval_ms(sub: &Subscription) -> Option<i64> {
+    if let Some(mins) = sub.auto_update_interval_minutes {
+        return if mins == 0 {
+            None
+        } else {
+            Some((mins.clamp(MIN_AUTO_UPDATE_MINUTES, MAX_AUTO_UPDATE_MINUTES) as i64) * 60 * 1000)
+        };
+    }
+    match sub.auto_update_interval_hours {
+        Some(h) if h > 0 => {
+            let mins = h.saturating_mul(60).clamp(MIN_AUTO_UPDATE_MINUTES, MAX_AUTO_UPDATE_MINUTES);
+            Some((mins as i64) * 60 * 1000)
+        }
+        _ => None,
+    }
+}
+
+/// 统一规范化 `(minutes, hours)` 写入值：优先消费 `minutes`，仅传 `hours` 时同步写入兼容字段
+fn normalize_interval_fields(
+    minutes: Option<u32>,
+    hours: Option<u32>,
+) -> Option<(Option<u32>, Option<u32>)> {
+    if let Some(m) = minutes {
+        if m == 0 {
+            return Some((Some(0), Some(0)));
+        }
+        let clamped = m.clamp(MIN_AUTO_UPDATE_MINUTES, MAX_AUTO_UPDATE_MINUTES);
+        let compat_hours = if clamped % 60 == 0 {
+            Some(clamped / 60)
+        } else {
+            None
+        };
+        return Some((Some(clamped), compat_hours));
+    }
+    if let Some(h) = hours {
+        if h == 0 {
+            return Some((Some(0), Some(0)));
+        }
+        let mins = h
+            .saturating_mul(60)
+            .clamp(MIN_AUTO_UPDATE_MINUTES, MAX_AUTO_UPDATE_MINUTES);
+        return Some((Some(mins), Some(mins / 60)));
+    }
+    None
+}
+
+/// 失败后的阶梯退避时长（毫秒）：3 分钟 → 10 分钟 → 30 分钟 → 60 分钟 → 120 分钟
+fn next_retry_backoff_ms(consecutive_fails: u32) -> i64 {
+    match consecutive_fails {
+        0 | 1 => 180_000,
+        2 => 600_000,
+        3 => 1_800_000,
+        4 => 3_600_000,
+        _ => 7_200_000,
+    }
+}
+
+/// 本地文件订阅源文件是否在 `last_updated` 之后被外部修改过
+fn is_local_file_modified_since(sub: &Subscription) -> bool {
+    let path_str = sub
+        .local_file_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(path) = path_str.map(std::path::Path::new) else {
+        return false;
+    };
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) else {
+        return false;
+    };
+    (dur.as_millis() as i64) > sub.last_updated.unwrap_or(0)
 }
 
 fn default_auto_group() -> bool {
@@ -783,17 +877,8 @@ async fn build_and_apply_config(
 
     let settings = crate::commands::settings::settings_get_internal(app_handle);
     let (mixed_port, clash_api_port) = crate::speedtest::get_configured_ports(app_handle);
-    // unlock 匹配数据源：节点最近一次解锁检测结果（stats_db 持久化，启动期回填同源）
-    let unlock_state: std::collections::HashMap<String, serde_json::Value> =
-        crate::core::stats_db::get_latest_unlock_per_node()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|r| {
-                r.services
-                    .as_object()
-                    .map(|m| (r.node_tag, serde_json::Value::Object(m.clone())))
-            })
-            .collect();
+    // unlock 匹配数据源：节点最近一次解锁检测结果（复用共享加载函数）
+    let unlock_state = crate::core::config_builder::load_unlock_state_map();
     let config_builder = ConfigBuilder::new(outbounds)
         .with_ports(mixed_port, clash_api_port)
         .with_allow_lan(settings.allow_lan)
@@ -856,6 +941,7 @@ async fn build_and_apply_config(
         // 拉起即 tag 零交集——批量测延迟/解锁整批秒败（2026-10-23 17:47 实录：
         // 排他切换 367→82，三次批量 0/82，解锁批降级串行 5.5 分钟）。
         crate::probe::spawn_pipeline_refresh(app_handle);
+        let _ = app_handle.emit("proxy-groups-updated", "config-rebuilt");
         return Ok(node_count);
     }
 
@@ -904,6 +990,9 @@ async fn build_and_apply_config(
     // 投递不依赖 api_ready：apply_core_mode_with_fallback 内部在内核拉起后已统一
     // 触发 spawn_pipeline_refresh，此处不再重复投递，避免产生双重刷新日志。
     log::info!("[subscription] 订阅刷新完成，节点集已就绪");
+
+    // 广播策略组变更事件（前端实时同步自定义真实组与虚拟组列表）
+    let _ = app_handle.emit("proxy-groups-updated", "config-rebuilt");
 
     // 系统代理同步由 apply_core_mode_with_fallback 按当前模式统一处理
     // （走到这里的内核必然在运行），不再在此重复 networksetup 往返
@@ -983,6 +1072,7 @@ pub async fn subscription_import(
         local_file_path: None,
         user_agent: None,
         auto_update_interval_hours: Some(12),
+        auto_update_interval_minutes: Some(720),
         last_updated: Some(chrono::Utc::now().timestamp_millis()),
         node_count: Some(outbounds.len() as u32),
         is_active: auto_aggregate,
@@ -1167,18 +1257,55 @@ pub async fn subscription_get_all() -> ApiResponse<Vec<Subscription>> {
     ApiResponse::ok(subs)
 }
 
+/// 订阅池删空/删减或过滤规则变更后同步重建 `config.json`（零节点时重置为 minimal 配置并刷新探测面）
+async fn sync_config_after_subscription_pool_change(app_handle: &AppHandle, event_reason: &str) {
+    match collect_active_outbounds() {
+        Ok(nodes) if !nodes.is_empty() => {
+            let sm = SidecarManager::new();
+            if let Err(e) = build_and_apply_config(app_handle, nodes, &sm).await {
+                log::warn!("[subscription] 订阅池变更后重建配置失败: {}", e);
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    let (mixed_port, clash_api_port) = crate::speedtest::get_configured_ports(app_handle);
+    let minimal =
+        crate::core::config_builder::generate_minimal_config(mixed_port, clash_api_port);
+    let config_path = crate::get_config_dir().join("config.json");
+    if let Ok(text) = serde_json::to_string_pretty(&minimal) {
+        let _ = fs::write(&config_path, text);
+    }
+    let _ = crate::commands::settings::rebuild_config_from_settings(app_handle);
+
+    let core_running = crate::commands::settings::core_query_running(app_handle.clone())
+        .await
+        .data
+        .unwrap_or(false);
+    if core_running {
+        if let Err(e) = crate::system::startup::apply_core_mode_with_fallback(app_handle).await {
+            log::warn!("[subscription] 无活跃订阅重置配置重载内核失败: {}", e);
+        }
+    } else {
+        crate::probe::spawn_pipeline_refresh(app_handle);
+    }
+    let _ = app_handle.emit("proxy-groups-updated", event_reason);
+}
+
 /// 删除订阅（从 subscriptions.json 中移除对应记录）
 ///
 /// 联动清理该订阅节点的解锁/测速历史（plan-O O-3）：节点随订阅消失后
 /// 其历史记录成为孤儿数据（按 tag 查询永远查不到消费者）。
 #[tauri::command]
-pub async fn subscription_delete(id: String) -> ApiResponse<()> {
+pub async fn subscription_delete(app_handle: AppHandle, id: String) -> ApiResponse<()> {
     if let Err(e) = validate_subscription_id(&id) {
         return ApiResponse::err(e, 400);
     }
     log::info!("[subscription] 删除订阅: {}", id);
     let mut all_subs = load_subscriptions();
     let before_len = all_subs.len();
+    let was_active = all_subs.iter().any(|s| s.id == id && s.is_active);
     all_subs.retain(|s| s.id != id);
     if all_subs.len() < before_len {
         // 删除前快照该订阅的节点 tag（raw 缓存仍在，可解析出 tag 列表）
@@ -1198,6 +1325,9 @@ pub async fn subscription_delete(id: String) -> ApiResponse<()> {
                 deleted_tags.len()
             );
         }
+        if was_active {
+            sync_config_after_subscription_pool_change(&app_handle, "subscription-deleted").await;
+        }
         log::info!("[subscription] 订阅 {} 已删除", id);
     }
     ApiResponse::ok(())
@@ -1205,7 +1335,7 @@ pub async fn subscription_delete(id: String) -> ApiResponse<()> {
 
 /// 批量删除所有订阅（清空订阅列表；同 subscription_delete 联动清理全部历史）
 #[tauri::command]
-pub async fn subscription_delete_all() -> ApiResponse<()> {
+pub async fn subscription_delete_all(app_handle: AppHandle) -> ApiResponse<()> {
     log::info!("[subscription] 删除所有订阅");
 
     // 删除前快照全部节点 tag（跨订阅含去重后缀的最终 tag）
@@ -1222,6 +1352,7 @@ pub async fn subscription_delete_all() -> ApiResponse<()> {
         if !all_tags.is_empty() {
             crate::core::stats_db::delete_history_by_tags(&all_tags);
         }
+        sync_config_after_subscription_pool_change(&app_handle, "subscriptions-cleared").await;
         return ApiResponse::ok(());
     }
 
@@ -1237,6 +1368,7 @@ pub async fn subscription_delete_all() -> ApiResponse<()> {
         );
     }
 
+    sync_config_after_subscription_pool_change(&app_handle, "subscriptions-cleared").await;
     log::info!("[subscription] 所有订阅已清空");
     ApiResponse::ok(())
 }
@@ -1359,6 +1491,7 @@ pub async fn subscription_refresh(
     }
 
     let updated = all_subs.iter().find(|s| s.id == id).cloned().unwrap_or(sub);
+    let _ = app_handle.emit("subscriptions-updated", &id);
     Ok(ApiResponse::ok(updated))
 }
 
@@ -1558,6 +1691,7 @@ pub async fn subscription_activate(
     }
 
     let updated = all_subs.iter().find(|s| s.id == id).cloned().unwrap_or(sub);
+    let _ = app_handle.emit("subscriptions-updated", &id);
     Ok(ApiResponse::ok(updated))
 }
 
@@ -1619,6 +1753,7 @@ pub async fn subscription_import_content(
         local_file_path: file_path.clone(),
         user_agent: None,
         auto_update_interval_hours: None,
+        auto_update_interval_minutes: None,
         last_updated: Some(chrono::Utc::now().timestamp_millis()),
         node_count: Some(outbounds.len() as u32),
         is_active: auto_aggregate,
@@ -1758,17 +1893,7 @@ pub async fn subscription_inspect(
     // 预览应尽量反映当前真正会生成配置的聚合节点，而不是孤立单订阅节点。
     let preview_outbounds = crate::commands::subscription::collect_active_outbounds()
         .unwrap_or_else(|_| filtered_outbounds.clone());
-    let unlock_state: std::collections::HashMap<String, serde_json::Value> =
-        crate::core::stats_db::get_latest_unlock_per_node()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|record| {
-                record
-                    .services
-                    .as_object()
-                    .map(|services| (record.node_tag, serde_json::Value::Object(services.clone())))
-            })
-            .collect();
+    let unlock_state = crate::core::config_builder::load_unlock_state_map();
     let config_dir = crate::get_config_dir();
     let geosite_path = config_dir.join("geosite-cn.srs");
     let geoip_path = config_dir.join("geoip-cn.srs");
@@ -1814,6 +1939,7 @@ pub async fn subscription_update_meta(
     url: Option<String>,
     user_agent: Option<String>,
     auto_update_interval_hours: Option<u32>,
+    auto_update_interval_minutes: Option<u32>,
     filter_rule: Option<SubscriptionFilterRule>,
     // 「自动整理地区分组」开关：None = 未携带不改；变更后触发节点池重建
     auto_group: Option<bool>,
@@ -1824,6 +1950,7 @@ pub async fn subscription_update_meta(
     let mut all_subs = load_subscriptions();
     let mut updated_sub = None;
     let mut auto_group_changed = false;
+    let mut filter_changed = false;
 
     if let Some(s) = all_subs.iter_mut().find(|s| s.id == id) {
         if let Some(n) = name {
@@ -1836,11 +1963,23 @@ pub async fn subscription_update_meta(
         if let Some(ua) = user_agent {
             s.user_agent = Some(ua);
         }
-        if let Some(hours) = auto_update_interval_hours {
-            s.auto_update_interval_hours = Some(hours);
+        if let Some((mins, compat_hours)) =
+            normalize_interval_fields(auto_update_interval_minutes, auto_update_interval_hours)
+        {
+            s.auto_update_interval_minutes = mins;
+            s.auto_update_interval_hours = compat_hours;
         }
-        if filter_rule.is_some() {
-            s.filter_rule = filter_rule;
+        if let Some(new_rule) = filter_rule {
+            if s.filter_rule.as_ref() != Some(&new_rule) {
+                filter_changed = true;
+                if let Some(raw) = load_raw_subscription(&s.id) {
+                    if let Ok((_, nodes)) = parse_subscription_content(&raw) {
+                        s.node_count =
+                            Some(apply_filter_rules(nodes, Some(&new_rule)).len() as u32);
+                    }
+                }
+            }
+            s.filter_rule = Some(new_rule);
         }
         if let Some(ag) = auto_group {
             if s.auto_group != ag {
@@ -1855,19 +1994,18 @@ pub async fn subscription_update_meta(
         if let Err(e) = save_subscriptions(&all_subs) {
             return ApiResponse::err(format!("保存订阅属性失败: {}", e), 500);
         }
-        // 地区分组开关变化 → 从节点池后台异步重建（并集语义，见 effective_auto_group）。
-        // 避免阻塞保存弹窗与前端交互（耗时 2~4s）。
-        if auto_group_changed {
+        // 地区分组开关或活跃订阅过滤/重命名规则变化 → 从节点池后台异步重建（含 custom-* 自定义组更新）
+        if auto_group_changed || (filter_changed && sub.is_active) {
             log::info!(
-                "[subscription] 订阅 {} 自动整理地区分组变更为 {}，从节点池异步重建",
+                "[subscription] 订阅 {} 配置属性变更（auto_group_changed={}, filter_changed={}），从节点池异步重建",
                 sub.name,
-                sub.auto_group
+                auto_group_changed,
+                filter_changed
             );
             let handle = app_handle.clone();
             tauri::async_runtime::spawn(async move {
-                if let Err(e) = rebuild_pool_config(&handle).await {
-                    log::warn!("[subscription] 属性变更后异步重建配置失败: {}", e);
-                }
+                sync_config_after_subscription_pool_change(&handle, "subscription-meta-updated")
+                    .await;
             });
         }
         ApiResponse::ok(sub)
@@ -1951,54 +2089,104 @@ pub fn apply_filter_rules(
 }
 
 /// 启动后台订阅自动静默更新调度器
-/// 同拍附带订阅到期/流量告警检查（去重持久化，不重复轰炸）
+/// 同拍附带订阅到期/流量告警检查（30 分钟节流，内部去重持久化不重复轰炸）
 pub fn start_auto_update_scheduler(app_handle: AppHandle) {
     tauri::async_runtime::spawn(async move {
         // 启动后 2 分钟做首次告警检查（避开启动高峰，给订阅加载留时间）
         tokio::time::sleep(tokio::time::Duration::from_secs(120)).await;
         crate::system::subscription_alert::check_subscription_alerts();
 
-        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(1800)); // 每 30 分钟轮询一次
-        let mut retry_backoff: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+        // 60 秒轮询节拍 + Skip 策略：既支持分钟级订阅更新周期（如 15/30 分钟），
+        // 也能在电脑睡眠恢复后 ≤ 60s 内补触发已到期更新，且不补发积压脉冲
+        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(AUTO_UPDATE_POLL_SECS));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let mut retry_backoff: std::collections::HashMap<String, (u32, i64)> =
+            std::collections::HashMap::new();
+        let mut last_alert_check_ms = chrono::Utc::now().timestamp_millis();
+
         loop {
             interval.tick().await;
             let subs = load_subscriptions();
             let now_ms = chrono::Utc::now().timestamp_millis();
 
             for sub in subs {
-                if let Some(hours) = sub.auto_update_interval_hours {
-                    if hours > 0 && sub.source_type == "remote" && sub.is_active {
-                        let interval_ms = (hours as i64) * 3600 * 1000;
-                        let last_up = sub.last_updated.unwrap_or(0);
-                        // 若上次自动更新失败，退避 2 小时，避免每 30 分钟轮询死磕不可达的内网/故障源刷屏
-                        if let Some(&next_retry_at) = retry_backoff.get(&sub.id) {
-                            if now_ms < next_retry_at {
-                                continue;
-                            }
+                let Some(interval_ms) = effective_auto_update_interval_ms(&sub) else {
+                    continue;
+                };
+                let is_remote = sub.source_type == "remote";
+                let is_local_modified =
+                    sub.source_type == "local_file" && is_local_file_modified_since(&sub);
+                if !is_remote && !is_local_modified {
+                    continue;
+                }
+
+                if let Some(&(_, next_retry_at)) = retry_backoff.get(&sub.id) {
+                    if now_ms < next_retry_at {
+                        continue;
+                    }
+                }
+
+                let last_up = sub.last_updated.unwrap_or(0);
+                // 若上次刷新收尾写盘发生在 tick 后数秒，加入 30s 容差避免每周期多顺延一拍
+                let due_threshold = interval_ms.saturating_sub(AUTO_UPDATE_DUE_TOLERANCE_MS);
+                if now_ms - last_up < due_threshold {
+                    continue;
+                }
+
+                let mins = interval_ms / 60_000;
+                log::info!(
+                    "[auto_updater] 订阅 {}（{}）到达静默更新周期 ({} 分钟)，开始后台更新...",
+                    sub.name,
+                    if sub.is_active { "活跃" } else { "备用" },
+                    mins
+                );
+                let app_clone = app_handle.clone();
+                let sub_id = sub.id.clone();
+                if let Some(sidecar_mgr) = app_handle.try_state::<Arc<SidecarManager>>() {
+                    match subscription_refresh(app_clone, sub_id.clone(), sidecar_mgr).await {
+                        Ok(resp) if resp.success => {
+                            retry_backoff.remove(&sub_id);
                         }
-                        if now_ms - last_up >= interval_ms {
-                            log::info!("[auto_updater] 订阅 {} 到达静默更新周期 ({} 小时)，开始后台更新...", sub.name, hours);
-                            let app_clone = app_handle.clone();
-                            let sub_id = sub.id.clone();
-                            if let Some(sidecar_mgr) = app_handle.try_state::<Arc<SidecarManager>>()
-                            {
-                                match subscription_refresh(app_clone, sub_id.clone(), sidecar_mgr).await {
-                                    Ok(_) => {
-                                        retry_backoff.remove(&sub_id);
-                                    }
-                                    Err(e) => {
-                                        log::warn!("[auto_updater] 订阅 {} 后台更新失败，将在 2 小时后重试: {}", sub.name, e);
-                                        retry_backoff.insert(sub_id, now_ms + 2 * 3600 * 1000);
-                                    }
-                                }
-                            }
+                        Ok(resp) => {
+                            let err_msg = resp.error.unwrap_or_else(|| "未知错误".to_string());
+                            let fails = retry_backoff
+                                .get(&sub_id)
+                                .map(|(c, _)| c.saturating_add(1))
+                                .unwrap_or(1);
+                            let wait_ms = next_retry_backoff_ms(fails);
+                            log::warn!(
+                                "[auto_updater] 订阅 {} 后台更新失败（第 {} 次），将在 {} 分钟后重试: {}",
+                                sub.name,
+                                fails,
+                                wait_ms / 60_000,
+                                err_msg
+                            );
+                            retry_backoff.insert(sub_id, (fails, now_ms + wait_ms));
+                        }
+                        Err(e) => {
+                            let fails = retry_backoff
+                                .get(&sub_id)
+                                .map(|(c, _)| c.saturating_add(1))
+                                .unwrap_or(1);
+                            let wait_ms = next_retry_backoff_ms(fails);
+                            log::warn!(
+                                "[auto_updater] 订阅 {} 后台更新异常（第 {} 次），将在 {} 分钟后重试: {}",
+                                sub.name,
+                                fails,
+                                wait_ms / 60_000,
+                                e
+                            );
+                            retry_backoff.insert(sub_id, (fails, now_ms + wait_ms));
                         }
                     }
                 }
             }
 
-            // 订阅到期/流量告警（内部去重，仅在跨过阈值时弹一次）
-            crate::system::subscription_alert::check_subscription_alerts();
+            if now_ms - last_alert_check_ms >= SUBSCRIPTION_ALERT_INTERVAL_MS {
+                last_alert_check_ms = now_ms;
+                crate::system::subscription_alert::check_subscription_alerts();
+            }
         }
     });
 }
@@ -2117,6 +2305,7 @@ mod tests {
             local_file_path: Some("relative_file.yaml".to_string()),
             user_agent: None,
             auto_update_interval_hours: None,
+            auto_update_interval_minutes: None,
             last_updated: None,
             node_count: None,
             is_active: false,
@@ -2133,5 +2322,50 @@ mod tests {
         sub.local_file_path = Some("/nonexistent/path/to/sub.yaml".to_string());
         let err2 = read_local_subscription_file(&sub).unwrap_err();
         assert!(err2.to_string().contains("不存在"));
+    }
+
+    #[test]
+    fn effective_interval_prefers_minutes_and_falls_back_to_legacy_hours() {
+        let mut sub = Subscription {
+            id: "test-sub".to_string(),
+            name: "测试".to_string(),
+            url: "https://example.com".to_string(),
+            format: "v2ray".to_string(),
+            source_type: "remote".to_string(),
+            local_file_path: None,
+            user_agent: None,
+            auto_update_interval_hours: Some(12),
+            auto_update_interval_minutes: None,
+            last_updated: None,
+            node_count: None,
+            is_active: true,
+            user_info: None,
+            filter_rule: None,
+            auto_group: true,
+        };
+
+        // 未填 minutes 时回退兼容 hours=12 -> 720 分钟
+        assert_eq!(effective_auto_update_interval_ms(&sub), Some(12 * 3600 * 1000));
+
+        // 填入分钟级 30 分钟后优先生效
+        sub.auto_update_interval_minutes = Some(30);
+        assert_eq!(effective_auto_update_interval_ms(&sub), Some(30 * 60 * 1000));
+
+        // 显式置 0 关闭优先于 legacy hours
+        sub.auto_update_interval_minutes = Some(0);
+        assert_eq!(effective_auto_update_interval_ms(&sub), None);
+
+        // 规范化（分钟优先、整小时同步 compat hours、非整小时置 hours=None）
+        assert_eq!(normalize_interval_fields(Some(0), None), Some((Some(0), Some(0))));
+        assert_eq!(normalize_interval_fields(Some(30), None), Some((Some(30), None)));
+        assert_eq!(normalize_interval_fields(Some(120), None), Some((Some(120), Some(2))));
+        assert_eq!(normalize_interval_fields(None, Some(6)), Some((Some(360), Some(6))));
+
+        // 失败退避阶梯递增至上限 2h
+        assert_eq!(next_retry_backoff_ms(1), 180_000);
+        assert_eq!(next_retry_backoff_ms(2), 600_000);
+        assert_eq!(next_retry_backoff_ms(3), 1_800_000);
+        assert_eq!(next_retry_backoff_ms(4), 3_600_000);
+        assert_eq!(next_retry_backoff_ms(8), 7_200_000);
     }
 }
