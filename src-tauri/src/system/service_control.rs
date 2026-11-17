@@ -459,17 +459,23 @@ pub async fn stop_direct_tun_task() -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+    // 在发出 SHUTDOWN_DAEMON 前先快照 PID 与服务宿主 PID：守护进程退出后会清理 PID 文件，
+    // 按已知 PID（并排除探测面/测速 test-core）才能精确判断主进程是否真正停稳。
+    let pre_sb_pid = read_core_pid_file("singbox.pid");
+    let pre_svc_pid = read_core_pid_file("svc.pid");
+    let protected_service_pid = crate::system::process::service_host_pid(win::SERVICE_NAME);
+
     if let Ok(resp) = crate::core::ipc_client::send_ipc_request("SHUTDOWN_DAEMON", None).await {
         if resp.success {
             log::info!("已通过 IPC 发送 SHUTDOWN_DAEMON，等待提权守护进程退出...");
-            for _ in 0..8 {
+            for _ in 0..15 {
                 tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-                let status = crate::system::process::check_processes_running(&[
-                    crate::system::process::PROCESS_NAME_DAEMON,
-                    crate::system::process::PROCESS_NAME_SINGBOX,
-                ]);
-                let daemon_alive = *status.get(crate::system::process::PROCESS_NAME_DAEMON).unwrap_or(&false);
-                let sb_alive = *status.get(crate::system::process::PROCESS_NAME_SINGBOX).unwrap_or(&false);
+                let (daemon_alive, sb_alive) =
+                    crate::system::process::check_direct_tun_processes_alive(
+                        pre_svc_pid,
+                        pre_sb_pid,
+                        protected_service_pid,
+                    );
                 if !daemon_alive && !sb_alive {
                     log::info!("IPC SHUTDOWN_DAEMON 优雅停止完成");
                     return Ok(());
@@ -491,19 +497,16 @@ pub async fn stop_direct_tun_task() -> Result<(), String> {
     // 等待计划任务退出信号生效（异步 sleep：本函数被 startup.rs 的 async 链路调用）
     tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
 
-    // 使用共用的模块函数高效检测残留进程
-    let running_status = crate::system::process::check_processes_running(&[
-        crate::system::process::PROCESS_NAME_DAEMON,
-        crate::system::process::PROCESS_NAME_SINGBOX,
-    ]);
-
-    let has_daemon = *running_status.get(crate::system::process::PROCESS_NAME_DAEMON).unwrap_or(&false);
-    let has_singbox = *running_status.get(crate::system::process::PROCESS_NAME_SINGBOX).unwrap_or(&false);
-
     // 提权计划任务模式（AuroDaemon run-task）把自身 PID 写入 svc.pid、被托管内核
     // 的 PID 写入 singbox.pid；服务模式不写这两个文件，因此它们唯一指向任务残留。
-    let daemon_pid = read_core_pid_file("singbox.pid");
-    let svc_pid = read_core_pid_file("svc.pid");
+    let daemon_pid = read_core_pid_file("singbox.pid").or(pre_sb_pid);
+    let svc_pid = read_core_pid_file("svc.pid").or(pre_svc_pid);
+
+    let (has_daemon, has_singbox) = crate::system::process::check_direct_tun_processes_alive(
+        svc_pid,
+        daemon_pid,
+        protected_service_pid,
+    );
 
     if has_daemon {
         log::info!("AuroDaemon 残留，按 PID 精确终止...");
@@ -550,15 +553,16 @@ pub async fn stop_direct_tun_task() -> Result<(), String> {
         log::info!("sing-box 残留，按 PID 精确终止...");
         let precise = daemon_pid
             .filter(|pid| {
-                crate::system::process::pid_matches_name(
-                    *pid,
-                    crate::system::process::PROCESS_NAME_SINGBOX,
-                )
+                !crate::core::test_core::is_live_managed_pid(*pid)
+                    && crate::system::process::pid_matches_name(
+                        *pid,
+                        crate::system::process::PROCESS_NAME_SINGBOX,
+                    )
             })
             .map(crate::system::process::force_kill_by_pid)
             .unwrap_or(false);
         if daemon_pid.is_some() && !precise {
-            log::warn!("singbox.pid 的 PID 已不属于 sing-box（陈旧或被复用），改按名排查");
+            log::warn!("singbox.pid 的 PID 已不属于 sing-box（陈旧或被复用），改按非测试内核排查");
         }
         if !precise {
             // 服务模式的内核同为 sing-box.exe，其 PID 只存在于服务侧，此处无法
@@ -569,15 +573,10 @@ pub async fn stop_direct_tun_task() -> Result<(), String> {
             if service_alive {
                 log::warn!("服务模式在跑，不按名强杀 sing-box（无法区分服务内核与任务残留）");
             } else {
-                let pids = crate::system::process::find_pids_by_name(&format!(
-                    "{}.exe",
-                    crate::system::process::PROCESS_NAME_SINGBOX
-                ));
+                // 仅排查主内核 sing-box 进程，绝不误杀本进程测试内核（config_test_*）
+                let pids = crate::system::process::find_main_singbox_pids();
                 if pids.is_empty() {
-                    crate::system::process::force_kill_process(&format!(
-                        "{}.exe",
-                        crate::system::process::PROCESS_NAME_SINGBOX
-                    ));
+                    log::info!("未发现非测试用 sing-box 残留，跳过强杀（保护测试内核）");
                 } else if !pids
                     .iter()
                     .all(|pid| crate::system::process::force_kill_by_pid(*pid))

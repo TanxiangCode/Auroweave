@@ -105,6 +105,88 @@ pub fn find_pids_by_name(exe_name: &str) -> Vec<u32> {
         .collect()
 }
 
+/// 判断某 sing-box 进程是否属于当前应用的探测面/测速/解锁测试内核
+///
+/// 提权守护进程在重启/停止主内核时绝不能把本进程自己拉起的 `config_test_*.json`
+/// 测试内核当作主内核误判仍在运行或误杀。
+#[cfg(target_os = "windows")]
+fn is_test_core_process(pid: u32, proc_: &sysinfo::Process) -> bool {
+    if crate::core::test_core::is_live_managed_pid(pid) {
+        return true;
+    }
+    proc_
+        .cmd()
+        .iter()
+        .any(|arg| arg.to_string_lossy().to_lowercase().contains("config_test_"))
+}
+
+/// 查找主内核 sing-box 进程的 PID（显式排除测试内核）
+#[cfg(target_os = "windows")]
+pub fn find_main_singbox_pids() -> Vec<u32> {
+    let keyword = PROCESS_NAME_SINGBOX.to_lowercase();
+    let mut sys = System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All);
+    sys.processes()
+        .iter()
+        .filter(|(pid, p)| {
+            let pid_u32 = pid.as_u32();
+            p.name().to_string_lossy().to_lowercase().contains(&keyword)
+                && !is_test_core_process(pid_u32, p)
+        })
+        .map(|(pid, _)| pid.as_u32())
+        .collect()
+}
+
+/// 精确检查计划任务提权模式下的 `AuroDaemon` 与主 `sing-box` 是否仍在运行
+///
+/// 返回 `(daemon_alive, main_singbox_alive)`：
+/// - 优先按调用前读取到的 `svc.pid` / `singbox.pid` 精确核对，避免把探测面测试内核
+///   （`config_test_*.json`）或 SCM 服务宿主误判为任务模式未退出；
+/// - 若无 PID 记录则按名排查时同样排除 SCM 服务宿主与测试内核。
+#[cfg(target_os = "windows")]
+pub fn check_direct_tun_processes_alive(
+    tracked_daemon_pid: Option<u32>,
+    tracked_sb_pid: Option<u32>,
+    protected_service_pid: Option<u32>,
+) -> (bool, bool) {
+    let mut sys = System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All);
+
+    let daemon_kw = PROCESS_NAME_DAEMON.to_lowercase();
+    let daemon_alive = match tracked_daemon_pid {
+        Some(pid) if Some(pid) != protected_service_pid => sys
+            .processes()
+            .iter()
+            .find(|(p, _)| p.as_u32() == pid)
+            .map(|(_, proc_)| proc_.name().to_string_lossy().to_lowercase().contains(&daemon_kw))
+            .unwrap_or(false),
+        _ => sys.processes().iter().any(|(pid, proc_)| {
+            Some(pid.as_u32()) != protected_service_pid
+                && proc_.name().to_string_lossy().to_lowercase().contains(&daemon_kw)
+        }),
+    };
+
+    let sb_kw = PROCESS_NAME_SINGBOX.to_lowercase();
+    let sb_alive = match tracked_sb_pid {
+        Some(pid) => sys
+            .processes()
+            .iter()
+            .find(|(p, _)| p.as_u32() == pid)
+            .map(|(_, proc_)| {
+                proc_.name().to_string_lossy().to_lowercase().contains(&sb_kw)
+                    && !is_test_core_process(pid, proc_)
+            })
+            .unwrap_or(false),
+        None => sys.processes().iter().any(|(pid, proc_)| {
+            let pid_u32 = pid.as_u32();
+            proc_.name().to_string_lossy().to_lowercase().contains(&sb_kw)
+                && !is_test_core_process(pid_u32, proc_)
+        }),
+    };
+
+    (daemon_alive, sb_alive)
+}
+
 /// 校验指定 PID 当前的镜像名是否包含关键词（不含 .exe 后缀，大小写不敏感）
 ///
 /// PID 文件天然滞后：计划任务被 `schtasks /end` 打断时守护进程没机会清理文件，

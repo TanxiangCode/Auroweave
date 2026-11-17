@@ -82,10 +82,11 @@ pub fn run() {
                 let _ = w.set_focus();
             });
         }))
-        // tauri-plugin-log：前端+后端统一写入同一日志文件
-        .plugin(
-            tauri_plugin_log::Builder::new()
-                // 输出到文件（追加模式）
+        // tauri-plugin-log：前端+后端统一写入同一日志文件（清除插件默认目标，防止双写 %LocalAppData% LogDir）
+        .plugin({
+            let builder = tauri_plugin_log::Builder::new()
+                .clear_targets()
+                // 输出到统一数据根目录 logs/auroweave.log（追加模式）
                 .target(tauri_plugin_log::Target::new(
                     tauri_plugin_log::TargetKind::Folder {
                         path: log_dir.clone(),
@@ -95,7 +96,13 @@ pub fn run() {
                 // 同时输出到 Webview DevTools 控制台
                 .target(tauri_plugin_log::Target::new(
                     tauri_plugin_log::TargetKind::Webview
-                ))
+                ));
+            #[cfg(debug_assertions)]
+            let builder = builder.target(tauri_plugin_log::Target::new(
+                tauri_plugin_log::TargetKind::Stdout
+            ));
+            builder
+        }
                 // 日志级别：默认 Trace
                 .level(log::LevelFilter::Trace)
                 // Tauri 内部框架仅记录 Warn 以上，减少噪音
