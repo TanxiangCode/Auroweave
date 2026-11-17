@@ -63,6 +63,9 @@ export function useSpeedtest() {
     }
     toast.info("正在并发测试延迟...");
     await speedtestStore.testLatency(activeGroupTag.value, tags);
+    await proxyStore
+      .refreshAfterAction({ groupTag: activeGroupTag.value })
+      .catch(() => {});
     const success = Object.values(speedtestStore.latencyMap).filter((v) => v > 0).length;
     toast.success("延迟测试完成", `有效响应: ${success} / 总计: ${tags.length}`);
   }
@@ -70,11 +73,17 @@ export function useSpeedtest() {
   async function handleSingleLatency(nodeTag: string) {
     if (!activeGroupTag.value) return;
     await speedtestStore.testLatency(activeGroupTag.value, [nodeTag]);
+    await proxyStore
+      .refreshAfterAction({ groupTag: activeGroupTag.value })
+      .catch(() => {});
   }
 
   async function handleSingleSpeed(nodeTag: string) {
     toast.info("开始节点吞吐量测试", `正在测试: ${nodeTag}`);
     const res = await speedtestStore.testSingleThroughput(nodeTag);
+    await proxyStore
+      .refreshAfterAction({ groupTag: activeGroupTag.value || undefined })
+      .catch(() => {});
     if (res.success && res.data) {
       if (res.data.download_bps > 0) {
         const mbps = (res.data.download_bps / (1024 * 1024)).toFixed(1);

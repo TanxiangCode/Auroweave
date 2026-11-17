@@ -212,8 +212,10 @@ export const useProxyStore = defineStore("proxy", () => {
   }
 
   // ---- 计算属性 ----
-  const activeGroup = computed(() =>
-    groups.value.find((g) => g.type === "selector")
+  const activeGroup = computed(
+    () =>
+      groups.value.find((g) => g.tag === "proxy") ??
+      groups.value.find((g) => g.type === "selector")
   );
 
   /** 递归解析当前链路末端的叶子节点 tag 与分组路径（公共解析函数，避免重复遍历） */
@@ -318,39 +320,69 @@ export const useProxyStore = defineStore("proxy", () => {
     }
   }
 
-  async function fetchGroups(): Promise<boolean> {
+  /** 策略组统一排序：proxy / auto / balance 置顶，其余按本地化名称排序 */
+  function sortProxyGroups(list: ProxyGroup[]): ProxyGroup[] {
+    const topTags = ["proxy", "auto", "balance"];
+    return [...list].sort((a, b) => {
+      const indexA = topTags.indexOf(a.tag);
+      const indexB = topTags.indexOf(b.tag);
+      if (indexA !== -1 && indexB !== -1) return indexA - indexB;
+      if (indexA !== -1) return -1;
+      if (indexB !== -1) return 1;
+      return a.tag.localeCompare(b.tag, "zh-CN");
+    });
+  }
+
+  /** 构建分组结构签名（包含分组 tag 与成员清单，防止仅成员增删时不触发刷新） */
+  function groupStructureSignature(list: ProxyGroup[]): string {
+    return list.map((g) => `${g.tag}:${g.proxies.join(",")}`).join("|");
+  }
+
+  async function fetchGroups(
+    options: { forceRefreshNodes?: boolean } = {}
+  ): Promise<boolean> {
     // mode 同步与分组拉取并行：串行时进入代理页要等两次 HTTP 往返
     // （/configs + /proxies）叠加完成才进入 loading，加剧路由切换卡顿
     const modeSync = syncProxyMode();
     loading.value = true;
     error.value = null;
     try {
+      const prevProxiesMap = new Map(
+        groups.value.map((g) => [g.tag, g.proxies.join("\0")])
+      );
       const res = await getProxyGroups();
       if (res.success && res.data) {
-        // 置顶排序逻辑：将 proxy、auto、balance 置顶，其他按字母表排序
-        const topTags = ["proxy", "auto", "balance"];
-        const sorted = [...res.data].sort((a, b) => {
-          const indexA = topTags.indexOf(a.tag);
-          const indexB = topTags.indexOf(b.tag);
-          if (indexA !== -1 && indexB !== -1) {
-            return indexA - indexB;
-          }
-          if (indexA !== -1) return -1;
-          if (indexB !== -1) return 1;
-          return a.tag.localeCompare(b.tag, "zh-CN");
-        });
+        const sorted = sortProxyGroups(res.data);
         groups.value = sorted;
 
         // 清除过期的 nodeMap 缓存（订阅切换后节点会变化）
-        const currentTags = new Set(sorted.map(g => g.tag));
+        const currentTags = new Set(sorted.map((g) => g.tag));
         for (const tag of nodeMap.value.keys()) {
           if (!currentTags.has(tag)) {
             nodeMap.value.delete(tag);
           }
         }
 
+        // 若已缓存分组的成员集合变化，或显式要求强制同步，重拉对应分组与主组节点池（custom:* 依赖 proxy）
+        const groupMap = new Map(sorted.map((g) => [g.tag, g]));
+        const tagsToRefresh = new Set<string>();
+        for (const tag of nodeMap.value.keys()) {
+          const nextSig = groupMap.get(tag)?.proxies.join("\0");
+          if (options.forceRefreshNodes || prevProxiesMap.get(tag) !== nextSig) {
+            tagsToRefresh.add(tag);
+          }
+        }
+        if (options.forceRefreshNodes && currentTags.has("proxy")) {
+          tagsToRefresh.add("proxy");
+        }
+        if (tagsToRefresh.size > 0) {
+          await Promise.allSettled([...tagsToRefresh].map((tag) => fetchGroupNodes(tag)));
+        }
+
         // 默认将初始活跃分组载入最近列表作为兜底展示
-        const primary = sorted.find((g) => g.type === "selector");
+        const primary =
+          sorted.find((g) => g.tag === "proxy") ??
+          sorted.find((g) => g.type === "selector");
         if (primary && Object.keys(groupUsage.value).length === 0) {
           groupUsage.value[primary.tag] = 2; // 兜底：主策略组初始有 2 次，算作常用
           localStorage.setItem("auroweave_group_usage", JSON.stringify(groupUsage.value));
@@ -398,39 +430,62 @@ export const useProxyStore = defineStore("proxy", () => {
     }
   }
 
-  /** 静默刷新分组列表（不触发 loading，用于定期更新 URLTest 组的 now 字段） */
-  async function refreshGroups(): Promise<boolean> {
+  /** 静默刷新分组列表（不触发 loading，支持检测成员变化并按需重拉节点） */
+  async function refreshGroups(
+    options: { forceRefetchCached?: boolean } = {}
+  ): Promise<boolean> {
     try {
+      const prevProxiesMap = new Map(
+        groups.value.map((g) => [g.tag, g.proxies.join("\0")])
+      );
       const res = await getProxyGroups();
       if (!res.success || !res.data) {
         console.warn("静默刷新分组失败:", res.error);
         return false;
       }
-      const topTags = ["proxy", "auto", "balance"];
-      const sorted = [...res.data].sort((a, b) => {
-        const indexA = topTags.indexOf(a.tag);
-        const indexB = topTags.indexOf(b.tag);
-        if (indexA !== -1 && indexB !== -1) return indexA - indexB;
-        if (indexA !== -1) return -1;
-        if (indexB !== -1) return 1;
-        return a.tag.localeCompare(b.tag, "zh-CN");
-      });
+      const sorted = sortProxyGroups(res.data);
 
-      // 仅当分组结构或 now 字段变化时才整体换血——旧实现每 15s 无条件替换
-      // groups 数组，所有分组对象换新身份，侧栏/分组 computed 全量重算，
-      // customGroups 的 RegExp 匹配也随之空跑（300 节点 × N 规则的 CPU 尖峰）。
-      const oldTags = groups.value.map(g => g.tag).join(",");
-      const newTags = sorted.map(g => g.tag).join(",");
-      const structureChanged = oldTags !== newTags;
-      const nowSignature = (arr: typeof sorted) => arr.map(g => `${g.tag}:${g.now ?? ""}`).join("|");
+      // 仅当分组结构（含成员列表）或 now 字段变化时才整体替换 groups 引用
+      const structureChanged =
+        groupStructureSignature(sorted) !== groupStructureSignature(groups.value);
+      const nowSignature = (arr: typeof sorted) => arr.map((g) => `${g.tag}:${g.now ?? ""}`).join("|");
       const nowChanged = nowSignature(sorted) !== nowSignature(groups.value);
 
       if (structureChanged || nowChanged) {
         groups.value = sorted;
       }
 
-      // 同步更新 nodeMap 中的 is_active 状态（基于最新的 now 字段）
+      // 分组结构变化时清除已下线的 nodeMap 缓存
+      if (structureChanged) {
+        const currentTags = new Set(sorted.map((g) => g.tag));
+        for (const tag of nodeMap.value.keys()) {
+          if (!currentTags.has(tag)) {
+            nodeMap.value.delete(tag);
+          }
+        }
+      }
+
+      // 对成员发生变化的已缓存组（或强制刷新）重拉完整节点列表，避免 custom-* / proxy 节点池滞后
+      const tagsToRefetch = new Set<string>();
       for (const group of sorted) {
+        const hasCached = nodeMap.value.has(group.tag);
+        const membersChanged =
+          prevProxiesMap.get(group.tag) !== group.proxies.join("\0");
+        if (hasCached && (options.forceRefetchCached || membersChanged)) {
+          tagsToRefetch.add(group.tag);
+        }
+      }
+      if (
+        (structureChanged || options.forceRefetchCached) &&
+        sorted.some((g) => g.tag === "proxy") &&
+        options.forceRefetchCached
+      ) {
+        tagsToRefetch.add("proxy");
+      }
+
+      // 同步更新无需整组重拉的 nodeMap 中 is_active 状态（基于最新的 now 字段）
+      for (const group of sorted) {
+        if (tagsToRefetch.has(group.tag)) continue;
         const nodes = nodeMap.value.get(group.tag);
         if (nodes && group.now) {
           const updated = nodes.map((n) => ({
@@ -445,14 +500,8 @@ export const useProxyStore = defineStore("proxy", () => {
         }
       }
 
-      // 分组结构变化时清除过期的 nodeMap 缓存
-      if (structureChanged) {
-        const currentTags = new Set(sorted.map(g => g.tag));
-        for (const tag of nodeMap.value.keys()) {
-          if (!currentTags.has(tag)) {
-            nodeMap.value.delete(tag);
-          }
-        }
+      if (tagsToRefetch.size > 0) {
+        await Promise.allSettled([...tagsToRefetch].map((tag) => fetchGroupNodes(tag)));
       }
       return true;
     } catch (e) {
@@ -461,6 +510,52 @@ export const useProxyStore = defineStore("proxy", () => {
       console.warn("静默刷新分组异常:", e);
       return false;
     }
+  }
+
+  /** 操作完成或手动刷新时，联动更新规则、解锁映射与分组节点缓存 */
+  async function refreshAfterAction(
+    options: { refetchNodes?: boolean; refreshUnlock?: boolean; groupTag?: string } = {}
+  ): Promise<void> {
+    loadCustomGroupRules();
+    if (options.refreshUnlock) {
+      const unlockStore = useUnlockStore();
+      await unlockStore.refreshResults?.().catch(() => {});
+    }
+    if (options.refetchNodes) {
+      await fetchGroups({ forceRefreshNodes: true });
+    } else {
+      await refreshGroups({ forceRefetchCached: true });
+    }
+    if (
+      options.groupTag &&
+      !options.groupTag.startsWith("custom:") &&
+      !nodeMap.value.has(options.groupTag)
+    ) {
+      await fetchGroupNodes(options.groupTag);
+    }
+  }
+
+  let unlistenGroupsUpdated: (() => void) | null = null;
+  let eventListenerInitPromise: Promise<void> | null = null;
+
+  /** 注册后端策略组变更事件监听（幂等；非 Tauri 预览/单测环境下静默跳过） */
+  async function initEventListeners(): Promise<void> {
+    if (unlistenGroupsUpdated) return;
+    if (eventListenerInitPromise) return eventListenerInitPromise;
+    eventListenerInitPromise = (async () => {
+      try {
+        const { listen } = await import("@tauri-apps/api/event");
+        unlistenGroupsUpdated = await listen<string>("proxy-groups-updated", async () => {
+          await settingsStore.fetchSettings?.().catch(() => {});
+          await refreshAfterAction({ refetchNodes: true, refreshUnlock: true });
+        });
+      } catch {
+        // 浏览器预览或 Vitest 环境中无 Tauri runtime，忽略
+      }
+    })().finally(() => {
+      eventListenerInitPromise = null;
+    });
+    return eventListenerInitPromise;
   }
 
   /**
@@ -597,6 +692,8 @@ export const useProxyStore = defineStore("proxy", () => {
     fetchGroups,
     fetchGroupNodes,
     refreshGroups,
+    refreshAfterAction,
+    initEventListeners,
     clearCache,
     selectNode,
     changeProxyMode,

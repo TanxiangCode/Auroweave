@@ -160,7 +160,7 @@ function openGroupEdit(groupTag: string) {
   editingGroupConfig.value = {
     interval: (group as any).interval || "3m",
     tolerance: (group as any).tolerance || 50,
-    url: (group as any).url || "http://www.gstatic.com/generate_204",
+    url: (group as any).url || "https://www.gstatic.com/generate_204",
   };
   showGroupEditModal.value = true;
 }
@@ -284,7 +284,17 @@ let groupRefreshTimer: ReturnType<typeof setInterval> | null = null;
 
 onMounted(() => {
   proxyStore.loadCustomGroupRules();
+  void proxyStore.initEventListeners();
 });
+
+/** 手动刷新分组、节点池及解锁结果，保持自定义组与真实组最新同步 */
+async function handleManualRefresh() {
+  await proxyStore.refreshAfterAction({
+    groupTag: selectedGroupTag.value || undefined,
+    refreshUnlock: true,
+    refetchNodes: true,
+  });
+}
 
 // KeepAlive 激活时：重新拉取分组与节点数据
 // 解决订阅刷新后 nodeMap 被清空但 ProxiesView 未重新挂载导致节点不显示的问题
@@ -382,7 +392,7 @@ onDeactivated(() => {
           @show-batch-modal="showConfirmModal = true"
           @show-unlock-modal="showUnlockModal = true"
           @locate-active="handleLocateActive"
-          @refresh="proxyStore.fetchGroups"
+          @refresh="handleManualRefresh"
         />
 
         <!-- 节点列表 -->
@@ -402,7 +412,7 @@ onDeactivated(() => {
           @test-speed="handleSingleSpeed"
           @check-unlock="handleSingleUnlockCheck"
           @toggle-pin="togglePinned"
-          @refresh-groups="proxyStore.fetchGroups"
+          @refresh-groups="handleManualRefresh"
         />
       </main>
     </div>
@@ -412,7 +422,7 @@ onDeactivated(() => {
       <SvgIcon name="proxies" :size="48" class="empty-icon" />
       <p>未检测到运行中的代理节点组。</p>
       <p class="sub-tip">请确保 Sing-box 后台核心已成功启动且配置导入正确。</p>
-      <button class="btn-retry" @click="proxyStore.fetchGroups">
+      <button class="btn-retry" @click="handleManualRefresh">
         <SvgIcon name="refresh" :size="12" class="icon-gap" />
         重试刷新
       </button>

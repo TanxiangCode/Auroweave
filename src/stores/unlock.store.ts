@@ -85,18 +85,30 @@ export const useUnlockStore = defineStore("unlock", () => {
     activeBatchTags = [];
   }
 
+  /** 刷新最新持久化解锁结果（订阅切换、批量收尾或策略组重载后调用） */
+  async function refreshResults(): Promise<void> {
+    const res = await getLatestUnlockResults();
+    if (res.success && res.data) {
+      const map: Record<string, UnlockCheckResult> = {};
+      for (const rec of res.data) {
+        map[rec.node_tag] = rec;
+      }
+      unlockMap.value = map;
+    }
+  }
+
+  /** 解锁结果变化后通知 proxyStore 同步刷新策略组与已缓存节点列表（延迟导入避免循环依赖） */
+  function notifyProxyStoreRefresh(): void {
+    void import("@/stores/proxy.store")
+      .then(({ useProxyStore }) => useProxyStore().refreshGroups({ forceRefetchCached: true }))
+      .catch(() => {});
+  }
+
   /** 初始化：回填历史最近结果 + 注册进度监听（幂等） */
   async function init() {
     if (initPromise) return initPromise;
     initPromise = (async () => {
-      const res = await getLatestUnlockResults();
-      if (res.success && res.data) {
-        const map: Record<string, UnlockCheckResult> = {};
-        for (const rec of res.data) {
-          map[rec.node_tag] = rec;
-        }
-        unlockMap.value = map;
-      }
+      await refreshResults();
 
       if (!unlistenProgress) {
         unlistenProgress = await listenUnlockCheckProgress((payload) => {
@@ -110,6 +122,7 @@ export const useUnlockStore = defineStore("unlock", () => {
             batchCancelled.value = false;
             batchProgress.value = null;
             clearBatchCheckingNodes();
+            void refreshResults().then(() => notifyProxyStoreRefresh()).catch(() => {});
             return;
           }
 
@@ -150,6 +163,7 @@ export const useUnlockStore = defineStore("unlock", () => {
           ...unlockMap.value,
           [nodeTag]: res.data,
         };
+        notifyProxyStoreRefresh();
       }
       return res;
     } finally {
@@ -223,6 +237,7 @@ export const useUnlockStore = defineStore("unlock", () => {
     batchProgress,
     batchCancelled,
     init,
+    refreshResults,
     checkSingle,
     startBatchCheck,
     cancelBatch,

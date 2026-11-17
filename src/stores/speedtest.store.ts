@@ -29,6 +29,13 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
   // 吞吐量测速结果映射 nodeTag -> ThroughputResult
   const throughputMap = ref<Record<string, ThroughputResult>>({});
 
+  /** 测延迟或测速结束后通知 proxyStore 同步刷新策略组与已缓存节点列表 */
+  function notifyProxyStoreRefresh(): void {
+    void import("@/stores/proxy.store")
+      .then(({ useProxyStore }) => useProxyStore().refreshGroups({ forceRefetchCached: true }))
+      .catch(() => {});
+  }
+
   /** 切换订阅后清空测速缓存：节点池已换，旧订阅的延迟/吞吐对新池无意义
    *  （组 tag 如 auto/proxy 跨订阅同名，残留会显示成「上个订阅的速度」） */
   function clearResults() {
@@ -133,6 +140,7 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
             batchProgress.value = null;
             clearBatchTestingNodes();
             void syncThroughputResults();
+            notifyProxyStoreRefresh();
             return;
           }
 
@@ -166,6 +174,7 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
           if (isTerminal) {
             latencyBatchProgress.value = null;
             latencyBatchCancelled.value = false;
+            notifyProxyStoreRefresh();
             return;
           }
 
@@ -304,6 +313,7 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
           ...throughputMap.value,
           [nodeTag]: res.data,
         };
+        notifyProxyStoreRefresh();
       }
       return res;
     } finally {

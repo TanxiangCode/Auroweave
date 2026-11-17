@@ -130,7 +130,9 @@ export function useProxyGroups() {
    */
   const routingGroupTags = computed<Set<string>>(() => {
     const tags = new Set<string>();
-    const primary = groups.value.find((g) => g.type === "selector");
+    const primary =
+      groups.value.find((g) => g.tag === "proxy") ??
+      groups.value.find((g) => g.type === "selector");
     if (!primary) return tags;
 
     tags.add(primary.tag);
@@ -147,9 +149,9 @@ export function useProxyGroups() {
     return tags;
   });
 
-  /** 当前分组的原始节点列表（未经搜索/排序；自定义分组走本地匹配结果） */
+  /** 当前分组的原始节点列表（virtual custom: 走 proxy 池本地匹配；真实 custom-* 优先走内核节点列表） */
   const rawNodes = computed<ProxyNode[]>(() => {
-    if (isCustomGroup.value) {
+    if (selectedGroupTag.value.startsWith(CUSTOM_GROUP_PREFIX)) {
       const group = customGroups.value.find(
         (g) => g.tag === selectedGroupTag.value
       );
@@ -157,6 +159,18 @@ export function useProxyGroups() {
       const pool = proxyStore.nodeMap.get("proxy") ?? [];
       const tags = new Set(group.proxies);
       return pool.filter((n) => tags.has(n.tag));
+    }
+    if (selectedGroupTag.value.startsWith("custom-")) {
+      const cached = proxyStore.nodeMap.get(selectedGroupTag.value);
+      if (cached) return cached;
+      // 兜底投影：真实组节点未拉取完成前，暂按 proxy 池与 group.now 合成活跃态
+      const group = groups.value.find((g) => g.tag === selectedGroupTag.value);
+      if (!group) return [];
+      const pool = proxyStore.nodeMap.get("proxy") ?? [];
+      const tags = new Set(group.proxies);
+      return pool
+        .filter((n) => tags.has(n.tag))
+        .map((n) => ({ ...n, is_active: n.tag === group.now }));
     }
     const nodes = proxyStore.nodeMap.get(selectedGroupTag.value);
     return nodes ?? [];
@@ -191,19 +205,27 @@ export function useProxyGroups() {
       } else {
         selectedGroupTag.value = groups.value[0].tag;
       }
-      if (!isCustomGroup.value) {
+      if (!selectedGroupTag.value.startsWith(CUSTOM_GROUP_PREFIX)) {
         await proxyStore.fetchGroupNodes(selectedGroupTag.value);
       }
     }
   }
 
-  /** 切换分组（带竞态保护：快速连点时仅最后一次切换生效；虚拟分组不发内核请求） */
+  /** 切换分组（带竞态保护：快速连点时仅最后一次切换生效；virtual custom: 确保 proxy 池已加载） */
   async function handleGroupSelect(groupTag: string) {
     const prevTag = selectedGroupTag.value;
     selectedGroupTag.value = groupTag;
-    if (isCustomGroup.value) return; // 本地匹配，无需拉取
     const token = ++selectionToken;
-    // fetchGroupNodes 内部已兜底（返回布尔，不抛异常）
+    if (groupTag.startsWith(CUSTOM_GROUP_PREFIX)) {
+      if (!proxyStore.nodeMap.get("proxy")) {
+        await proxyStore.fetchGroupNodes("proxy");
+      }
+      if (token === selectionToken && selectedGroupTag.value === groupTag) {
+        proxyStore.recordGroupUsage(groupTag);
+      }
+      return;
+    }
+    // 真实分组（含 custom-*）：拉取最新节点列表（fetchGroupNodes 内部已兜底不抛异常）
     const ok = await proxyStore.fetchGroupNodes(groupTag);
     if (token === selectionToken && selectedGroupTag.value === groupTag) {
       if (ok) {

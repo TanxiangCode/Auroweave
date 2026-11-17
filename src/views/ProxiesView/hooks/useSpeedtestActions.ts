@@ -63,6 +63,13 @@ export function useSpeedtestActions(options: UseSpeedtestActionsOptions) {
     }
   }
 
+  /** 测延迟 / 测速后统一刷新分组及节点缓存，保持自定义分组与排序筛选状态同步 */
+  async function refreshGroupsAndCurrentNodes() {
+    await proxyStore
+      .refreshAfterAction({ groupTag: selectedGroupTag.value || undefined })
+      .catch(() => {});
+  }
+
   /** 批量延迟测试 */
   async function handleRunLatency() {
     if (!selectedGroupTag.value) return;
@@ -85,11 +92,7 @@ export function useSpeedtestActions(options: UseSpeedtestActionsOptions) {
       return;
     }
 
-    // 刷新真实策略组状态；虚拟 custom:* 不存在于内核，无需发无效 IPC。
-    await proxyStore.refreshGroups().catch(() => {});
-    if (!selectedGroupTag.value.startsWith("custom:")) {
-      await proxyStore.fetchGroupNodes(selectedGroupTag.value);
-    }
+    await refreshGroupsAndCurrentNodes();
 
     const success = tags.filter(
       (tag) => (speedtestStore.latencyMap[tag] ?? 0) > 0
@@ -106,7 +109,7 @@ export function useSpeedtestActions(options: UseSpeedtestActionsOptions) {
       toast.error("延迟测试失败", e instanceof Error ? e.message : String(e));
       return;
     }
-    await proxyStore.refreshGroups().catch(() => {});
+    await refreshGroupsAndCurrentNodes();
   }
 
   /** 单节点吞吐量测试 */
@@ -119,6 +122,7 @@ export function useSpeedtestActions(options: UseSpeedtestActionsOptions) {
       toast.error("测速失败", e instanceof Error ? e.message : String(e));
       return;
     }
+    await refreshGroupsAndCurrentNodes();
     if (res.success && res.data) {
       if (res.data.download_bps > 0) {
         const mbps = bytesToMB(res.data.download_bps);
