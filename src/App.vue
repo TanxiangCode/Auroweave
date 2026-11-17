@@ -6,6 +6,8 @@
 import { onMounted, ref, computed } from "vue";
 import { useSettingsStore } from "@/stores/settings.store";
 import { useCoreUpdateStore } from "@/stores/coreUpdate.store";
+import { useProxyStore } from "@/stores/proxy.store";
+import { useSubscriptionStore } from "@/stores/subscription.store";
 import { RouterView, useRoute, useRouter } from "vue-router";
 import ControlCapsule from "@/components/chrome/ControlCapsule.vue";
 import TrafficLights from "@/components/chrome/TrafficLights.vue";
@@ -19,6 +21,8 @@ import { useConfirm } from "@/composables/useConfirm";
 
 const settingsStore = useSettingsStore();
 const coreUpdateStore = useCoreUpdateStore();
+const proxyStore = useProxyStore();
+const subscriptionStore = useSubscriptionStore();
 const route = useRoute();
 const router = useRouter();
 const isMac = ref(false);
@@ -67,6 +71,8 @@ onMounted(async () => {
   // 同时回查后端进度，覆盖"升级中整页重载"的场景。
   void coreUpdateStore.init();
   await settingsStore.fetchSettings();
+  void proxyStore.initEventListeners();
+  void subscriptionStore.initEventListeners();
 
   try {
     const { getCurrentWindow, LogicalSize } = await import("@tauri-apps/api/window");

@@ -15,7 +15,7 @@ import { storeToRefs } from "pinia";
 import { useSubscriptionStore } from "@/stores/subscription.store";
 import { useToast } from "@/composables/useToast";
 import { useConfirm } from "@/composables/useConfirm";
-import { formatBytes } from "@/utils/format";
+import { formatBytes, resolveAutoUpdateMinutes, formatAutoUpdateLabel } from "@/utils/format";
 import BaseIcon from "@/components/common/BaseIcon.vue";
 import SubscriptionImportModal from "./components/SubscriptionImportModal.vue";
 import SubscriptionEditModal from "./components/SubscriptionEditModal.vue";
@@ -85,6 +85,12 @@ function formatTime(ts?: number | null): string {
   const diffHours = Math.floor(diffMin / 60);
   if (diffHours < 24) return `${diffHours} 小时前`;
   return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+/** 格式化自动更新周期文案 */
+function getAutoUpdateText(sub: Subscription): string {
+  if (sub.source_type === "clipboard") return "剪贴板静态导入";
+  return formatAutoUpdateLabel(resolveAutoUpdateMinutes(sub));
 }
 
 /** 计算流量百分比 */
@@ -363,13 +369,17 @@ async function handleDelete(sub: Subscription) {
               <BaseIcon name="Clock" :size="13" />
               <span>{{ formatTime(sub.last_updated) }}</span>
             </div>
+            <div class="meta-item">
+              <BaseIcon name="RefreshCw" :size="12" />
+              <span>{{ getAutoUpdateText(sub) }}</span>
+            </div>
           </div>
 
           <!-- 卡片底部操作栏 -->
           <div class="card-footer">
             <div class="meta-brief" v-if="sub.user_info">
               <BaseIcon name="Radio" :size="12" />
-              <span>{{ sub.node_count || 0 }} 节点 · {{ formatTime(sub.last_updated) }}</span>
+              <span>{{ sub.node_count || 0 }} 节点 · {{ formatTime(sub.last_updated) }} · {{ getAutoUpdateText(sub) }}</span>
             </div>
             <div class="sub-url-hint" v-else :title="sub.url">
               {{ sub.url }}

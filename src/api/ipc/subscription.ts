@@ -126,6 +126,7 @@ export async function updateSubscriptionMeta(
     url?: string;
     userAgent?: string;
     autoUpdateIntervalHours?: number;
+    autoUpdateIntervalMinutes?: number;
     filterRule?: import("@/types").SubscriptionFilterRule;
     /** 「自动整理地区分组」开关；变更后后端自动从节点池重建 */
     autoGroup?: boolean;
@@ -139,6 +140,7 @@ export async function updateSubscriptionMeta(
       url: meta.url,
       userAgent: meta.userAgent,
       autoUpdateIntervalHours: meta.autoUpdateIntervalHours,
+      autoUpdateIntervalMinutes: meta.autoUpdateIntervalMinutes,
       filterRule: meta.filterRule,
       autoGroup: meta.autoGroup,
     }

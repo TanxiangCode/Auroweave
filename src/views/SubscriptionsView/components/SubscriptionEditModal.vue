@@ -12,6 +12,12 @@ import BaseIcon from "@/components/common/BaseIcon.vue";
 import { useSubscriptionStore } from "@/stores/subscription.store";
 import { useToast } from "@/composables/useToast";
 import { getSingboxVersion } from "@/api/ipc/proxy";
+import {
+  MIN_AUTO_UPDATE_MINUTES,
+  MAX_AUTO_UPDATE_MINUTES,
+  resolveAutoUpdateMinutes,
+  formatAutoUpdateLabel,
+} from "@/utils/format";
 import type { Subscription } from "@/types";
 
 const props = defineProps<{
@@ -46,9 +52,36 @@ onMounted(async () => {
 const editName = ref("");
 const editUrl = ref("");
 const editUa = ref("");
-const autoUpdateHours = ref<number>(12);
+const autoUpdateMinutes = ref<number>(720);
+const isCustomInterval = ref(false);
+const customIntervalValue = ref<number>(30);
+const customIntervalUnit = ref<"minutes" | "hours">("minutes");
 // 「自动整理地区分组」：本订阅是否参与地区组生成（重建取活跃订阅并集）
 const editAutoGroup = ref(true);
+
+const intervalPresets = [
+  { label: "关闭", minutes: 0 },
+  { label: "30 分钟", minutes: 30 },
+  { label: "1 小时", minutes: 60 },
+  { label: "2 小时", minutes: 120 },
+  { label: "6 小时", minutes: 360 },
+  { label: "12 小时", minutes: 720 },
+  { label: "24 小时", minutes: 1440 },
+] as const;
+
+const customPreviewMinutes = computed(() => {
+  const num = Number(customIntervalValue.value);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return customIntervalUnit.value === "hours" ? Math.round(num * 60) : Math.round(num);
+});
+
+const intervalPreviewLabel = computed(() => {
+  const mins = isCustomInterval.value ? customPreviewMinutes.value : autoUpdateMinutes.value;
+  if (isCustomInterval.value && (mins < MIN_AUTO_UPDATE_MINUTES || mins > MAX_AUTO_UPDATE_MINUTES)) {
+    return `需在 ${MIN_AUTO_UPDATE_MINUTES} 分钟 ~ 7 天（168 小时）之间`;
+  }
+  return formatAutoUpdateLabel(mins);
+});
 
 // 过滤规则
 const excludePattern = ref("");
@@ -74,7 +107,22 @@ watch(
       editName.value = sub.name;
       editUrl.value = sub.url;
       editUa.value = sub.user_agent || DEFAULT_UA;
-      autoUpdateHours.value = sub.auto_update_interval_hours ?? 12;
+      const resolvedMins = resolveAutoUpdateMinutes(sub);
+      autoUpdateMinutes.value = resolvedMins;
+      const isPreset = intervalPresets.some((p) => p.minutes === resolvedMins);
+      isCustomInterval.value = !isPreset;
+      if (!isPreset && resolvedMins > 0) {
+        if (resolvedMins % 60 === 0) {
+          customIntervalUnit.value = "hours";
+          customIntervalValue.value = resolvedMins / 60;
+        } else {
+          customIntervalUnit.value = "minutes";
+          customIntervalValue.value = resolvedMins;
+        }
+      } else {
+        customIntervalUnit.value = "minutes";
+        customIntervalValue.value = 30;
+      }
 
       excludePattern.value = sub.filter_rule?.exclude_pattern || "";
       includePattern.value = sub.filter_rule?.include_pattern || "";
@@ -95,11 +143,40 @@ function applyExcludePreset(pattern: string) {
   excludePattern.value = pattern;
 }
 
+function selectIntervalPreset(minutes: number) {
+  isCustomInterval.value = false;
+  autoUpdateMinutes.value = minutes;
+}
+
+function enableCustomInterval() {
+  isCustomInterval.value = true;
+  const seed = autoUpdateMinutes.value > 0 ? autoUpdateMinutes.value : 30;
+  if (seed % 60 === 0) {
+    customIntervalUnit.value = "hours";
+    customIntervalValue.value = seed / 60;
+  } else {
+    customIntervalUnit.value = "minutes";
+    customIntervalValue.value = seed;
+  }
+}
+
 async function handleSave() {
   if (!props.subscription) return;
   if (!editName.value.trim()) {
     toast.warning("订阅别名不能为空");
     return;
+  }
+  let finalMinutes = autoUpdateMinutes.value;
+  if (isCustomInterval.value) {
+    const mins = customPreviewMinutes.value;
+    if (!Number.isFinite(mins) || mins < MIN_AUTO_UPDATE_MINUTES || mins > MAX_AUTO_UPDATE_MINUTES) {
+      toast.warning(
+        "自动更新周期无效",
+        `自定义周期需在 ${MIN_AUTO_UPDATE_MINUTES} 分钟 ~ 168 小时（7 天）之间；若需停用请选择“关闭”`
+      );
+      return;
+    }
+    finalMinutes = mins;
   }
   isSaving.value = true;
   try {
@@ -112,11 +189,14 @@ async function handleSave() {
 
     // 剪贴板订阅没有 URL，payload 不携带 url 字段，避免把空串误提交覆盖原值
     const isClipboard = props.subscription.source_type === "clipboard";
+    const compatHours =
+      finalMinutes === 0 ? 0 : finalMinutes % 60 === 0 ? finalMinutes / 60 : undefined;
     const res = await subStore.updateSubMeta(props.subscription.id, {
       name: editName.value.trim(),
       url: isClipboard ? undefined : editUrl.value.trim(),
       userAgent: editUa.value.trim() || undefined,
-      autoUpdateIntervalHours: autoUpdateHours.value,
+      autoUpdateIntervalHours: compatHours,
+      autoUpdateIntervalMinutes: finalMinutes,
       filterRule: (filterRule.exclude_pattern || filterRule.include_pattern || filterRule.rename_pattern)
         ? filterRule
         : undefined,
@@ -224,36 +304,57 @@ async function handleSave() {
 
               <!-- 自动更新周期 -->
               <div class="form-group" v-if="subscription.source_type !== 'clipboard'">
-                <label>后台自动静默更新周期</label>
-                <div class="interval-select-row">
+                <div class="label-with-hint">
+                  <label>后台自动静默更新周期</label>
+                  <span class="sub-hint">{{ intervalPreviewLabel }}</span>
+                </div>
+                <div class="interval-select-grid">
                   <button
+                    v-for="preset in intervalPresets"
+                    :key="preset.minutes"
+                    type="button"
                     class="interval-btn"
-                    :class="{ active: autoUpdateHours === 0 }"
-                    @click="autoUpdateHours = 0"
+                    :class="{ active: !isCustomInterval && autoUpdateMinutes === preset.minutes }"
+                    @click="selectIntervalPreset(preset.minutes)"
                   >
-                    关闭
+                    {{ preset.label }}
                   </button>
                   <button
+                    type="button"
                     class="interval-btn"
-                    :class="{ active: autoUpdateHours === 6 }"
-                    @click="autoUpdateHours = 6"
+                    :class="{ active: isCustomInterval }"
+                    @click="enableCustomInterval"
                   >
-                    每 6 小时
+                    自定义
                   </button>
-                  <button
-                    class="interval-btn"
-                    :class="{ active: autoUpdateHours === 12 }"
-                    @click="autoUpdateHours = 12"
-                  >
-                    每 12 小时
-                  </button>
-                  <button
-                    class="interval-btn"
-                    :class="{ active: autoUpdateHours === 24 }"
-                    @click="autoUpdateHours = 24"
-                  >
-                    每 24 小时
-                  </button>
+                </div>
+                <div v-if="isCustomInterval" class="custom-interval-row">
+                  <input
+                    v-model.number="customIntervalValue"
+                    type="number"
+                    min="1"
+                    :max="customIntervalUnit === 'hours' ? 168 : MAX_AUTO_UPDATE_MINUTES"
+                    class="form-input custom-interval-input"
+                    placeholder="输入数值"
+                  />
+                  <div class="unit-toggle">
+                    <button
+                      type="button"
+                      class="unit-btn"
+                      :class="{ active: customIntervalUnit === 'minutes' }"
+                      @click="customIntervalUnit = 'minutes'"
+                    >
+                      分钟
+                    </button>
+                    <button
+                      type="button"
+                      class="unit-btn"
+                      :class="{ active: customIntervalUnit === 'hours' }"
+                      @click="customIntervalUnit = 'hours'"
+                    >
+                      小时
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -541,13 +642,13 @@ async function handleSave() {
   color: var(--accent-cyan-vivid);
 }
 
-.interval-select-row {
-  display: flex;
+.interval-select-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
 }
 
 .interval-btn {
-  flex: 1;
   padding: 7px 10px;
   border-radius: 8px;
   background: var(--surface-raised);
@@ -557,6 +658,44 @@ async function handleSave() {
   font-weight: 500;
   cursor: pointer;
   transition: all 0.2s ease;
+}
+
+.custom-interval-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.custom-interval-input {
+  flex: 1;
+}
+
+.unit-toggle {
+  display: flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border-normal);
+}
+
+.unit-btn {
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.unit-btn.active {
+  background: color-mix(in srgb, var(--accent-cyan-vivid) 16%, transparent);
+  color: var(--accent-cyan-vivid);
+  font-weight: 600;
 }
 
 .interval-btn:hover {

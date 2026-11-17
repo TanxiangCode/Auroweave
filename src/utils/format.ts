@@ -119,3 +119,45 @@ export function isMacOS(): boolean {
   const platform = (navigator as { platform?: string }).platform || "";
   return /mac/i.test(platform);
 }
+
+/** 订阅自动更新最小/最大分钟数（5 分钟 ~ 7 天）与默认值（12 小时） */
+export const MIN_AUTO_UPDATE_MINUTES = 5;
+export const MAX_AUTO_UPDATE_MINUTES = 10_080;
+export const DEFAULT_AUTO_UPDATE_MINUTES = 720;
+
+/**
+ * 解析订阅生效的自动更新分钟数：
+ * 优先使用 `auto_update_interval_minutes`（含 0=关闭），缺失时回退换算 legacy `auto_update_interval_hours * 60`。
+ */
+export function resolveAutoUpdateMinutes(
+  sub?: {
+    auto_update_interval_minutes?: number | null;
+    auto_update_interval_hours?: number | null;
+  } | null
+): number {
+  if (!sub) return DEFAULT_AUTO_UPDATE_MINUTES;
+  const mins = sub.auto_update_interval_minutes;
+  if (typeof mins === "number" && Number.isFinite(mins)) {
+    if (mins <= 0) return 0;
+    return Math.min(MAX_AUTO_UPDATE_MINUTES, Math.max(MIN_AUTO_UPDATE_MINUTES, Math.round(mins)));
+  }
+  const hours = sub.auto_update_interval_hours;
+  if (typeof hours === "number" && Number.isFinite(hours)) {
+    if (hours <= 0) return 0;
+    return Math.min(
+      MAX_AUTO_UPDATE_MINUTES,
+      Math.max(MIN_AUTO_UPDATE_MINUTES, Math.round(hours * 60))
+    );
+  }
+  return DEFAULT_AUTO_UPDATE_MINUTES;
+}
+
+/** 将自动更新分钟数格式化为可读中文描述 */
+export function formatAutoUpdateLabel(minutes: number): string {
+  if (!Number.isFinite(minutes) || minutes <= 0) return "自动更新已关闭";
+  const rounded = Math.round(minutes);
+  if (rounded < 60) return `每 ${rounded} 分钟更新`;
+  const h = Math.floor(rounded / 60);
+  const rem = rounded % 60;
+  return rem === 0 ? `每 ${h} 小时更新` : `每 ${h} 小时 ${rem} 分钟更新`;
+}

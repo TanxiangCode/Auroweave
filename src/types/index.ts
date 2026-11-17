@@ -165,6 +165,8 @@ export interface Subscription {
   local_file_path?: string;
   user_agent?: string;
   auto_update_interval_hours?: number;
+  /** 分钟级后台自动更新周期（0=关闭，优先于 hours 字段） */
+  auto_update_interval_minutes?: number;
   last_updated?: number;
   node_count?: number;
   is_active?: boolean;

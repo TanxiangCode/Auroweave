@@ -18,6 +18,7 @@ import {
 import { useToast } from "@/composables/useToast";
 import { useProxyStore } from "@/stores/proxy.store";
 import { useSpeedtestStore } from "@/stores/speedtest.store";
+import { useUnlockStore } from "@/stores/unlock.store";
 
 export const useSubscriptionStore = defineStore("subscription", () => {
   const toast = useToast();
@@ -97,6 +98,7 @@ export const useSubscriptionStore = defineStore("subscription", () => {
       url?: string;
       userAgent?: string;
       autoUpdateIntervalHours?: number;
+      autoUpdateIntervalMinutes?: number;
       filterRule?: import("@/types").SubscriptionFilterRule;
       autoGroup?: boolean;
     }
@@ -105,14 +107,21 @@ export const useSubscriptionStore = defineStore("subscription", () => {
     if (res.success && res.data) {
       const idx = subscriptions.value.findIndex((s) => s.id === id);
       if (idx !== -1) subscriptions.value[idx] = res.data;
+      if (res.data.is_active && (meta.filterRule !== undefined || meta.autoGroup !== undefined)) {
+        await clearAndRefetchProxyCache();
+      }
     }
     return res;
   }
 
   async function removeSub(id: string) {
+    const removed = subscriptions.value.find((s) => s.id === id);
     const res = await deleteSubscription(id);
     if (res.success) {
       subscriptions.value = subscriptions.value.filter((s) => s.id !== id);
+      if (removed?.is_active) {
+        await clearAndRefetchProxyCache();
+      }
     }
     return res;
   }
@@ -121,6 +130,8 @@ export const useSubscriptionStore = defineStore("subscription", () => {
     const res = await deleteAllSubscriptions();
     if (res.success) {
       subscriptions.value = [];
+      useSpeedtestStore().clearResults();
+      await clearAndRefetchProxyCache();
       toast.success("订阅列表已清空");
     }
     return res;
@@ -172,15 +183,21 @@ export const useSubscriptionStore = defineStore("subscription", () => {
   async function clearAndRefetchProxyCache() {
     const proxyStore = useProxyStore();
     const cachedTags = proxyStore.clearCache();
+    proxyStore.loadCustomGroupRules();
     try {
       await proxyStore.fetchGroups();
     } catch (e) {
       console.warn("联动刷新代理分组失败:", e);
       return;
     }
-    // custom:* 虚拟组不发内核请求（本地匹配），其数据源是 "proxy" 主组池，
-    // 该键已在 cachedTags 中（若此前拉取过）
-    await Promise.allSettled(cachedTags.map((tag) => proxyStore.fetchGroupNodes(tag)));
+    // custom:* 虚拟组依赖 "proxy" 主组节点池，若存在 proxy 组则始终补拉确保自定义虚拟组及时刷新
+    const existingGroupTags = new Set(proxyStore.groups.map((g) => g.tag));
+    const tagsToFetch = new Set(cachedTags.filter((tag) => existingGroupTags.has(tag)));
+    if (existingGroupTags.has("proxy")) {
+      tagsToFetch.add("proxy");
+    }
+    await Promise.allSettled([...tagsToFetch].map((tag) => proxyStore.fetchGroupNodes(tag)));
+    await useUnlockStore().refreshResults?.().catch(() => {});
 
     // 同步 Diff 清理测速缓存：淘汰刷新后已下线的节点数据，保留存活节点测速记忆
     const validTags = new Set<string>();
@@ -193,12 +210,35 @@ export const useSubscriptionStore = defineStore("subscription", () => {
     useSpeedtestStore().pruneResults(validTags);
   }
 
+  let unlistenSubsUpdated: (() => void) | null = null;
+  let subEventListenerPromise: Promise<void> | null = null;
+
+  /** 注册后端订阅变更事件监听：后台静默自动更新完成后即时同步前端卡片与节点时间 */
+  async function initEventListeners(): Promise<void> {
+    if (unlistenSubsUpdated) return;
+    if (subEventListenerPromise) return subEventListenerPromise;
+    subEventListenerPromise = (async () => {
+      try {
+        const { listen } = await import("@tauri-apps/api/event");
+        unlistenSubsUpdated = await listen<string>("subscriptions-updated", async () => {
+          await fetchAll();
+        });
+      } catch {
+        // 浏览器预览或单测环境中跳过
+      }
+    })().finally(() => {
+      subEventListenerPromise = null;
+    });
+    return subEventListenerPromise;
+  }
+
   return {
     subscriptions,
     activeSubscription,
     importing,
     importError,
     fetchAll,
+    initEventListeners,
     importSub,
     importContentSub,
     updateSubMeta,
