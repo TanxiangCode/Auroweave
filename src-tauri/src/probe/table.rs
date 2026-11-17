@@ -960,6 +960,37 @@ impl ProbeTable {
         }).cloned()
     }
 
+    /// 兜底轮换候选：当某自动策略组（`custom-*` / `*-auto`）全员既不满足新鲜度、
+    /// 又因历史/近期探测失败导致 `emergency_candidate` 返回 `None` 时调用。
+    ///
+    /// 按最近一次失败时间**最久远者优先**挑选 `!= exclude` 的真实成员（未失败者最先，
+    /// 其次失败时间最旧），保证自动分组在确认死亡后总能向其他成员轮换尝试恢复，
+    /// 而不是永久锁死在同一个已失效节点上。
+    pub fn fallback_rotation_candidate(&self, members: &[String], exclude: &str) -> Option<String> {
+        let mut tracked: Vec<(&str, i64, usize)> = Vec::new();
+        let mut untracked_first: Option<&str> = None;
+
+        for (idx, tag) in members.iter().enumerate() {
+            if tag == exclude || crate::commands::speedtest::is_builtin_or_special_group(tag) {
+                continue;
+            }
+            if let Some(n) = self.nodes.get(tag.as_str()) {
+                let fail_ts = n.last_failed_at.unwrap_or(i64::MIN);
+                tracked.push((tag.as_str(), fail_ts, idx));
+            } else if untracked_first.is_none() {
+                untracked_first = Some(tag.as_str());
+            }
+        }
+
+        if let Some((tag, _, _)) = tracked
+            .into_iter()
+            .min_by_key(|&(_, fail_ts, idx)| (fail_ts, idx))
+        {
+            return Some(tag.to_string());
+        }
+        untracked_first.map(|s| s.to_string())
+    }
+
     /// 从持久化记录回填历史（启动时调用）
     ///
     /// 与 `reset_to` 的分工：先 `reset_to` 建立当前节点集，再 `restore_from`
@@ -1753,6 +1784,37 @@ mod empirical_timeout_tests {
         assert!(
             t.get("B").unwrap().next_due_at > 3_100 + 60_000,
             "失败降级为 Cooling 的旧 Active 节点必须排入指数退避，而非继续用 60s Active 间隔"
+        );
+    }
+
+    #[test]
+    fn fallback_rotation_candidate_picks_oldest_failed_and_skips_current() {
+        let mut t = ProbeTable::new();
+        let members = vec![
+            "N1".to_string(),
+            "N2".to_string(),
+            "N3".to_string(),
+            "auto".to_string(),
+        ];
+        t.reset_to(&members[..3], 10_000);
+        t.get_mut("N1").unwrap().record_failure(FailureClass::Timeout, 20_000);
+        t.get_mut("N2").unwrap().record_failure(FailureClass::Timeout, 12_000);
+        t.get_mut("N3").unwrap().record_failure(FailureClass::Timeout, 18_000);
+
+        // 所有成员均失败 -> 常规与应急候选为空
+        assert_eq!(t.best_of(&members, 25_000, 300_000), None);
+        assert_eq!(t.emergency_candidate(&members, 25_000, 3_000_000), None);
+
+        // 应跳过 N1（当前已死）及策略组 "auto"，选失败时间最久远的 N2
+        assert_eq!(
+            t.fallback_rotation_candidate(&members, "N1").as_deref(),
+            Some("N2")
+        );
+        // N2 刚又失败后，下次排除 N2 应轮到 N3
+        t.get_mut("N2").unwrap().record_failure(FailureClass::Timeout, 26_000);
+        assert_eq!(
+            t.fallback_rotation_candidate(&members, "N2").as_deref(),
+            Some("N3")
         );
     }
 }

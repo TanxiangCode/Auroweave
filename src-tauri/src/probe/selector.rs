@@ -62,7 +62,7 @@ impl Default for SelectorConfig {
             // 5 分钟驻留：与旧 urltest 的 3 分钟 interval 同量级，
             // 但因为只在「明显更优」时才切，实际切换频率远低于此
             hold_ms: 300_000,
-            fresh_ms: 120_000,
+            fresh_ms: super::effective_fresh_ms(super::DEFAULT_STANDBY_INTERVAL_MS),
         }
     }
 }

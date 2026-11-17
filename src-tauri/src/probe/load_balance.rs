@@ -22,8 +22,8 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// 健康成员判定窗口：与 selector fresh_ms 对齐（2 分钟内有成功记录）
-const FRESH_MS: i64 = 120_000;
+/// 健康成员判定窗口：与默认 Standby 衍生 fresh_ms 对齐（8 分钟内有成功记录）
+const FRESH_MS: i64 = super::effective_fresh_ms(super::DEFAULT_STANDBY_INTERVAL_MS);
 /// 管理器 tick：轮换到期检查粒度（间隔下限 10s，tick 5s 足够精确）
 const TICK_MS: u64 = 5_000;
 

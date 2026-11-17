@@ -43,6 +43,30 @@ pub use scheduler::ProbeScheduler;
 pub use selector::{AutoSelector, Decision, SelectorConfig};
 pub use table::{AdaptiveTimeout, FailureClass, NodeProbe, ProbeTable, ProbeTier};
 
+/// 轻平面探测、健康守卫与吞吐连通性预检默认目标：
+/// 使用 HTTPS 204（与 sing-box urltest 默认一致），覆盖完整 TLS 握手，防止仅 TCP/HTTP 假活节点混入候选池。
+pub const DEFAULT_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
+
+/// Standby 默认后台探测周期（5 分钟）
+pub const DEFAULT_STANDBY_INTERVAL_MS: i64 = 300_000;
+
+/// 按 Standby 探测周期计算节点表与选点器的健康新鲜度上限：
+/// 至少保留「1 个完整 Standby 周期 + 180s 宽限」（最低 240s），避免备用节点在等待下轮探测期间过期引发「无健康候选」。
+pub const fn effective_fresh_ms(standby_interval_ms: i64) -> i64 {
+    let min_fresh = 240_000;
+    let padded = standby_interval_ms.saturating_add(180_000);
+    if padded > min_fresh {
+        padded
+    } else {
+        min_fresh
+    }
+}
+
+/// 判断顶层代理目标是否需维持常驻探测面
+pub(crate) fn is_auto_probe_target(now: &str) -> bool {
+    now == "auto" || now.ends_with("-auto") || now == "balance" || now.starts_with("custom-")
+}
+
 use tauri::Manager;
 
 /// 探测结果事件名（前端实时刷新延迟列表）
@@ -180,6 +204,8 @@ pub fn pipeline_configs_from_settings(
             sel_cfg.min_gain_ms = tol.clamp(1, 1000) as u16;
         }
     }
+    // 选点器新鲜度窗口必须始终跟随最终 Standby 间隔，防止备用节点过期
+    sel_cfg.fresh_ms = probe_cfg.fresh_ms;
     (probe_cfg, sel_cfg)
 }
 
@@ -195,9 +221,29 @@ fn pipeline_lock() -> &'static tokio::sync::Mutex<()> {
     PIPELINE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+/// 判断当前顶层选中的目标是否已在配置更新后失效或下线：
+/// - 物理节点不在活跃节点集合中 → 已下线；
+/// - 地区组（`*-auto`）或自定义真实策略组（`custom-*`）若提供当前内核代理映射且不再存在 → 已失效；
+/// - 内置核心策略组（`auto`/`balance` 等）恒视为有效。
+pub fn is_selected_proxy_target_offline(
+    root_now: &str,
+    valid_tags: &std::collections::HashSet<String>,
+    existing_groups: Option<&std::collections::HashSet<String>>,
+) -> bool {
+    if !crate::commands::speedtest::is_builtin_or_special_group(root_now) {
+        return !valid_tags.contains(root_now);
+    }
+    if root_now.starts_with("custom-") || root_now.ends_with("-auto") {
+        if let Some(groups) = existing_groups {
+            return !groups.contains(root_now);
+        }
+    }
+    false
+}
+
 /// 判断当前顶层选中的节点是否已在订阅更新后下线（既不是系统策略组，也不在活跃节点列表中）
 pub fn is_selected_node_offline(root_now: &str, valid_tags: &std::collections::HashSet<String>) -> bool {
-    !crate::commands::speedtest::is_builtin_or_special_group(root_now) && !valid_tags.contains(root_now)
+    is_selected_proxy_target_offline(root_now, valid_tags, None)
 }
 
 /// 确保探测管线（表 refresh → 选点器 → 调度循环 → 健康守卫）完整就绪
@@ -225,6 +271,7 @@ pub async fn ensure_pipeline(
     let settings = crate::commands::settings::settings_get_internal(app);
     let (probe_cfg, sel_cfg) = pipeline_configs_from_settings(&settings);
 
+    let probe_url = probe_cfg.url.clone();
     probe.update_config(probe_cfg).await;
     probe.refresh(nodes, restore_history).await?;
 
@@ -261,21 +308,25 @@ pub async fn ensure_pipeline(
     };
     probe.ensure_loop();
 
-    // 主动防御：检查顶层 proxy 组当前选中项是否已被物理删除
+    // 主动防御：检查顶层 proxy 组当前选中项是否已被物理删除（包括已被删除/清空的地区组与 custom-* 组）
     let clash_client = crate::core::clash_api::ClashApiClient::default();
     if let Ok(proxies_data) = clash_client.get_proxies().await {
-        if let Some(proxy_val) = proxies_data.get("proxies").and_then(|p| p.get("proxy")) {
-            if let Some(root_now) = proxy_val.get("now").and_then(|n| n.as_str()) {
-                if is_selected_node_offline(root_now, &node_tags) {
-                    log::info!(
-                        "[probe] 顶层 proxy 组原手选节点 [{}] 已在订阅更新后下线删除，主动切回 [auto]",
-                        root_now
-                    );
-                    if let Err(e) = clash_client.select_node("proxy", "auto").await {
-                        log::warn!("[probe] 主动切回 auto 失败: {}", e);
-                    }
-                    if let Some(s) = sel.as_ref() {
-                        s.clear_pin("proxy").await;
+        if let Some(proxies_map) = proxies_data.get("proxies").and_then(|p| p.as_object()) {
+            let existing_targets: std::collections::HashSet<String> =
+                proxies_map.keys().cloned().collect();
+            if let Some(proxy_val) = proxies_map.get("proxy") {
+                if let Some(root_now) = proxy_val.get("now").and_then(|n| n.as_str()) {
+                    if is_selected_proxy_target_offline(root_now, &node_tags, Some(&existing_targets)) {
+                        log::info!(
+                            "[probe] 顶层 proxy 组原选中项 [{}] 已在配置更新后下线删除，主动切回 [auto]",
+                            root_now
+                        );
+                        if let Err(e) = clash_client.select_node("proxy", "auto").await {
+                            log::warn!("[probe] 主动切回 auto 失败: {}", e);
+                        }
+                        if let Some(s) = sel.as_ref() {
+                            s.clear_pin("proxy").await;
+                        }
                     }
                 }
             }
@@ -290,8 +341,12 @@ pub async fn ensure_pipeline(
         let slot = app.state::<GuardSlot>();
         let mut g = slot.0.lock().unwrap_or_else(|e| e.into_inner());
         if g.is_none() {
+            let guard_cfg = HealthGuardConfig {
+                url: probe_url,
+                ..HealthGuardConfig::default()
+            };
             let guard = std::sync::Arc::new(ActiveHealthGuard::new(
-                HealthGuardConfig::default(),
+                guard_cfg,
                 probe.table(),
                 sel.clone(),
             ));
@@ -343,23 +398,38 @@ pub async fn sync_probe_lifecycle(app: &tauri::AppHandle) {
         return;
     }
 
-    // 2. 检查主代理组当前选中的节点是否为自动优选类
+    // 2. 检查主代理组当前选中的目标是否为自动优选类（含 custom-*、*-auto、auto、balance）
+    // 注意：ClashAPI 不可达或尚未就绪（启动竞态）时不能误判为“纯手动单节点”，否则会把探测循环关掉
     let client = crate::core::clash_api::ClashApiClient::default();
-    if let Ok(data) = client.get_proxies().await {
-        if let Some(proxy_val) = data.get("proxies").and_then(|p| p.get("proxy")) {
-            let now = proxy_val.get("now").and_then(|n| n.as_str()).unwrap_or("");
-            let is_auto_mode = now == "auto" || now.ends_with("-auto") || now == "balance";
-            if is_auto_mode {
-                let _ = ensure_pipeline(app, false).await;
-                return;
-            }
+    let current_target = match client.get_proxies().await {
+        Ok(data) => data
+            .get("proxies")
+            .and_then(|p| p.get("proxy"))
+            .and_then(|proxy_val| proxy_val.get("now"))
+            .and_then(|n| n.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        Err(e) => {
+            log::debug!("[probe] 生命周期检查暂未连上 ClashAPI（保持现有探测态）: {}", e);
+            return;
         }
+    };
+
+    let Some(now) = current_target else {
+        log::debug!("[probe] 顶层 proxy 组尚无有效选中目标，跳过休眠判定");
+        return;
+    };
+
+    if is_auto_probe_target(&now) {
+        let _ = ensure_pipeline(app, false).await;
+        return;
     }
 
-    // 3. 处于纯手选节点模式且未开负载均衡：回收常驻探测内核，保持单进程极简运行
+    // 3. 明确处于纯手选节点模式且未开负载均衡：持有管线锁后再休眠回收，防止与并发 ensure_pipeline 竞态
     if let Some(probe) = app.try_state::<std::sync::Arc<ProbeScheduler>>() {
+        let _entry = pipeline_lock().lock().await;
         probe.inner().shutdown().await;
-        log::info!("[probe] 用户处于纯手动单节点模式，探测面内核已按需休眠回收");
+        log::info!("[probe] 用户处于纯手动单节点模式（{}），探测面内核已按需休眠回收", now);
     }
 }
 
@@ -467,11 +537,40 @@ mod pipeline_config_tests {
         assert!(super::is_selected_node_offline("US-Deleted-01", &valid_nodes));
         assert!(super::is_selected_node_offline("Old-Node", &valid_nodes));
 
-        // 3. 系统保留策略组：即使不在 valid_nodes 中，也绝不判断为下线
+        // 3. 系统保留策略组与 custom-* 组：即使不在 valid_nodes 中，也绝不按节点下线处理；
+        //    但若显式传入了 existing_groups 且自定义/地区组已从配置消失，则应判定失效并回退 auto
         assert!(!super::is_selected_node_offline("auto", &valid_nodes));
         assert!(!super::is_selected_node_offline("balance", &valid_nodes));
         assert!(!super::is_selected_node_offline("SG-auto", &valid_nodes));
         assert!(!super::is_selected_node_offline("HK-fallback", &valid_nodes));
         assert!(!super::is_selected_node_offline("US-balance", &valid_nodes));
+        assert!(!super::is_selected_node_offline("custom-Gemini可用", &valid_nodes));
+
+        let mut active_groups = std::collections::HashSet::new();
+        active_groups.insert("auto".to_string());
+        active_groups.insert("custom-Gemini可用".to_string());
+        assert!(!super::is_selected_proxy_target_offline(
+            "custom-Gemini可用",
+            &valid_nodes,
+            Some(&active_groups)
+        ));
+        assert!(super::is_selected_proxy_target_offline(
+            "custom-已删除组",
+            &valid_nodes,
+            Some(&active_groups)
+        ));
+    }
+
+    #[test]
+    fn test_fresh_ms_scales_above_standby_interval_and_custom_uses_probe() {
+        let (probe, sel) = pipeline_configs_from_settings(&auto_group(Some(900), None, None));
+        assert_eq!(probe.standby_interval_ms, 900_000);
+        assert_eq!(probe.fresh_ms, 1_080_000);
+        assert_eq!(sel.fresh_ms, probe.fresh_ms);
+
+        assert!(super::is_auto_probe_target("auto"));
+        assert!(super::is_auto_probe_target("JP-auto"));
+        assert!(super::is_auto_probe_target("custom-Gemini可用"));
+        assert!(!super::is_auto_probe_target("香港 01"));
     }
 }

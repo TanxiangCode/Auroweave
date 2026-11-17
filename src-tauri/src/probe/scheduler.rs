@@ -13,7 +13,7 @@ use crate::core::test_core::{PlanePorts, TestCoreManager, PROBE_PLANE_MAX_NODES,
 use crate::core::parser::ParsedOutbound;
 use log::info;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OnceCell, RwLock};
@@ -89,10 +89,10 @@ impl Default for ProbeConfig {
             concurrency: 12,
             max_per_round: 16,
             tick_ms: 1000,
-            url: "http://www.gstatic.com/generate_204".to_string(),
-            fresh_ms: 120_000,
-            // 600s（10分钟）：放宽备用节点后台探测周期，释放共享中转机并发与带宽
-            standby_interval_ms: 600_000,
+            url: super::DEFAULT_PROBE_URL.to_string(),
+            fresh_ms: super::effective_fresh_ms(super::DEFAULT_STANDBY_INTERVAL_MS),
+            // 300s（5分钟）：保持备用池周期覆盖且避免候选过期，同时对中转机并发温和
+            standby_interval_ms: super::DEFAULT_STANDBY_INTERVAL_MS,
             persistent_reuse: true,
         }
     }
@@ -104,6 +104,7 @@ impl ProbeConfig {
     /// 下界 30s：低于此值 370 节点的探测率会高到像回到了旧架构的脉冲模式。
     pub fn with_standby_interval_ms(mut self, ms: i64) -> Self {
         self.standby_interval_ms = ms.clamp(30_000, 3_600_000);
+        self.fresh_ms = super::effective_fresh_ms(self.standby_interval_ms);
         self
     }
 
@@ -451,6 +452,10 @@ pub struct ProbeScheduler {
     /// 调度循环是否已启动（ensure_loop 幂等哨兵）
     loop_started: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
+    /// 调度循环世代号：每次启动/休眠推进世代，确保被 shutdown 淘汰的旧循环绝不与新循环并发共存
+    loop_gen: Arc<AtomicU64>,
+    /// 保护 (loop_started, stopped, loop_gen) 状态跃迁的短互斥锁（内部绝不跨 await）
+    loop_state_lock: Arc<std::sync::Mutex<()>>,
 }
 
 impl ProbeScheduler {
@@ -467,6 +472,8 @@ impl ProbeScheduler {
             prev_pinned: tokio::sync::Mutex::new(None),
             loop_started: Arc::new(AtomicBool::new(false)),
             stopped: Arc::new(AtomicBool::new(false)),
+            loop_gen: Arc::new(AtomicU64::new(0)),
+            loop_state_lock: Arc::new(std::sync::Mutex::new(())),
         }
     }
 
@@ -866,15 +873,27 @@ impl ProbeScheduler {
         probed
     }
 
-    /// 后台调度循环（启动即常驻）
-    ///
-    /// 每 tick 两件事：先测量（探测到期节点），再选点（据表决策）。
-    /// 顺序有意义——先有新数据，选点才有依据。
-    pub fn spawn_loop(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
+    /// 推进并申请一个新的调度世代（ensure_loop / spawn_loop 共用）
+    fn begin_loop_generation(&self) -> u64 {
+        let _guard = self.loop_state_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.stopped.store(false, Ordering::SeqCst);
+        self.loop_started.store(true, Ordering::SeqCst);
+        self.loop_gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// 内部按指定世代启动调度循环
+    fn spawn_loop_with_gen(self: Arc<Self>, my_gen: u64) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let tick = Duration::from_millis(self.config.read().await.tick_ms);
-            while !self.stopped.load(Ordering::Relaxed) {
+            while !self.stopped.load(Ordering::SeqCst)
+                && self.loop_gen.load(Ordering::SeqCst) == my_gen
+            {
                 let n = self.run_once().await;
+                if self.stopped.load(Ordering::SeqCst)
+                    || self.loop_gen.load(Ordering::SeqCst) != my_gen
+                {
+                    break;
+                }
                 if n > 0 {
                     // 健康度快照：20 分钟窗口（与紧急回退窗口同量级），用于诊断
                     // 「探测在跑但候选池空」类问题（2026-10-17 实录）
@@ -888,24 +907,54 @@ impl ProbeScheduler {
                 }
                 tokio::time::sleep(tick).await;
             }
+            {
+                let _guard = self.loop_state_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if self.loop_gen.load(Ordering::SeqCst) == my_gen {
+                    self.loop_started.store(false, Ordering::SeqCst);
+                }
+            }
             info!("[probe] 调度循环退出");
         })
     }
 
-    /// 幂等启动调度循环（探测管线补建用）
+    /// 后台调度循环（启动即常驻）
     ///
-    /// 启动时 refresh 失败会导致循环/选点器/守卫从未创建，而后续订阅刷新
-    /// 只补表不补循环——自动切换整场静默失效。ensure_loop 以原子哨兵保证
-    /// 任意路径（启动、订阅刷新、管线补建）都可安全调用。
+    /// 每 tick 两件事：先测量（探测到期节点），再选点（据表决策）。
+    /// 顺序有意义——先有新数据，选点才有依据。
+    pub fn spawn_loop(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let my_gen = self.begin_loop_generation();
+        self.spawn_loop_with_gen(my_gen)
+    }
+
+    /// 幂等启动调度循环（探测管线补建与休眠唤醒用）
+    ///
+    /// 启动时 refresh 失败或曾因切到单节点而调用 `shutdown()` 休眠后，
+    /// 当用户重新切回自动策略组或订阅刷新时，必须能重新唤醒调度循环；
+    /// 同时若已有活跃世代正在运行，直接复用（幂等）。
     pub fn ensure_loop(self: &Arc<Self>) {
-        if !self.loop_started.swap(true, Ordering::SeqCst) {
-            self.clone().spawn_loop();
+        let maybe_gen = {
+            let _guard = self.loop_state_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if self.loop_started.load(Ordering::SeqCst) && !self.stopped.load(Ordering::SeqCst) {
+                None
+            } else {
+                self.stopped.store(false, Ordering::SeqCst);
+                self.loop_started.store(true, Ordering::SeqCst);
+                Some(self.loop_gen.fetch_add(1, Ordering::SeqCst) + 1)
+            }
+        };
+        if let Some(my_gen) = maybe_gen {
+            self.clone().spawn_loop_with_gen(my_gen);
         }
     }
 
-    /// 停止调度并回收常驻内核
+    /// 停止调度并回收常驻内核（可被后续 `ensure_loop()` 安全唤醒重建）
     pub async fn shutdown(&self) {
-        self.stopped.store(true, Ordering::Relaxed);
+        {
+            let _guard = self.loop_state_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.stopped.store(true, Ordering::SeqCst);
+            self.loop_started.store(false, Ordering::SeqCst);
+            self.loop_gen.fetch_add(1, Ordering::SeqCst);
+        }
         self.core.stop().await;
     }
 }
@@ -1527,5 +1576,36 @@ mod tests {
             "第二发抖动超时时应回退第一发成功耗时，不得判死节点，实际: {:?}",
             outcome
         );
+    }
+
+    #[tokio::test]
+    async fn ensure_loop_restarts_after_shutdown() {
+        let sch = Arc::new(ProbeScheduler::new(ProbeConfig {
+            tick_ms: 20,
+            ..ProbeConfig::default()
+        }));
+
+        sch.ensure_loop();
+        let gen1 = sch.loop_gen.load(Ordering::SeqCst);
+        assert!(sch.loop_started.load(Ordering::SeqCst));
+        assert!(!sch.stopped.load(Ordering::SeqCst));
+
+        // 幂等重复调用不该增加世代
+        sch.ensure_loop();
+        assert_eq!(sch.loop_gen.load(Ordering::SeqCst), gen1);
+
+        // 休眠关闭后必须可重新唤醒
+        sch.shutdown().await;
+        assert!(sch.stopped.load(Ordering::SeqCst));
+        assert!(!sch.loop_started.load(Ordering::SeqCst));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        sch.ensure_loop();
+        let gen2 = sch.loop_gen.load(Ordering::SeqCst);
+        assert!(gen2 > gen1, "休眠后重新 ensure_loop 必须推进世代并拉起新循环");
+        assert!(sch.loop_started.load(Ordering::SeqCst));
+        assert!(!sch.stopped.load(Ordering::SeqCst));
+
+        sch.shutdown().await;
     }
 }

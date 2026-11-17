@@ -79,7 +79,7 @@ fn attach_request_headers(mut req: reqwest::RequestBuilder, url: &str) -> reqwes
 /// 吞吐测速前的连通性预检主目标：与轻平面默认延迟探测同源（gstatic 204）。
 /// 「延迟都不通过」的节点在这里 3 秒内出局，不再进入 4 源 × 首包等待 +
 /// 上传尝试的完整流程（死节点实测一轮最坏 ~31s，串行批量下线性放大）。
-const CONNECTIVITY_PROBE_URL: &str = "http://www.gstatic.com/generate_204";
+const CONNECTIVITY_PROBE_URL: &str = crate::probe::DEFAULT_PROBE_URL;
 const CONNECTIVITY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// 备用预检超时（对齐下载首包等待）
 const CONNECTIVITY_FALLBACK_TIMEOUT: Duration = Duration::from_secs(4);
