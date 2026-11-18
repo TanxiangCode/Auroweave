@@ -1422,6 +1422,23 @@ pub fn build_dns_rules(
     build_dns_rules_with_custom(server_domains, has_geosite, has_geoip, smart_v2, is_fake_ip, &[])
 }
 
+/// 生成节点域名（精确 `domain` 或主根域 `domain_suffix`）的三层 DNS 对冲链：
+/// 1. `evaluate` 查询主直连 DoH (`bootstrap`)；
+/// 2. 若返回 `NXDOMAIN` / `SERVFAIL`，使用 `evaluate` 查询备用直连 DoH (`bootstrap-backup`) 并刷新已评估响应
+///    （必须用 `evaluate` 而非终结动作 `route`，否则规则链在此提前终止，后续 `local` 回退永远不可达）；
+/// 3. 若备用 DoH 仍为 `NXDOMAIN` / `SERVFAIL`，通过 `route` 交由系统/运营商 `local` 递归兜底；
+/// 4. 其余正常响应通过 `respond` 直接返回已评估响应；
+/// 5. 链尾无条件 `route -> bootstrap`，防止 `evaluate` 无响应时穿透至下游 `v2` 或 `final=remote` 造成回环。
+fn push_node_domain_hedge_rules(rules: &mut Vec<Value>, match_key: &str, domains: &[String]) {
+    rules.push(json!({ match_key: domains, "action": "evaluate", "server": "bootstrap", "disable_cache": true }));
+    rules.push(json!({ match_key: domains, "match_response": true, "response_rcode": "NXDOMAIN", "action": "evaluate", "server": "bootstrap-backup", "disable_cache": true }));
+    rules.push(json!({ match_key: domains, "match_response": true, "response_rcode": "SERVFAIL", "action": "evaluate", "server": "bootstrap-backup", "disable_cache": true }));
+    rules.push(json!({ match_key: domains, "match_response": true, "response_rcode": "NXDOMAIN", "action": "route", "server": "local", "disable_cache": true }));
+    rules.push(json!({ match_key: domains, "match_response": true, "response_rcode": "SERVFAIL", "action": "route", "server": "local", "disable_cache": true }));
+    rules.push(json!({ match_key: domains, "match_response": true, "action": "respond" }));
+    rules.push(json!({ match_key: domains, "action": "route", "server": "bootstrap", "disable_cache": true }));
+}
+
 /// 构建包含自定义直连规则的 dns.rules 规则列表
 pub fn build_dns_rules_with_custom(
     server_domains: &[String],
@@ -1442,8 +1459,8 @@ pub fn build_dns_rules_with_custom(
     if !server_domains.is_empty() {
         // 节点域名主备对冲链（带 disable_cache: true 防本地固化负缓存死区）：
         // 1. evaluate 先查主直连 DoH (bootstrap，默认 223.5.5.5)；
-        // 2. 响应为 NXDOMAIN/SERVFAIL 时切备用直连 DoH (bootstrap-backup，默认 1.12.12.12)；
-        // 3. 双 DoH 仍负答 → 回退 local（系统/运营商递归）；
+        // 2. 响应为 NXDOMAIN/SERVFAIL 时继续 evaluate 备用直连 DoH (bootstrap-backup，默认 1.12.12.12)；
+        // 3. 双 DoH 仍负答 → route 回退 local（系统/运营商递归）；
         // 4. respond 采纳答案；
         // 5. 兜底 route -> bootstrap，保证链内必定闭合，绝不泄漏至 proxy 回环！
         //
@@ -1453,14 +1470,7 @@ pub fn build_dns_rules_with_custom(
         // 节点（故障转移风暴），用户全程无法上网。原链只有 DoH 没有 local
         // 逃生门，DoH 未收录机场域名即全盘皆输。local 答案被污染时表现为
         // 拨号失败，与现状等同，无回归风险。
-        rules.push(json!({ "domain": server_domains, "action": "evaluate", "server": "bootstrap", "disable_cache": true }));
-        rules.push(json!({ "domain": server_domains, "match_response": true, "response_rcode": "NXDOMAIN", "action": "route", "server": "bootstrap-backup", "disable_cache": true }));
-        rules.push(json!({ "domain": server_domains, "match_response": true, "response_rcode": "SERVFAIL", "action": "route", "server": "bootstrap-backup", "disable_cache": true }));
-        rules.push(json!({ "domain": server_domains, "match_response": true, "response_rcode": "NXDOMAIN", "action": "route", "server": "local", "disable_cache": true }));
-        rules.push(json!({ "domain": server_domains, "match_response": true, "response_rcode": "SERVFAIL", "action": "route", "server": "local", "disable_cache": true }));
-        rules
-            .push(json!({ "domain": server_domains, "match_response": true, "action": "respond" }));
-        rules.push(json!({ "domain": server_domains, "action": "route", "server": "bootstrap", "disable_cache": true }));
+        push_node_domain_hedge_rules(&mut rules, "domain", server_domains);
 
         // 提取公共主根域（如 9999231.xyz）通配直连兜底：
         // 防止机场后端高频动态轮换出的新子域尚未进入订阅快照时，因未匹配而漏入 proxy 造成死锁回环。
@@ -1476,13 +1486,7 @@ pub fn build_dns_rules_with_custom(
             }
         }
         if !parent_suffixes.is_empty() {
-            rules.push(json!({ "domain_suffix": parent_suffixes, "action": "evaluate", "server": "bootstrap", "disable_cache": true }));
-            rules.push(json!({ "domain_suffix": parent_suffixes, "match_response": true, "response_rcode": "NXDOMAIN", "action": "route", "server": "bootstrap-backup", "disable_cache": true }));
-            rules.push(json!({ "domain_suffix": parent_suffixes, "match_response": true, "response_rcode": "SERVFAIL", "action": "route", "server": "bootstrap-backup", "disable_cache": true }));
-            rules.push(json!({ "domain_suffix": parent_suffixes, "match_response": true, "response_rcode": "NXDOMAIN", "action": "route", "server": "local", "disable_cache": true }));
-            rules.push(json!({ "domain_suffix": parent_suffixes, "match_response": true, "response_rcode": "SERVFAIL", "action": "route", "server": "local", "disable_cache": true }));
-            rules.push(json!({ "domain_suffix": parent_suffixes, "match_response": true, "action": "respond" }));
-            rules.push(json!({ "domain_suffix": parent_suffixes, "action": "route", "server": "bootstrap", "disable_cache": true }));
+            push_node_domain_hedge_rules(&mut rules, "domain_suffix", &parent_suffixes);
         }
     }
 
@@ -1824,11 +1828,11 @@ mod tests {
         );
         assert_eq!(
             rules[2],
-            json!({ "domain": ["node.example.com"], "match_response": true, "response_rcode": "NXDOMAIN", "action": "route", "server": "bootstrap-backup", "disable_cache": true })
+            json!({ "domain": ["node.example.com"], "match_response": true, "response_rcode": "NXDOMAIN", "action": "evaluate", "server": "bootstrap-backup", "disable_cache": true })
         );
         assert_eq!(
             rules[3],
-            json!({ "domain": ["node.example.com"], "match_response": true, "response_rcode": "SERVFAIL", "action": "route", "server": "bootstrap-backup", "disable_cache": true })
+            json!({ "domain": ["node.example.com"], "match_response": true, "response_rcode": "SERVFAIL", "action": "evaluate", "server": "bootstrap-backup", "disable_cache": true })
         );
         assert_eq!(
             rules[4],
@@ -1847,18 +1851,18 @@ mod tests {
             rules[7],
             json!({ "domain": ["node.example.com"], "action": "route", "server": "bootstrap", "disable_cache": true })
         );
-        // 通配根域兜底链（同样带 local 回退：evaluate → 双 DoH 负答 → backup → 仍负答 → local → respond → route）
+        // 通配根域兜底链（同样带 local 回退：evaluate → 双 DoH 负答 → evaluate backup → 仍负答 → route local → respond → route）
         assert_eq!(
             rules[8],
             json!({ "domain_suffix": ["example.com"], "action": "evaluate", "server": "bootstrap", "disable_cache": true })
         );
         assert_eq!(
             rules[9],
-            json!({ "domain_suffix": ["example.com"], "match_response": true, "response_rcode": "NXDOMAIN", "action": "route", "server": "bootstrap-backup", "disable_cache": true })
+            json!({ "domain_suffix": ["example.com"], "match_response": true, "response_rcode": "NXDOMAIN", "action": "evaluate", "server": "bootstrap-backup", "disable_cache": true })
         );
         assert_eq!(
             rules[10],
-            json!({ "domain_suffix": ["example.com"], "match_response": true, "response_rcode": "SERVFAIL", "action": "route", "server": "bootstrap-backup", "disable_cache": true })
+            json!({ "domain_suffix": ["example.com"], "match_response": true, "response_rcode": "SERVFAIL", "action": "evaluate", "server": "bootstrap-backup", "disable_cache": true })
         );
         assert_eq!(
             rules[11],
@@ -2317,6 +2321,11 @@ mod tests {
             Some("bootstrap")
         );
         assert_eq!(
+            domain_rules[1].get("action").and_then(|a| a.as_str()),
+            Some("evaluate"),
+            "备用 DoH 必须用 evaluate，确保失败后能继续走到 local 兜底"
+        );
+        assert_eq!(
             domain_rules[1]
                 .get("response_rcode")
                 .and_then(|s| s.as_str()),
@@ -2326,6 +2335,11 @@ mod tests {
         assert_eq!(
             domain_rules[1].get("server").and_then(|s| s.as_str()),
             Some("bootstrap-backup")
+        );
+        assert_eq!(
+            domain_rules[2].get("action").and_then(|a| a.as_str()),
+            Some("evaluate"),
+            "SERVFAIL 切备用 DoH 同样必须用 evaluate"
         );
         // 2026-10-20 实录回归：双 DoH 全部负答时必须回退 local（运营商递归）。
         // 机场节点域名（*.zf-all.9999231.xyz）只存在于运营商递归——DoH 全天
