@@ -798,6 +798,17 @@ impl ProbeTable {
         }
     }
 
+    /// 标记当前使用节点为 Active，同时将轻平面调度顺延一个 Active 周期。
+    /// 供健康守卫故障转移后调用：守卫自身已在主实例每秒实测该节点，
+    /// 若切换瞬间把 `next_due_at` 设为 `now`，轻平面会在下一 tick 立即并发复用探测，
+    /// 容易与守卫判死结果竞争写回导致“刚淘汰节点死灰复燃”。
+    pub fn pin_active_deferred(&mut self, tag: &str, now: i64) {
+        self.pin_active(tag, now);
+        if let Some(n) = self.nodes.get_mut(tag) {
+            n.next_due_at = now + n.base_interval_ms();
+        }
+    }
+
     /// 稳态触碰：仅确保节点处于 Active 层（失败不退避），**不改下次探测时间**
     ///
     /// 当前节点的探测节奏由三层保证：(1) 守卫每秒经主实例实测并
@@ -1816,5 +1827,26 @@ mod empirical_timeout_tests {
             t.fallback_rotation_candidate(&members, "N2").as_deref(),
             Some("N3")
         );
+    }
+
+    #[test]
+    fn pin_active_deferred_demotes_failed_active_and_defers_new_due_time() {
+        let mut t = ProbeTable::new();
+        t.reset_to(&["A".to_string(), "B".to_string()], 1_000);
+        t.pin_active("A", 1_000);
+        t.get_mut("A").unwrap().record_failure(FailureClass::Timeout, 2_000);
+
+        // 故障转移切换到 B 时使用 pin_active_deferred：
+        // A 应立即降入 Cooling 并进入退避；B 成为 Active 且轻平面下次探测顺延一个 Active 周期
+        t.demote_failed_active("A", FailureClass::Timeout, 2_100);
+        t.pin_active_deferred("B", 2_100);
+
+        let a = t.get("A").unwrap();
+        let b = t.get("B").unwrap();
+        assert_eq!(a.tier, ProbeTier::Cooling);
+        assert!(a.next_due_at > 2_100);
+        assert_eq!(b.tier, ProbeTier::Active);
+        assert_eq!(b.fail_streak, 0);
+        assert_eq!(b.next_due_at, 2_100 + b.base_interval_ms());
     }
 }

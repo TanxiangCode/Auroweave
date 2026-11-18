@@ -409,15 +409,16 @@ impl ActiveHealthGuard {
             .timeout_ms_for_with(node_snapshot.as_ref(), samples.as_deref());
         let now = now_ms();
         // 墙钟余量：分级自适应偏置
-        // 主实例 ClashAPI /delay 属于新建连接（TCP 三次握手 + TLS 握手 + HTTP 往返）。
-        // 探测面样本主要是轻量复用热连接，因此必须加上建连与握手余量，防止跨国冷连接误杀。
-        // 稳态（fails == 0）：保底 2000~3500ms（兼容 TLS 冷启动握手，同时不拖穿 Go 客户端 10s TLSHandshakeTimeout）
-        // 疑似失效（fails >= 1）：二次确认限定 2500~4000ms，2 次累计检测窗口 ≤ 8.5s
+        // 主实例 ClashAPI /delay 属于新建冷连接（含节点域名实时 DoH 解析 + 代理握手 + 目标 TLS 握手）。
+        // 探测面样本主要是轻量复用热连接，因此必须加上建连与握手余量，防止跨洲冷连接误判。
+        // 稳态首探（fails == 0）：保底 2800~4000ms，留足 2000ms 冷建连补偿，减少偶发 2s+ 抖动虚警；
+        // 疑似失效复探（fails >= 1）：二次确认不比首探更宽松，限定 2500~3800ms（避免首探必败复探偶通死循环），
+        // 2 次累计检测窗口 ≤ 7.8s（仍低于 Go 客户端 10s TLSHandshakeTimeout）。
         let consecutive = self.fails.load(Ordering::Relaxed);
         let kernel_cut = if consecutive == 0 {
-            timeout.saturating_add(1500).clamp(2000, 3500)
+            timeout.saturating_add(2000).clamp(2800, 4000)
         } else {
-            timeout.saturating_add(2000).clamp(2500, 4000)
+            timeout.saturating_add(1800).clamp(2500, 3800)
         };
         match self
             .client
@@ -427,9 +428,6 @@ impl ActiveHealthGuard {
             Ok(rtt) => {
                 self.fails.store(0, Ordering::Relaxed);
                 self.no_candidate_logged.store(false, Ordering::Relaxed);
-                if let Ok(mut s) = self.suspect_suppressed_for.lock() {
-                    *s = None;
-                }
                 {
                     let mut w = self.window.lock().unwrap_or_else(|e| e.into_inner());
                     w.prune(now, self.cfg.window_ms);
@@ -541,10 +539,14 @@ impl ActiveHealthGuard {
             return match self.selector.run_once().await {
                 Decision::Switch { to, emergency, .. } => {
                     self.no_candidate_logged.store(false, Ordering::Relaxed);
+                    if let Ok(mut s) = self.suspect_suppressed_for.lock() {
+                        *s = None;
+                    }
                     {
                         let mut t = self.table.write().await;
-                        t.demote_failed_active(&from, class, now_ms());
-                        t.pin_active(&to, now_ms());
+                        let now = now_ms();
+                        t.demote_failed_active(&from, class, now);
+                        t.pin_active_deferred(&to, now);
                     }
                     // selector.run_once() 在 emergency=true 时已清理失效节点连接；
                     // 若因节点不在表等边界情况走了非 emergency 分支但守卫已确认失效，补一次定向清理。
@@ -613,8 +615,9 @@ impl ActiveHealthGuard {
                                 }
                                 {
                                     let mut t = self.table.write().await;
-                                    t.demote_failed_active(&from, class, now_ms());
-                                    t.pin_active(&to, now_ms());
+                                    let now = now_ms();
+                                    t.demote_failed_active(&from, class, now);
+                                    t.pin_active_deferred(&to, now);
                                 }
                                 // 地区组/自定义组均配置为 interrupt_exist_connections=false，
                                 // 故障转移后需定向切断仍挂在已失效叶子节点上的存量连接。
@@ -698,13 +701,17 @@ impl ActiveHealthGuard {
             while !self.stopped.load(Ordering::Relaxed) {
                 let out = self.run_once().await;
                 if let GuardOutcome::Suspect { node, fails } = &out {
-                    let suppressed = self
-                        .suspect_suppressed_for
-                        .lock()
-                        .ok()
-                        .and_then(|g| g.clone())
-                        .map(|(n, ts)| n == *node && now_ms().saturating_sub(ts) < 30_000)
-                        .unwrap_or(false);
+                    let now = now_ms();
+                    let suppressed = {
+                        let mut s = self.suspect_suppressed_for.lock().unwrap_or_else(|e| e.into_inner());
+                        let is_dup = s
+                            .as_ref()
+                            .is_some_and(|(n, ts)| n == node && now.saturating_sub(*ts) < 60_000);
+                        if !is_dup {
+                            *s = Some((node.clone(), now));
+                        }
+                        is_dup
+                    };
                     if !suppressed {
                         log::info!(
                             "[guard] 当前节点探测失败 {}/{}",

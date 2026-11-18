@@ -765,11 +765,46 @@ impl ProbeScheduler {
         self.plane.measure_node(tag, &url, timeout, reuse).await
     }
 
+    /// 将单条轻平面探测结果写回节点表，返回是否产生了应落盘的状态变更。
+    /// 若在途探测发起期间（`round_started_at` 之后）该节点已被健康守卫等路径标记失效，
+    /// 或节点当前仍处于 `Cooling` 退避期内，则忽略旧的 `Success` 结果，防止已淘汰节点“死灰复燃”。
+    fn apply_probe_outcome(
+        node: &mut super::table::NodeProbe,
+        tag: &str,
+        outcome: ProbeOutcome,
+        round_started_at: i64,
+        write_now: i64,
+    ) -> bool {
+        match outcome {
+            ProbeOutcome::Success(rtt) => {
+                let failed_since_dispatch = node
+                    .last_failed_at
+                    .is_some_and(|f| f >= round_started_at);
+                let in_cooling_backoff =
+                    node.tier == super::table::ProbeTier::Cooling && node.next_due_at > write_now;
+                if failed_since_dispatch || in_cooling_backoff {
+                    log::debug!(
+                        "[probe] 忽略节点 [{}] 在途探测成功结果：测量期间已被标记失效或处于冷却退避",
+                        tag
+                    );
+                    false
+                } else {
+                    node.record_success(rtt, write_now);
+                    true
+                }
+            }
+            ProbeOutcome::Failure(c) => {
+                node.record_failure(c, write_now);
+                true
+            }
+        }
+    }
+
     /// 执行一轮探测：取到期节点 → 受控并发探测 → 回写结果
     ///
     /// 返回本轮实际探测数量。`max_per_round` 保证单轮突发受控。
     pub async fn run_once(&self) -> usize {
-        let now = now_ms();
+        let round_started_at = now_ms();
 
         // 自愈 + 端口映射同步（与手动批共用同一入口，见 ensure_plane）。
         // 失败已在内部告警；本轮探测照旧，下轮重试。
@@ -777,7 +812,7 @@ impl ProbeScheduler {
 
         let due: Vec<String> = {
             let mut t = self.table.write().await;
-            t.take_due(now, self.config.read().await.max_per_round)
+            t.take_due(round_started_at, self.config.read().await.max_per_round)
         };
         if due.is_empty() {
             return 0;
@@ -847,14 +882,20 @@ impl ProbeScheduler {
                 touched.push(tag);
             }
             for (tag, outcome) in results.drain(..) {
-                let now = now_ms();
+                let write_now = now_ms();
+                let mut changed = false;
                 if let Some(n) = t.get_mut(&tag) {
-                    match outcome {
-                        ProbeOutcome::Success(rtt) => n.record_success(rtt, now),
-                        ProbeOutcome::Failure(c) => n.record_failure(c, now),
-                    }
+                    changed = Self::apply_probe_outcome(
+                        n,
+                        &tag,
+                        outcome,
+                        round_started_at,
+                        write_now,
+                    );
                 }
-                touched.push(tag);
+                if changed {
+                    touched.push(tag);
+                }
             }
         }
         // 落盘本轮变化：重启后不必把 370 节点全部重探（只写变化的少数行）
@@ -1607,5 +1648,55 @@ mod tests {
         assert!(!sch.stopped.load(Ordering::SeqCst));
 
         sch.shutdown().await;
+    }
+
+    #[test]
+    fn stale_in_flight_success_does_not_resurrect_failed_cooling_node() {
+        use super::super::table::{FailureClass, NodeProbe, ProbeTier};
+
+        let round_started_at = 10_000;
+        let mut node = NodeProbe::new("node-a", round_started_at);
+        node.tier = ProbeTier::Cooling;
+        node.last_failed_at = Some(10_500);
+        node.next_due_at = 70_000;
+        node.fail_streak = 1;
+
+        // 1. 探测在 10_000 发起，10_500 守卫将其标死，11_000 在途探测成功返回 → 必须被忽略
+        let updated = ProbeScheduler::apply_probe_outcome(
+            &mut node,
+            "node-a",
+            ProbeOutcome::Success(42),
+            round_started_at,
+            11_000,
+        );
+        assert!(!updated, "已被标记失效/处于 Cooling 的节点不得因在途成功写回而复活");
+        assert_eq!(node.tier, ProbeTier::Cooling);
+        assert_eq!(node.last_ok_at, None);
+        assert_eq!(node.rtt_ms, None);
+
+        // 2. 当失败发生在调度之前且 Cooling 退避已到期，正常成功应允许恢复
+        node.next_due_at = 60_000;
+        let recovered = ProbeScheduler::apply_probe_outcome(
+            &mut node,
+            "node-a",
+            ProbeOutcome::Success(85),
+            80_000,
+            81_000,
+        );
+        assert!(recovered, "冷却到期后新一轮正常探测成功应允许恢复");
+        assert_eq!(node.tier, ProbeTier::Standby);
+        assert_eq!(node.rtt_ms, Some(85));
+
+        // 3. 节点明确探测失败时正常记入失败
+        let failed = ProbeScheduler::apply_probe_outcome(
+            &mut node,
+            "node-a",
+            ProbeOutcome::Failure(FailureClass::Timeout),
+            82_000,
+            82_500,
+        );
+        assert!(failed);
+        assert_eq!(node.rtt_ms, None);
+        assert_eq!(node.tier, ProbeTier::Cooling);
     }
 }
