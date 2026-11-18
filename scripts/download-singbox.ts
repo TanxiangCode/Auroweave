@@ -20,7 +20,7 @@ import { execSync } from 'node:child_process';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
-const VERSION = "1.14.2";
+const VERSION = "1.14.4";
 
 interface TargetConfig {
   platformName: string;

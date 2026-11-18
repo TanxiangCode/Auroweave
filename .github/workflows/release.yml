@@ -108,7 +108,7 @@ jobs:
         run: |
           set -euo pipefail
           ls -la src-tauri/sidecar-bin/macos-arm64/
-          test -x "src-tauri/sidecar-bin/macos-arm64/sing-box-1.14.2" \
+          test -x "src-tauri/sidecar-bin/macos-arm64/sing-box" \
             || (echo "::error::内核不可执行，检查 download:sing-box"; exit 1)
 
       - name: 校验版本号一致
