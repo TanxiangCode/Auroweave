@@ -284,11 +284,9 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = system::startup::apply_core_mode_with_fallback(&app_handle).await {
                     log::error!("[app] 核心自愈与拉起发生错误: {}", e);
+                    // 拉起失败兜底：仍按当前配置尝试协调探测管线生命周期
+                    probe::sync_probe_lifecycle(&app_handle).await;
                 }
-
-                // 探测面按需调度：若用户处于纯手动单节点模式且未开负载均衡，保持休眠不拉起第二进程；
-                // 仅在主选择器为 auto/地区组或开启负载均衡时拉起探测面
-                probe::sync_probe_lifecycle(&app_handle).await;
 
                 // 若开启了开机自启静默启动，隐藏窗口
                 let settings = commands::settings::settings_get_internal(&app_handle);

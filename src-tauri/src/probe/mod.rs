@@ -128,6 +128,14 @@ pub fn spawn_pipeline_refresh(app: &tauri::AppHandle) {
     });
 }
 
+/// 投递一次探测管线生命周期协调（按需拉起或休眠）
+pub fn spawn_probe_lifecycle_sync(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        sync_probe_lifecycle(&handle).await;
+    });
+}
+
 /// 端口覆盖缺口计数：请求 tag 里有多少不在平面映射中（批量入口预检的判据）
 pub fn count_uncovered(
     ports: &std::collections::HashMap<String, u16>,
@@ -216,6 +224,9 @@ pub fn pipeline_configs_from_settings(
 /// **被弃用的那个**——它的 switch_lock / 手选 pin / 挂起标志与真正在跑的选点器
 /// 完全脱钩，手选保护与切换互斥同时失效。
 static PIPELINE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+/// 本进程首次建立非空探测管线时从 `stats.dat` 回填历史探测延迟（避免冷启动健康度归零），
+/// 后续订阅刷新直接保留内存最新状态。
+static HISTORY_RESTORED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn pipeline_lock() -> &'static tokio::sync::Mutex<()> {
     PIPELINE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
@@ -267,13 +278,15 @@ pub async fn ensure_pipeline(
     let node_tags: std::collections::HashSet<String> =
         nodes.iter().map(|n| n.tag.clone()).collect();
     let _entry = pipeline_lock().lock().await;
+    let restore = restore_history
+        || !HISTORY_RESTORED.swap(true, std::sync::atomic::Ordering::SeqCst);
     let probe = app.state::<std::sync::Arc<ProbeScheduler>>().inner().clone();
     let settings = crate::commands::settings::settings_get_internal(app);
     let (probe_cfg, sel_cfg) = pipeline_configs_from_settings(&settings);
 
     let probe_url = probe_cfg.url.clone();
     probe.update_config(probe_cfg).await;
-    probe.refresh(nodes, restore_history).await?;
+    probe.refresh(nodes, restore).await?;
 
     // 选点器：缺位则补建，已存在则同步参数。两条路径都要走到守卫补建，
     // 旧实现在「已挂载」分支直接 return，守卫只在选点器新建那一路才存在。
@@ -411,12 +424,18 @@ pub async fn sync_probe_lifecycle(app: &tauri::AppHandle) {
             .filter(|s| !s.is_empty()),
         Err(e) => {
             log::debug!("[probe] 生命周期检查暂未连上 ClashAPI（保持现有探测态）: {}", e);
+            if !HISTORY_RESTORED.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = ensure_pipeline(app, true).await;
+            }
             return;
         }
     };
 
     let Some(now) = current_target else {
         log::debug!("[probe] 顶层 proxy 组尚无有效选中目标，跳过休眠判定");
+        if !HISTORY_RESTORED.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = ensure_pipeline(app, true).await;
+        }
         return;
     };
 
