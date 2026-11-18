@@ -90,6 +90,38 @@ pub fn effective_auto_update_interval_ms(sub: &Subscription) -> Option<i64> {
     }
 }
 
+/// 判断订阅在当前时刻是否应当触发后台自动更新，返回 `Some(interval_ms)` 表示到期应更新。
+/// 仅对处于激活状态（`is_active == true`）的远程订阅，或源文件已变更的激活本地文件订阅生效，
+/// 避免未启用的离线/内网备用订阅在后台反复重连报错。
+pub fn should_auto_update_subscription(
+    sub: &Subscription,
+    now_ms: i64,
+    retry_after_ms: Option<i64>,
+) -> Option<i64> {
+    if !sub.is_active {
+        return None;
+    }
+    let interval_ms = effective_auto_update_interval_ms(sub)?;
+    let is_remote = sub.source_type == "remote";
+    let is_local_modified =
+        sub.source_type == "local_file" && is_local_file_modified_since(sub);
+    if !is_remote && !is_local_modified {
+        return None;
+    }
+    if let Some(next_retry_at) = retry_after_ms {
+        if now_ms < next_retry_at {
+            return None;
+        }
+    }
+    let last_up = sub.last_updated.unwrap_or(0);
+    // 若上次刷新收尾写盘发生在 tick 后数秒，加入 30s 容差避免每周期多顺延一拍
+    let due_threshold = interval_ms.saturating_sub(AUTO_UPDATE_DUE_TOLERANCE_MS);
+    if now_ms - last_up < due_threshold {
+        return None;
+    }
+    Some(interval_ms)
+}
+
 /// 统一规范化 `(minutes, hours)` 写入值：优先消费 `minutes`，仅传 `hours` 时同步写入兼容字段
 fn normalize_interval_fields(
     minutes: Option<u32>,
@@ -2111,34 +2143,15 @@ pub fn start_auto_update_scheduler(app_handle: AppHandle) {
             let now_ms = chrono::Utc::now().timestamp_millis();
 
             for sub in subs {
-                let Some(interval_ms) = effective_auto_update_interval_ms(&sub) else {
+                let retry_after = retry_backoff.get(&sub.id).map(|&(_, ts)| ts);
+                let Some(interval_ms) = should_auto_update_subscription(&sub, now_ms, retry_after) else {
                     continue;
                 };
-                let is_remote = sub.source_type == "remote";
-                let is_local_modified =
-                    sub.source_type == "local_file" && is_local_file_modified_since(&sub);
-                if !is_remote && !is_local_modified {
-                    continue;
-                }
-
-                if let Some(&(_, next_retry_at)) = retry_backoff.get(&sub.id) {
-                    if now_ms < next_retry_at {
-                        continue;
-                    }
-                }
-
-                let last_up = sub.last_updated.unwrap_or(0);
-                // 若上次刷新收尾写盘发生在 tick 后数秒，加入 30s 容差避免每周期多顺延一拍
-                let due_threshold = interval_ms.saturating_sub(AUTO_UPDATE_DUE_TOLERANCE_MS);
-                if now_ms - last_up < due_threshold {
-                    continue;
-                }
 
                 let mins = interval_ms / 60_000;
                 log::info!(
-                    "[auto_updater] 订阅 {}（{}）到达静默更新周期 ({} 分钟)，开始后台更新...",
+                    "[auto_updater] 订阅 {} 到达静默更新周期 ({} 分钟)，开始后台更新...",
                     sub.name,
-                    if sub.is_active { "活跃" } else { "备用" },
                     mins
                 );
                 let app_clone = app_handle.clone();
@@ -2367,5 +2380,24 @@ mod tests {
         assert_eq!(next_retry_backoff_ms(3), 1_800_000);
         assert_eq!(next_retry_backoff_ms(4), 3_600_000);
         assert_eq!(next_retry_backoff_ms(8), 7_200_000);
+
+        // 非激活订阅（哪怕配置了自动更新周期）不应在后台自动更新
+        sub.auto_update_interval_minutes = Some(60);
+        sub.last_updated = Some(1_000_000);
+        sub.is_active = false;
+        assert_eq!(should_auto_update_subscription(&sub, 10_000_000, None), None);
+
+        // 激活订阅到达（interval - 30s 容差）后允许触发，未过退避期前跳过
+        sub.is_active = true;
+        let due_ms = 1_000_000 + 3_600_000 - AUTO_UPDATE_DUE_TOLERANCE_MS;
+        assert_eq!(should_auto_update_subscription(&sub, due_ms - 1, None), None);
+        assert_eq!(
+            should_auto_update_subscription(&sub, due_ms, Some(due_ms + 60_000)),
+            None
+        );
+        assert_eq!(
+            should_auto_update_subscription(&sub, due_ms, None),
+            Some(3_600_000)
+        );
     }
 }
