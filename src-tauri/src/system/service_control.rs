@@ -465,23 +465,35 @@ pub async fn stop_direct_tun_task() -> Result<(), String> {
     let pre_svc_pid = read_core_pid_file("svc.pid");
     let protected_service_pid = crate::system::process::service_host_pid(win::SERVICE_NAME);
 
-    if let Ok(resp) = crate::core::ipc_client::send_ipc_request("SHUTDOWN_DAEMON", None).await {
-        if resp.success {
-            log::info!("已通过 IPC 发送 SHUTDOWN_DAEMON，等待提权守护进程退出...");
-            for _ in 0..15 {
-                tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-                let (daemon_alive, sb_alive) =
-                    crate::system::process::check_direct_tun_processes_alive(
-                        pre_svc_pid,
-                        pre_sb_pid,
-                        protected_service_pid,
-                    );
-                if !daemon_alive && !sb_alive {
-                    log::info!("IPC SHUTDOWN_DAEMON 优雅停止完成");
-                    return Ok(());
+    let (pre_daemon_alive, pre_sb_alive) = crate::system::process::check_direct_tun_processes_alive(
+        pre_svc_pid,
+        pre_sb_pid,
+        protected_service_pid,
+    );
+    if !pre_daemon_alive && !pre_sb_alive {
+        log::debug!("未检测到运行中的计划任务 TUN 守护或主内核进程，跳过冷启动清理");
+        return Ok(());
+    }
+
+    if pre_daemon_alive {
+        if let Ok(resp) = crate::core::ipc_client::send_ipc_request("SHUTDOWN_DAEMON", None).await {
+            if resp.success {
+                log::info!("已通过 IPC 发送 SHUTDOWN_DAEMON，等待提权守护进程退出...");
+                for _ in 0..15 {
+                    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+                    let (daemon_alive, sb_alive) =
+                        crate::system::process::check_direct_tun_processes_alive(
+                            pre_svc_pid,
+                            pre_sb_pid,
+                            protected_service_pid,
+                        );
+                    if !daemon_alive && !sb_alive {
+                        log::info!("IPC SHUTDOWN_DAEMON 优雅停止完成");
+                        return Ok(());
+                    }
                 }
+                log::warn!("IPC SHUTDOWN_DAEMON 等待超时，降级执行 schtasks /end 与进程清理");
             }
-            log::warn!("IPC SHUTDOWN_DAEMON 等待超时，降级执行 schtasks /end 与进程清理");
         }
     }
 

@@ -83,7 +83,11 @@ pub async fn send_ipc_request(action: &str, config_content: Option<&str>) -> Res
         let mut client = match tokio::net::windows::named_pipe::ClientOptions::new().open(PIPE_NAME) {
             Ok(c) => c,
             Err(e) => {
-                log::error!("[ipc_client] 无法打开具名管道连接: {}", e);
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    log::debug!("[ipc_client] 具名管道尚未创建（服务/守护进程未运行）: {}", e);
+                } else {
+                    log::error!("[ipc_client] 无法打开具名管道连接: {}", e);
+                }
                 return Err(format!("无法连接至服务控制管道 (可能服务未运行): {}", e));
             }
         };
