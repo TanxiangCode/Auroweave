@@ -22,8 +22,6 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// 健康成员判定窗口：与默认 Standby 衍生 fresh_ms 对齐（8 分钟内有成功记录）
-const FRESH_MS: i64 = super::effective_fresh_ms(super::DEFAULT_STANDBY_INTERVAL_MS);
 /// 管理器 tick：轮换到期检查粒度（间隔下限 10s，tick 5s 足够精确）
 const TICK_MS: u64 = 5_000;
 
@@ -182,9 +180,10 @@ impl LoadBalanceManager {
         if members.len() < 2 {
             return false;
         }
+        let fresh_ms = self.selector.config().await.fresh_ms;
         let healthy: Vec<String> = {
             let t = self.table.read().await;
-            t.fresh_success_members(&members, now, FRESH_MS)
+            t.fresh_success_members(&members, now, fresh_ms)
         };
         let last_rotated_tag = self
             .last_rotated

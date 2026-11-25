@@ -487,6 +487,9 @@ pub fn speed_weight_factor(download_bps: Option<u64>, tested_at: Option<i64>, no
 /// 存储代价可接受：370 节点 × 32 × 2B ≈ 24KB（持久化后同一量级）。
 pub const RTT_SAMPLE_CAP: usize = 32;
 
+/// 选点稳定延迟中位数窗口：取最近 N 次成功样本（奇数免插值，抗 1~2 次离群抖动且快速响应线路变化）
+pub const STABLE_RTT_WINDOW: usize = 5;
+
 impl NodeProbe {
     pub fn new(tag: &str, now: i64) -> Self {
         Self::with_intervals(tag, now, TierIntervals::default())
@@ -672,14 +675,16 @@ impl NodeProbe {
         self.rtt_ms
     }
 
-    /// 稳定延迟估计：样本充足时取近期成功样本的**中位数**，否则退回最近一次值
+    /// 稳定延迟估计：样本充足时取最近 `STABLE_RTT_WINDOW` 次成功样本的**中位数**，否则退回最近一次值
     ///
     /// 选点输入若是「最后一次成功 RTT」单样本，抖动节点一次偶发低值即可成为
-    /// 全场最优，随后被切走、恢复常态后又切回——形成以驻留期为周期的 A↔B 振荡。
-    /// 中位数对单次离群值免疫（4+ 样本中 1 个离群点无法改变中位数位置）。
+    /// 全场最优，随后被切走、恢复常态后又切回——形成以驻留期为周期的 A↔B 振荡；
+    /// 若取全部 32 样本，则会因过往数小时的高延迟历史锁死当前好节点。
+    /// 因此仅取最近 5 个样本：既能免疫 1~2 次偶发离群值，又能快速响应真实线路改善。
     pub fn stable_rtt(&self) -> Option<u16> {
         if self.rtt_samples.len() >= 4 {
-            let mut v: Vec<u16> = self.rtt_samples.clone();
+            let start = self.rtt_samples.len().saturating_sub(STABLE_RTT_WINDOW);
+            let mut v: Vec<u16> = self.rtt_samples[start..].to_vec();
             v.sort_unstable();
             let mid = v.len() / 2;
             Some(if v.len() % 2 == 0 {
@@ -2096,5 +2101,25 @@ mod empirical_timeout_tests {
         assert_eq!(cold.rtt_ms, Some(456));
         assert_eq!(cold.rtt_samples, vec![456]);
         assert_eq!(cold.tier, ProbeTier::Active);
+    }
+
+    #[test]
+    fn stable_rtt_uses_recent_window_not_stale_history() {
+        let now = 1_000_000_000i64;
+        let mut n = NodeProbe::new("node", now);
+        // 写入 20 个历史高延迟样本（如冷连接或晚高峰遗留样本）
+        for _ in 0..20 {
+            n.record_success(500, now);
+        }
+        // 随后连续 5 个近期样本恢复为低延迟（其中含 1 个偶发抖动 320ms）
+        for rtt in [175u16, 185, 320, 180, 190] {
+            n.record_success(rtt, now + 1000);
+        }
+        assert_eq!(n.rtt_samples.len(), 25, "全量样本仍应保留以供自适应超时计算");
+        assert_eq!(
+            n.stable_rtt(),
+            Some(185),
+            "选点中位数必须只取最近 5 个样本并过滤其中单次离群抖动"
+        );
     }
 }

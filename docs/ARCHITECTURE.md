@@ -150,9 +150,9 @@ src-tauri/src/
 │   ├── scheduler.rs          # ProbePlane（端口映射 + in-flight 合流 + 并发预算）+
 │   │                         #   分层/抖动/退避调度循环、measure_latency 统一测量口径
 │   ├── table.rs              # ProbeTable：Active/Standby/Cooling 三层、FailureClass 退避、
-│   │                         #   32 样本中位数稳定延迟（选点输入）
-│   ├── selector.rs           # AutoSelector：按表决策 auto 组、驻留窗口、用户手选 pin、
-│   │                         #   紧急回退、挂起标志
+│   │                         #   32 样本经验 p95 超时与最近 5 样本中位数稳定延迟（选点输入）+ 吞吐测速加权评分
+│   ├── selector.rs           # AutoSelector：按表动态跟随托管优选组（auto / *-auto / urltest 型自定义组）、
+│   │                         #   驻留窗口、用户手选 pin、紧急回退、挂起标志
 │   ├── guard.rs              # ActiveHealthGuard：测**用户真实生效出口**（主实例），
 │   │                         #   连续失败 + 窗口失败率双判据，路径感知故障转移
 │   └── load_balance.rs       # balance 组应用侧出口轮换

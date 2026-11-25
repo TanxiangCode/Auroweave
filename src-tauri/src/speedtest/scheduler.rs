@@ -406,7 +406,7 @@ async fn run_selector_loop(
                 .unwrap_or_else(|_| zero_result())
         };
 
-        // 3. 更新缓存 + 落库 + 联动探测表测速权重
+        // 3. 更新缓存 + 仅对有效测速落库与联动探测表测速权重（0 bps 失败不污染历史与权重）
         cache.lock().unwrap_or_else(|e| e.into_inner()).insert(node_tag.clone(), res.clone());
         if res.download_bps > 0 || res.upload_bps > 0 {
             crate::probe::on_throughput_measured(
@@ -415,8 +415,8 @@ async fn run_selector_loop(
                 res.download_bps,
                 res.tested_at,
             );
+            persist_one((node_tag.clone(), res.clone()));
         }
-        persist_one((node_tag.clone(), res.clone()));
         *done_index += 1;
 
         let _ = app.emit(

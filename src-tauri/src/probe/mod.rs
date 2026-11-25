@@ -536,11 +536,12 @@ pub fn on_throughput_measured(
         let need_latency_refresh = {
             let table = sch.table();
             let mut t = table.write().await;
-            t.update_speed(&tag, download_bps, tested_at);
             if download_bps > 0 {
+                t.update_speed(&tag, download_bps, tested_at);
                 t.get(&tag)
                     .is_some_and(|n| n.rtt_ms.is_none() || n.last_probe_failed())
             } else {
+                // 失败的 0 bps 测速不得覆盖内存中已有的正速度权重
                 false
             }
         };
