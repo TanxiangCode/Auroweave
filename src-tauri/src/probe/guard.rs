@@ -71,7 +71,8 @@
 use super::selector::{AutoSelector, Decision};
 use super::table::{AdaptiveTimeout, FailureClass, ProbeTable};
 use crate::core::clash_api::{ClashApiClient, DelayTestError, EffectivePath};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -273,7 +274,14 @@ pub struct ActiveHealthGuard {
     suspect_suppressed_for: std::sync::Mutex<Option<(String, i64)>>,
     /// 故障转移切换监听器（供负载均衡等组件协同感知）
     switch_listener: std::sync::RwLock<Option<Arc<dyn Fn(&str, &str) + Send + Sync>>>,
+    /// 延迟增量同步监听器（与后台探测共用事件流，节流推送当前活跃节点的实测延迟）
+    latency_sync_listener: std::sync::Mutex<Option<super::LatencySyncListener>>,
+    /// 上次同步当前节点延迟的时间戳（毫秒），用于稳态 15 秒节流
+    last_latency_sync_at: AtomicI64,
 }
+
+/// 健康守卫稳态同步最小间隔（毫秒）：避免 1Hz 检测高频向前端发 IPC 事件
+const GUARD_LATENCY_SYNC_THROTTLE_MS: i64 = 15_000;
 
 impl ActiveHealthGuard {
     pub fn new(
@@ -297,6 +305,8 @@ impl ActiveHealthGuard {
             no_candidate_logged: AtomicBool::new(false),
             suspect_suppressed_for: std::sync::Mutex::new(None),
             switch_listener: std::sync::RwLock::new(None),
+            latency_sync_listener: std::sync::Mutex::new(None),
+            last_latency_sync_at: AtomicI64::new(0),
         }
     }
 
@@ -323,6 +333,37 @@ impl ActiveHealthGuard {
     {
         let mut l = self.switch_listener.write().unwrap_or_else(|e| e.into_inner());
         *l = Some(Arc::new(listener));
+    }
+
+    /// 注册延迟增量同步监听器（推送当前活跃节点实测延迟）
+    pub fn set_latency_sync_listener<F>(&self, listener: F)
+    where
+        F: Fn(HashMap<String, u32>) + Send + Sync + 'static,
+    {
+        let mut slot = self
+            .latency_sync_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = Some(Arc::new(listener));
+    }
+
+    /// 节流推送当前节点的实测延迟；`force=true`（节点失效写 0）立即推送
+    fn notify_latency_sync(&self, tag: &str, delay_ms: u32, force: bool, now: i64) {
+        let prev = self.last_latency_sync_at.load(Ordering::Relaxed);
+        if !force && now - prev < GUARD_LATENCY_SYNC_THROTTLE_MS {
+            return;
+        }
+        let listener = self
+            .latency_sync_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = listener {
+            self.last_latency_sync_at.store(now, Ordering::Relaxed);
+            let mut map = HashMap::with_capacity(1);
+            map.insert(tag.to_string(), delay_ms);
+            cb(map);
+        }
     }
 
     /// 自适应超时推导器（供测试与调参查看）
@@ -441,6 +482,7 @@ impl ActiveHealthGuard {
                 if let Some(n) = self.table.write().await.get_mut(&current) {
                     n.record_observed(rtt, now);
                 }
+                self.notify_latency_sync(&current, rtt as u32, false, now);
                 GuardOutcome::Healthy {
                     node: current,
                     rtt_ms: rtt,
@@ -483,9 +525,11 @@ impl ActiveHealthGuard {
                     Some(503) => FailureClass::Unreachable,
                     _ => FailureClass::Unknown,
                 };
+                let fail_now = now_ms();
                 if let Some(node) = self.table.write().await.get_mut(&current) {
-                    node.record_failure(class, now_ms());
+                    node.record_failure(class, fail_now);
                 }
+                self.notify_latency_sync(&current, 0, true, fail_now);
                 let reason = if window_hit && n < self.cfg.fail_threshold.max(1) {
                     format!(
                         "{}s 窗口失败率 {:.0}%",

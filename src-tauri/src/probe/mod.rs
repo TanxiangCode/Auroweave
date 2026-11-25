@@ -67,10 +67,28 @@ pub(crate) fn is_auto_probe_target(now: &str) -> bool {
     now == "auto" || now.ends_with("-auto") || now == "balance" || now.starts_with("custom-")
 }
 
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 /// 探测结果事件名（前端实时刷新延迟列表）
 pub const PROBE_PROGRESS_EVENT: &str = "probe-progress";
+
+/// 后台自动探测 / 健康守卫延迟增量同步事件名（静默刷新前端 latencyMap，不触发批量进度条）
+pub const PROBE_LATENCY_SYNC_EVENT: &str = "probe-latency-sync";
+
+/// 后端延迟增量同步回调类型（nodeTag -> ms，0 表示超时/失败）
+pub type LatencySyncListener =
+    std::sync::Arc<dyn Fn(std::collections::HashMap<String, u32>) + Send + Sync>;
+
+/// 向前端推送后端延迟表的增量变化（由调度器与健康守卫共用）
+pub(crate) fn emit_probe_latency_sync(
+    app: &tauri::AppHandle,
+    updates: std::collections::HashMap<String, u32>,
+) {
+    if updates.is_empty() {
+        return;
+    }
+    let _ = app.emit(PROBE_LATENCY_SYNC_EVENT, updates);
+}
 
 /// 健康守卫句柄槽（managed state）：Exit 停止、ensure_pipeline 补建
 #[derive(Default)]
@@ -144,13 +162,32 @@ pub fn count_uncovered(
     tags.iter().filter(|t| !ports.contains_key(*t)).count()
 }
 
+/// 仅按需初始化/刷新轻平面（不启动后台轮询与守卫），供纯手动模式下临时测延迟/解锁使用
+async fn ensure_plane_initialized(
+    app: &tauri::AppHandle,
+    sch: &ProbeScheduler,
+) -> Result<(), crate::error::AppError> {
+    let nodes = crate::commands::subscription::collect_active_outbounds()?;
+    if nodes.is_empty() {
+        return Err(crate::error::AppError::Validation(
+            "当前无活跃订阅节点，无法初始化探测面".to_string(),
+        ));
+    }
+    let _entry = pipeline_lock().lock().await;
+    let restore = !HISTORY_RESTORED.swap(true, std::sync::atomic::Ordering::SeqCst);
+    let settings = crate::commands::settings::settings_get_internal(app);
+    let (probe_cfg, _) = pipeline_configs_from_settings(&settings);
+    sch.update_config(probe_cfg).await;
+    sch.refresh(nodes, restore).await
+}
+
 /// 批量入口自愈：确保平面就绪**且端口映射覆盖请求的 tag 集**
 ///
 /// `ensure_plane` 的「就绪」只代表进程活着 + 内存里有快照，快照可能停在旧订阅
-/// 上（排他切换时内核未运行、刷新投递失败等）。这里做一层兜底：请求 tag 有
-/// 缺口 → 重读订阅刷新探测管线（`ensure_pipeline` 幂等，指纹变了才会重启
-/// test-core，约 3s）→ 再确认一次。刷新后仍缺的 tag 属订阅池外/已下线，
-/// 由调用方按各自语义处理（延迟批记失败、解锁批走 selector 降级）。
+/// 上（排他切换时内核未运行、刷新投递失败等）或尚未初始化（纯手动模式启动即休眠）。
+/// 这里做一层按需自愈兜底：先尝试 `ensure_plane`，若尚未初始化或请求 tag 有缺口，
+/// 则重读订阅按需刷新轻平面（不强行拉起后台轮询）再确认一次。刷新后仍缺的 tag
+/// 属订阅池外/已下线，由调用方按各自语义处理（延迟批记失败、解锁批走 selector 降级）。
 ///
 /// 返回 Err = 平面始终拉不起来（含刷新失败），调用方走整批降级/报错路径。
 pub async fn ensure_plane_covering(
@@ -165,17 +202,21 @@ pub async fn ensure_plane_covering(
             "探测管线未初始化（无调度器状态）".to_string(),
         ));
     };
-    sch.ensure_plane().await?;
+    if let Err(e) = sch.ensure_plane().await {
+        log::info!("[probe] 探测面未就绪（{}），按需初始化轻平面...", e);
+        ensure_plane_initialized(app, &sch).await?;
+        sch.ensure_plane().await?;
+    }
     let missing = count_uncovered(&sch.plane().ports_snapshot().await, tags);
     if missing == 0 {
         return Ok(sch.plane());
     }
     log::warn!(
-        "[probe] 平面快照疑似过期：{} 个请求 tag 不在端口映射（共 {} 个），刷新探测管线后重试",
+        "[probe] 平面快照疑似过期：{} 个请求 tag 不在端口映射（共 {} 个），按需刷新探测面后重试",
         missing,
         tags.len()
     );
-    ensure_pipeline(app, false).await?;
+    ensure_plane_initialized(app, &sch).await?;
     sch.ensure_plane().await?;
     let missing = count_uncovered(&sch.plane().ports_snapshot().await, tags);
     if missing > 0 {
@@ -281,6 +322,12 @@ pub async fn ensure_pipeline(
     let restore = restore_history
         || !HISTORY_RESTORED.swap(true, std::sync::atomic::Ordering::SeqCst);
     let probe = app.state::<std::sync::Arc<ProbeScheduler>>().inner().clone();
+    {
+        let sync_app = app.clone();
+        probe.set_latency_sync_listener(move |updates| {
+            emit_probe_latency_sync(&sync_app, updates);
+        });
+    }
     let settings = crate::commands::settings::settings_get_internal(app);
     let (probe_cfg, sel_cfg) = pipeline_configs_from_settings(&settings);
 
@@ -363,6 +410,12 @@ pub async fn ensure_pipeline(
                 probe.table(),
                 sel.clone(),
             ));
+            {
+                let sync_app = app.clone();
+                guard.set_latency_sync_listener(move |updates| {
+                    emit_probe_latency_sync(&sync_app, updates);
+                });
+            }
             let app_handle = app.clone();
             guard.set_switch_listener(move |group: &str, node: &str| {
                 if group == "balance" {
@@ -450,6 +503,73 @@ pub async fn sync_probe_lifecycle(app: &tauri::AppHandle) {
         probe.inner().shutdown().await;
         log::info!("[probe] 用户处于纯手动单节点模式（{}），探测面内核已按需休眠回收", now);
     }
+}
+
+/// 吞吐测速完成联动：
+/// 1. 将下载速度与测速时间同步写入内存 `ProbeTable`，供自动优选测速加权立即生效；
+/// 2. 若节点跑出了有效下载速度（`download_bps > 0`），但当前在探测表中仍处于
+///    「无有效延迟/上次探测失败（超时）」状态，自动在后台补测一次轻平面延迟并
+///    通过 `latency-test-progress` 刷新前端展示，消除「有速度却显示超时」的割裂感。
+pub fn on_throughput_measured(
+    app: &tauri::AppHandle,
+    tag: String,
+    download_bps: u64,
+    tested_at: i64,
+) {
+    let Some(sch) = app
+        .try_state::<std::sync::Arc<ProbeScheduler>>()
+        .map(|s| s.inner().clone())
+    else {
+        return;
+    };
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let need_latency_refresh = {
+            let table = sch.table();
+            let mut t = table.write().await;
+            t.update_speed(&tag, download_bps, tested_at);
+            if download_bps > 0 {
+                t.get(&tag)
+                    .is_some_and(|n| n.rtt_ms.is_none() || n.last_probe_failed())
+            } else {
+                false
+            }
+        };
+
+        if !need_latency_refresh {
+            return;
+        }
+
+        // 确保常驻探测面在线后补测单节点延迟（纯手动模式下也按需拉起轻平面）
+        if ensure_plane_covering(&app_handle, std::slice::from_ref(&tag)).await.is_err() {
+            return;
+        }
+        if let Some(scheduler::ProbeOutcome::Success(rtt)) = sch.measure_node(&tag).await {
+            let now = chrono::Utc::now().timestamp_millis();
+            {
+                let table = sch.table();
+                let mut t = table.write().await;
+                if let Some(n) = t.get_mut(&tag) {
+                    n.record_success(rtt, now);
+                }
+            }
+            let _ = app_handle.emit(
+                "latency-test-progress",
+                crate::commands::speedtest::LatencyProgressPayload {
+                    current_index: 1,
+                    total: 1,
+                    current_node: tag.clone(),
+                    delay: rtt,
+                },
+            );
+            log::info!(
+                "[probe] 节点 [{}] 吞吐测速有速度({} B/s)，已联动补测恢复延迟状态: {}ms",
+                tag,
+                download_bps,
+                rtt
+            );
+        }
+    });
 }
 
 #[cfg(test)]

@@ -428,6 +428,53 @@ pub struct NodeProbe {
     /// 超时能自动适配任意机场（而非只适配本机实测数据）的关键。
     /// 只存成功样本：失败节点没有「延迟」可言。
     pub rtt_samples: Vec<u16>,
+    /// 最近一次有效吞吐测速下载速度（字节/秒；None 表示尚未测速）
+    #[serde(default)]
+    pub download_bps: Option<u64>,
+    /// 最近一次吞吐测速时间戳（毫秒；用于计算时间衰减）
+    #[serde(default)]
+    pub speed_tested_at: Option<i64>,
+}
+
+/// 测速权重有效期（7 天）：超过该时长后权重完全衰减回中性 1.0，避免陈旧测速长期绑架选点
+pub const SPEED_WEIGHT_MAX_AGE_MS: i64 = 7 * 24 * 3600 * 1000;
+/// 高速节点最大等效延迟折扣因子（0.60 = 最多折算 40% 延迟优势，防止极高延迟节点强行反超低延迟节点）
+pub const SPEED_MIN_FACTOR: f64 = 0.60;
+/// 低速/0 速节点最大等效延迟惩罚因子（1.25 = 适度惩罚，避开低延迟但无带宽的假快节点）
+pub const SPEED_SLOW_PENALTY_MAX: f64 = 1.25;
+/// 测速权重中性基准带宽（Mbps）：低于此值轻度惩罚，高于此值按对数平滑折扣
+const SPEED_NEUTRAL_MBPS: f64 = 5.0;
+/// 测速折扣封顶带宽（Mbps）：达到或超过该速度时取得最大折扣 `SPEED_MIN_FACTOR`
+const SPEED_CAP_MBPS: f64 = 500.0;
+
+/// 计算吞吐测速对延迟评分的乘数因子（纯函数，便于单测）
+///
+/// - 因子 `< 1.0` 表示高速加权（等效延迟更低、更优先）；
+/// - 因子 `== 1.0` 表示中性（无测速记录或已过期，完全退化为纯延迟排序）；
+/// - 因子 `> 1.0` 表示极慢/0 速轻度惩罚。
+pub fn speed_weight_factor(download_bps: Option<u64>, tested_at: Option<i64>, now: i64) -> f64 {
+    let (Some(bps), Some(ts)) = (download_bps, tested_at) else {
+        return 1.0;
+    };
+    let age = (now - ts).max(0);
+    if age >= SPEED_WEIGHT_MAX_AGE_MS {
+        return 1.0;
+    }
+
+    let mbps = (bps as f64) * 8.0 / 1_000_000.0;
+    let base_factor = if mbps < SPEED_NEUTRAL_MBPS {
+        SPEED_SLOW_PENALTY_MAX
+            - (mbps / SPEED_NEUTRAL_MBPS) * (SPEED_SLOW_PENALTY_MAX - 1.0)
+    } else {
+        let norm = ((mbps / SPEED_NEUTRAL_MBPS).ln()
+            / (SPEED_CAP_MBPS / SPEED_NEUTRAL_MBPS).ln())
+        .clamp(0.0, 1.0);
+        1.0 - norm * (1.0 - SPEED_MIN_FACTOR)
+    };
+
+    // 在有效期内随时间流逝向 1.0 线性衰减
+    let freshness = 1.0 - (age as f64 / SPEED_WEIGHT_MAX_AGE_MS as f64);
+    1.0 + (base_factor - 1.0) * freshness
 }
 
 /// RTT 样本环形容量
@@ -459,6 +506,8 @@ impl NodeProbe {
                 + Self::jitter_offset(tag, intervals.standby_ms),
             intervals,
             rtt_samples: Vec::with_capacity(RTT_SAMPLE_CAP),
+            download_bps: None,
+            speed_tested_at: None,
         }
     }
 
@@ -575,6 +624,18 @@ impl NodeProbe {
         }
     }
 
+    /// 导出给前端展示的延迟值：
+    /// - 最近一次探测失败 → `Some(0)`（前端显示「超时」）
+    /// - 最近一次探测成功 → `Some(rtt_ms as u32)`（> 0）
+    /// - 从未探测过 → `None`（前端显示「未测」）
+    pub fn display_latency_ms(&self) -> Option<u32> {
+        if self.last_probe_failed() {
+            Some(0)
+        } else {
+            self.rtt_ms.filter(|&r| r > 0).map(u32::from)
+        }
+    }
+
     /// 计算下次探测时间（基准间隔 × 退避倍数 × 抖动）
     fn schedule_next(&mut self, now: i64, class: Option<FailureClass>) {
         let base = self.base_interval_ms();
@@ -632,6 +693,25 @@ impl NodeProbe {
             return None;
         }
         self.stable_rtt()
+    }
+
+    /// 记录一次吞吐测速结果（仅更新速率权重缓存，不改变节点探活健康态）
+    pub fn record_speed(&mut self, download_bps: u64, tested_at: i64) {
+        self.download_bps = Some(download_bps);
+        self.speed_tested_at = Some(tested_at);
+    }
+
+    /// 计算带测速权重的等效延迟评分，返回 `(real_rtt_ms, weighted_score_ms)`
+    ///
+    /// 仍以 `effective_rtt_stable` 为健康准入门槛：非新鲜/失效节点返回 `None`，
+    /// 测速再快的死节点也绝不参与优选。无测速记录或记录过期时 `weighted_score_ms == real_rtt_ms`。
+    pub fn effective_score_ms(&self, now: i64, max_age_ms: i64) -> Option<(u16, u16)> {
+        let real_rtt = self.effective_rtt_stable(now, max_age_ms)?;
+        let factor = speed_weight_factor(self.download_bps, self.speed_tested_at, now);
+        let score = ((real_rtt as f64) * factor)
+            .round()
+            .clamp(1.0, u16::MAX as f64) as u16;
+        Some((real_rtt, score))
     }
 
     /// 在 fresh 窗口内是否有过一次探测样本（成功或失败皆算）
@@ -835,24 +915,58 @@ impl ProbeTable {
         }
     }
 
-    /// 选出最优节点：在成员中挑延迟最低且结果新鲜的
+    /// 更新指定节点的最近吞吐测速缓存（供自动优选测速加权使用）
+    pub fn update_speed(&mut self, tag: &str, download_bps: u64, tested_at: i64) {
+        if let Some(n) = self.nodes.get_mut(tag) {
+            n.record_speed(download_bps, tested_at);
+        }
+    }
+
+    /// 从持久化测速历史批量回填各节点的吞吐速率（启动回填时调用）
+    pub fn restore_speeds(
+        &mut self,
+        records: &HashMap<String, crate::core::stats_db::SpeedtestRecord>,
+    ) {
+        for (tag, rec) in records {
+            if let Some(n) = self.nodes.get_mut(tag) {
+                n.record_speed(rec.download_bps, rec.tested_at);
+            }
+        }
+    }
+
+    /// 选出最优节点（含等效评分）：返回 `(tag, real_rtt_ms, weighted_score_ms)`
     ///
-    /// 返回 `(tag, rtt_ms)`。延迟取 [`NodeProbe::effective_rtt_stable`]（近期
-    /// 样本中位数）：单样本「最后一次成功值」会让抖动节点凭一次偶发低值夺得
-    /// 最优，造成以驻留期为周期的来回切换。
-    /// `max_age_ms` 之外的结果视为无效（见
-    /// [`NodeProbe::effective_rtt`]）。同延迟时按 tag 字典序取小者，保证
-    /// 结果稳定可复现（不引入随机切换）。
-    pub fn best_of(&self, members: &[String], now: i64, max_age_ms: i64) -> Option<(String, u16)> {
+    /// 排序规则：等效评分 `weighted_score_ms` 最小优先 → 同分按真实延迟 `real_rtt_ms`
+    /// 最小优先 → 仍同分按 `tag` 字典序取小者，保证结果稳定可复现。
+    pub fn best_of_scored(
+        &self,
+        members: &[String],
+        now: i64,
+        max_age_ms: i64,
+    ) -> Option<(String, u16, u16)> {
         members
             .iter()
             .filter_map(|tag| {
                 self.nodes
                     .get(tag)
-                    .and_then(|n| n.effective_rtt_stable(now, max_age_ms))
-                    .map(|rtt| (tag.clone(), rtt))
+                    .and_then(|n| n.effective_score_ms(now, max_age_ms))
+                    .map(|(real_rtt, score)| (tag.clone(), real_rtt, score))
             })
-            .min_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+            .min_by(|a, b| {
+                a.2.cmp(&b.2)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.0.cmp(&b.0))
+            })
+    }
+
+    /// 选出最优节点：在成员中挑综合评分最优且结果新鲜的
+    ///
+    /// 返回 `(tag, real_rtt_ms)`。当节点无测速记录或测速已过期时，完全退化为
+    /// [`NodeProbe::effective_rtt_stable`]（近期样本中位数）纯延迟排序；有新鲜测速
+    /// 记录时，速度越快等效评分越低（权重越高）。同分时按真实延迟与 tag 字典序兜底。
+    pub fn best_of(&self, members: &[String], now: i64, max_age_ms: i64) -> Option<(String, u16)> {
+        self.best_of_scored(members, now, max_age_ms)
+            .map(|(tag, real_rtt, _)| (tag, real_rtt))
     }
 
     /// 健康节点统计：(结果新鲜的节点数, 总节点数)
@@ -863,6 +977,14 @@ impl ProbeTable {
             .filter(|n| n.effective_rtt(now, max_age_ms).is_some())
             .count();
         (healthy, self.nodes.len())
+    }
+
+    /// 导出全部已探测节点的展示延迟快照（供前端 `latencyMap` 镜像同步）
+    pub fn latency_snapshot(&self) -> std::collections::HashMap<String, u32> {
+        self.nodes
+            .iter()
+            .filter_map(|(tag, n)| n.display_latency_ms().map(|ms| (tag.clone(), ms)))
+            .collect()
     }
 
     /// members 中在 fresh 窗口内有过探测样本（成功或失败）的节点数
@@ -1848,5 +1970,99 @@ mod empirical_timeout_tests {
         assert_eq!(b.tier, ProbeTier::Active);
         assert_eq!(b.fail_streak, 0);
         assert_eq!(b.next_due_at, 2_100 + b.base_interval_ms());
+    }
+
+    #[test]
+    fn speed_weight_factor_scales_with_throughput_and_decays_over_time() {
+        let now = 1_000_000_000i64;
+        // 无测速或超过 7 天有效期，完全中性 1.0
+        assert!((speed_weight_factor(None, None, now) - 1.0).abs() < 1e-9);
+        assert!((speed_weight_factor(Some(50_000_000), Some(now - SPEED_WEIGHT_MAX_AGE_MS), now) - 1.0).abs() < 1e-9);
+
+        // 0 bps 给予最高 1.25 惩罚，5 Mbps 中性 1.0
+        assert!((speed_weight_factor(Some(0), Some(now), now) - SPEED_SLOW_PENALTY_MAX).abs() < 1e-9);
+        let five_mbps_bps = 625_000u64; // 5 Mbps
+        assert!((speed_weight_factor(Some(five_mbps_bps), Some(now), now) - 1.0).abs() < 1e-6);
+
+        // 500+ Mbps 达到最小折扣 SPEED_MIN_FACTOR (0.60)
+        let five_hundred_mbps_bps = 62_500_000u64; // 500 Mbps
+        assert!((speed_weight_factor(Some(five_hundred_mbps_bps), Some(now), now) - SPEED_MIN_FACTOR).abs() < 1e-6);
+
+        // 半衰期（3.5 天）应收敛到 1.0 与 0.60 的中点 0.80
+        let half_age_factor = speed_weight_factor(
+            Some(five_hundred_mbps_bps),
+            Some(now - SPEED_WEIGHT_MAX_AGE_MS / 2),
+            now,
+        );
+        assert!((half_age_factor - 0.80).abs() < 1e-6);
+    }
+
+    #[test]
+    fn best_of_prefers_faster_throughput_without_overriding_very_slow_latency() {
+        let mut t = ProbeTable::new();
+        let now = 1_000_000_000i64;
+        let members = vec![
+            "untested-low".to_string(),
+            "fast-mid".to_string(),
+            "high-rtt-fast".to_string(),
+            "slow-low".to_string(),
+        ];
+        t.reset_to(&members, now);
+
+        // untested-low: 120ms, 未测速 (score = 120)
+        t.get_mut("untested-low").unwrap().record_success(120, now);
+        // fast-mid: 150ms, 500 Mbps (score = 150 * 0.60 = 90)
+        t.get_mut("fast-mid").unwrap().record_success(150, now);
+        t.update_speed("fast-mid", 62_500_000, now);
+        // high-rtt-fast: 500ms, 500 Mbps (score = 500 * 0.60 = 300 -> 不会反超 120ms/150ms)
+        t.get_mut("high-rtt-fast").unwrap().record_success(500, now);
+        t.update_speed("high-rtt-fast", 62_500_000, now);
+        // slow-low: 100ms, 0 bps (score = 100 * 1.25 = 125 -> 劣于 fast-mid 与 untested-low)
+        t.get_mut("slow-low").unwrap().record_success(100, now);
+        t.update_speed("slow-low", 0, now);
+
+        // 应选出 fast-mid，且返回其真实延迟 150ms、等效评分 90
+        assert_eq!(
+            t.best_of_scored(&members, now, 300_000),
+            Some(("fast-mid".to_string(), 150, 90))
+        );
+        assert_eq!(
+            t.best_of(&members, now, 300_000),
+            Some(("fast-mid".to_string(), 150))
+        );
+
+        // 去掉 fast-mid 后，未测速的 120ms 应优于 0bps 惩罚后的 125ms
+        let rest = vec![
+            "untested-low".to_string(),
+            "high-rtt-fast".to_string(),
+            "slow-low".to_string(),
+        ];
+        assert_eq!(
+            t.best_of(&rest, now, 300_000),
+            Some(("untested-low".to_string(), 120))
+        );
+    }
+
+    #[test]
+    fn latency_snapshot_maps_ok_failed_and_untested() {
+        let mut t = ProbeTable::new();
+        let now = 1_000_000_000i64;
+        t.reset_to(
+            &[
+                "ok-node".to_string(),
+                "failed-node".to_string(),
+                "untested-node".to_string(),
+            ],
+            now,
+        );
+        t.get_mut("ok-node").unwrap().record_success(128, now);
+        t.get_mut("failed-node")
+            .unwrap()
+            .record_failure(FailureClass::Timeout, now);
+
+        let snap = t.latency_snapshot();
+        assert_eq!(snap.get("ok-node"), Some(&128));
+        assert_eq!(snap.get("failed-node"), Some(&0));
+        assert!(!snap.contains_key("untested-node"));
     }
 }

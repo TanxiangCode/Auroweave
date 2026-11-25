@@ -603,15 +603,18 @@ impl AutoSelector {
             return Decision::Hold;
         }
 
-        // 当前节点的新鲜稳定延迟 + 是否已被探测确认失效
-        let (current_rtt, current_failed, best) = {
+        // 当前节点的新鲜等效评分 + 是否已被探测确认失效；最优候选同时保留真实延迟与等效评分
+        // （迟滞比较双方必须同口径，最终日志与 Decision 对外仍呈现真实 RTT）
+        let (current_score, current_failed, best_scored) = {
             let t = self.table.read().await;
             let node = t.get(&current);
-            let cur = node.and_then(|n| n.effective_rtt_stable(now, cfg.fresh_ms));
+            let cur = node
+                .and_then(|n| n.effective_score_ms(now, cfg.fresh_ms))
+                .map(|(_, score)| score);
             // 「最近一次探测失败」才是失效判据（last_probe_failed）。
             // 不能用 rtt.is_none()：从未探测过的新节点同样为 None。
             let failed = node.map(|n| n.last_probe_failed()).unwrap_or(false);
-            let mut b = t.best_of(&selectable, now, cfg.fresh_ms);
+            let mut b = t.best_of_scored(&selectable, now, cfg.fresh_ms);
             // 紧急回退：当前节点已确认失效、且没有新鲜健康候选时，不能困守
             // 死节点（旧行为直接 Hold → 守卫报「已失效但无健康候选，保持当前」，
             // 用户在整个候选池枯竭期 100% 断网）。退而求其次：陈旧成功 >
@@ -621,12 +624,15 @@ impl AutoSelector {
             if b.is_none() && failed {
                 b = t
                     .emergency_candidate(&selectable, now, cfg.fresh_ms * EMERGENCY_STALE_FACTOR)
-                    .map(|tag| (tag, 0));
+                    .map(|tag| (tag, 0, 0));
             }
             (cur, failed, b)
         };
-        let best_ref = best.as_ref().map(|(tag, rtt)| (tag.as_str(), *rtt));
-        if best.is_none() {
+        let best_score_ref = best_scored
+            .as_ref()
+            .map(|(tag, _, score)| (tag.as_str(), *score));
+        let best_real_rtt = best_scored.as_ref().map(|(_, real_rtt, _)| *real_rtt);
+        if best_scored.is_none() {
             if !self.no_candidate_logged.swap(true, Ordering::Relaxed) {
                 log::debug!(
                     "[selector] 无候选：current_failed={}，可选 {}，当前节点探测失败判据亦无陈旧成功/未探测成员（紧急回退为空，后续重复抑制）",
@@ -672,9 +678,9 @@ impl AutoSelector {
 
         let d = decide(
             &current,
-            current_rtt,
+            current_score,
             current_failed,
-            best_ref,
+            best_score_ref,
             &cfg,
             *self.last_switch_at.read().await,
             now,
@@ -683,13 +689,19 @@ impl AutoSelector {
 
         // 事件性升级：扫池收敛 / 手动接管回归沿到来，而常规决策因迟滞 Hold
         // 时，直接切到全局最优（fast 语义：先保可用/回归即用最优）。
-        let d = upgrade_hold_for_event(
+        let mut d = upgrade_hold_for_event(
             &d,
             convergence_ready || returned_from_takeover,
             user_pinned,
-            best_ref,
+            best_score_ref,
             &current,
         );
+        // 决策结果中的 rtt_ms 始终对外呈现真实延迟（而非加权等效分）
+        if let Decision::Switch { ref mut rtt_ms, .. } = d {
+            if let Some(real) = best_real_rtt {
+                *rtt_ms = real;
+            }
+        }
 
         if let Decision::Switch { from, to, rtt_ms, emergency, fast } = &d {
             match self.client.select_node(&cfg.group_tag, to).await {
@@ -1506,6 +1518,45 @@ mod tests {
             *deleted_conns.lock().unwrap(),
             vec!["conn-on-b".to_string()],
             "故障转移必须只清理失效节点 NodeB 的存量连接"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn throughput_weighted_selection_switches_to_fast_node_and_reports_real_rtt() {
+        let now = now_ms();
+        let current_node = Arc::new(std::sync::Mutex::new("NodeA".to_string()));
+        let deleted_conns = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (addr, server) =
+            spawn_mock_clash_server(current_node.clone(), deleted_conns).await;
+
+        let mut t = ProbeTable::new();
+        let members = vec!["NodeA".to_string(), "NodeB".to_string()];
+        t.reset_to(&members, now);
+        // NodeA: 180ms 未测速 (score=180)
+        t.get_mut("NodeA").unwrap().record_success(180, now);
+        // NodeB: 200ms 但 500 Mbps 高速 (score = 200 * 0.60 = 120，优势 60ms >= min_gain_ms 50)
+        t.get_mut("NodeB").unwrap().record_success(200, now);
+        t.update_speed("NodeB", 62_500_000, now);
+        let table = Arc::new(RwLock::new(t));
+
+        let client = Arc::new(ClashApiClient::new(Some(format!("http://{}", addr))));
+        let sel = AutoSelector::new(cfg(), table).with_client(client);
+        sel.set_members(members).await;
+        // 关闭刚 set_members 触发的收敛事件，纯验证常规加权优选 + 迟滞增益
+        sel.disarm_convergence_for_test();
+
+        let d = sel.run_once().await;
+        assert_eq!(
+            d,
+            Decision::Switch {
+                from: "NodeA".into(),
+                to: "NodeB".into(),
+                rtt_ms: 200, // 对外呈现真实 RTT，而非加权等效分 120
+                emergency: false,
+                fast: false,
+            }
         );
 
         server.abort();

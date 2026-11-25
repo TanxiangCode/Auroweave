@@ -456,6 +456,8 @@ pub struct ProbeScheduler {
     loop_gen: Arc<AtomicU64>,
     /// 保护 (loop_started, stopped, loop_gen) 状态跃迁的短互斥锁（内部绝不跨 await）
     loop_state_lock: Arc<std::sync::Mutex<()>>,
+    /// 后台延迟同步监听器（推送变化给前端镜像）
+    latency_sync_listener: std::sync::Mutex<Option<super::LatencySyncListener>>,
 }
 
 impl ProbeScheduler {
@@ -474,6 +476,34 @@ impl ProbeScheduler {
             stopped: Arc::new(AtomicBool::new(false)),
             loop_gen: Arc::new(AtomicU64::new(0)),
             loop_state_lock: Arc::new(std::sync::Mutex::new(())),
+            latency_sync_listener: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// 注册后台延迟同步监听器（向前端推送自动重测/恢复的延迟变化）
+    pub fn set_latency_sync_listener<F>(&self, listener: F)
+    where
+        F: Fn(HashMap<String, u32>) + Send + Sync + 'static,
+    {
+        let mut slot = self
+            .latency_sync_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = Some(Arc::new(listener));
+    }
+
+    /// 锁外触发后台延迟同步通知（空映射自动跳过）
+    fn notify_latency_sync(&self, updates: HashMap<String, u32>) {
+        if updates.is_empty() {
+            return;
+        }
+        let listener = self
+            .latency_sync_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = listener {
+            cb(updates);
         }
     }
 
@@ -636,6 +666,12 @@ impl ProbeScheduler {
                     );
                     log::info!("[probe] 已回填 {} 条历史探测记录", list.len());
                 }
+                if let Ok(speeds) = crate::core::stats_db::get_latest_speedtest_per_node() {
+                    if !speeds.is_empty() {
+                        t.restore_speeds(&speeds);
+                        log::info!("[probe] 已回填 {} 条历史测速权重记录", speeds.len());
+                    }
+                }
             }
         }
         // 节点集变化后旧 pin 记录失效（tag 可能已消失）
@@ -647,11 +683,19 @@ impl ProbeScheduler {
             sel.set_members(tags.clone()).await;
         }
 
-        let (healthy, total) = self
-            .table
-            .read()
-            .await
-            .health_summary(now_ms(), self.config.read().await.fresh_ms);
+        let (healthy, total, snap_updates) = {
+            let t = self.table.read().await;
+            let (h, tot) = t.health_summary(now_ms(), self.config.read().await.fresh_ms);
+            let snap = if restore_history {
+                t.latency_snapshot()
+            } else {
+                HashMap::new()
+            };
+            (h, tot, snap)
+        };
+        if !snap_updates.is_empty() {
+            self.notify_latency_sync(snap_updates);
+        }
         info!(
             "[probe] 探测面就绪: {} 节点（健康 {}），端口段 {}",
             total,
@@ -767,7 +811,12 @@ impl ProbeScheduler {
 
     /// 将单条轻平面探测结果写回节点表，返回是否产生了应落盘的状态变更。
     /// 若在途探测发起期间（`round_started_at` 之后）该节点已被健康守卫等路径标记失效，
-    /// 或节点当前仍处于 `Cooling` 退避期内，则忽略旧的 `Success` 结果，防止已淘汰节点“死灰复燃”。
+    /// 则忽略旧的 `Success` 结果，防止已淘汰节点“死灰复燃”。
+    ///
+    /// 注意：不再以 `node.tier == Cooling && node.next_due_at > write_now` 拦截，
+    /// 因为 `take_due` 在派发到期节点时会立即将 `next_due_at` 推后 30 秒，若再按
+    /// `next_due_at > write_now` 拦截，会导致所有 `Cooling` 节点在正常到期重探成功时
+    /// 永久丢弃成功结果、彻底无法恢复。
     fn apply_probe_outcome(
         node: &mut super::table::NodeProbe,
         tag: &str,
@@ -780,11 +829,9 @@ impl ProbeScheduler {
                 let failed_since_dispatch = node
                     .last_failed_at
                     .is_some_and(|f| f >= round_started_at);
-                let in_cooling_backoff =
-                    node.tier == super::table::ProbeTier::Cooling && node.next_due_at > write_now;
-                if failed_since_dispatch || in_cooling_backoff {
+                if failed_since_dispatch {
                     log::debug!(
-                        "[probe] 忽略节点 [{}] 在途探测成功结果：测量期间已被标记失效或处于冷却退避",
+                        "[probe] 忽略节点 [{}] 在途探测成功结果：测量期间已被标记失效",
                         tag
                     );
                     false
@@ -827,6 +874,9 @@ impl ProbeScheduler {
                 c.persistent_reuse,
             )
         };
+        /// 后台单轮派发错峰间隔（毫秒），削平同源中转机瞬时并发握手尖峰
+        const BACKGROUND_PROBE_STAGGER_MS: u64 = 60;
+
         let mut tasks = Vec::with_capacity(due.len());
         // 没测成的节点（端口在测量期间消失、任务被取消/panic）：与上面「端口缺失」
         // 同一类记账竞态，必须走 record_manual_failure（作废延迟但**不退避**）。
@@ -843,6 +893,9 @@ impl ProbeScheduler {
                     n.record_manual_failure(now_ms());
                 }
                 continue;
+            }
+            if !tasks.is_empty() {
+                tokio::time::sleep(Duration::from_millis(BACKGROUND_PROBE_STAGGER_MS)).await;
             }
             let plane = self.plane.clone();
             let url = url.clone();
@@ -898,18 +951,27 @@ impl ProbeScheduler {
                 }
             }
         }
-        // 落盘本轮变化：重启后不必把 370 节点全部重探（只写变化的少数行）
+        // 落盘本轮变化并增量同步至前端：重启后不必把全部节点重探，前端也与后台重测保持一致
         if !touched.is_empty() {
-            let snapshot: Vec<_> = {
+            let (snapshot, sync_updates) = {
                 let t = self.table.read().await;
-                t.snapshot()
+                let snap: Vec<_> = t
+                    .snapshot()
                     .into_iter()
                     .filter(|r| touched.contains(&r.node_tag))
-                    .collect()
+                    .collect();
+                let mut updates = HashMap::with_capacity(touched.len());
+                for tag in &touched {
+                    if let Some(delay) = t.get(tag).and_then(|n| n.display_latency_ms()) {
+                        updates.insert(tag.clone(), delay);
+                    }
+                }
+                (snap, updates)
             };
             tokio::task::spawn_blocking(move || {
                 crate::core::stats_db::upsert_probe_states(snapshot);
             });
+            self.notify_latency_sync(sync_updates);
         }
         probed
     }
@@ -1698,5 +1760,53 @@ mod tests {
         assert!(failed);
         assert_eq!(node.rtt_ms, None);
         assert_eq!(node.tier, ProbeTier::Cooling);
+    }
+
+    #[test]
+    fn cooling_node_recovers_after_take_due_pushes_next_due_at() {
+        use super::super::table::{FailureClass, ProbeTable, ProbeTier};
+
+        let mut table = ProbeTable::new();
+        table.reset_to(&["node-cooling".to_string()], 1_000);
+        {
+            let node = table.get_mut("node-cooling").unwrap();
+            node.record_failure(FailureClass::Timeout, 2_000);
+            assert_eq!(node.tier, ProbeTier::Cooling);
+            // 模拟冷却退避已到期
+            node.next_due_at = 100_000;
+        }
+
+        // take_due 会将 next_due_at 推后 30_000ms，随后探测在 1_000ms 后成功返回
+        let round_started_at = 100_000;
+        let due = table.take_due(round_started_at, 16);
+        assert_eq!(due, vec!["node-cooling".to_string()]);
+
+        let node = table.get_mut("node-cooling").unwrap();
+        assert!(
+            node.next_due_at > round_started_at + 1_000,
+            "take_due 应已把 next_due_at 推后"
+        );
+
+        let recovered = ProbeScheduler::apply_probe_outcome(
+            node,
+            "node-cooling",
+            ProbeOutcome::Success(120),
+            round_started_at,
+            round_started_at + 1_000,
+        );
+        assert!(recovered, "take_due 派发后的 Cooling 节点探测成功必须允许恢复");
+        assert_eq!(node.tier, ProbeTier::Standby);
+        assert_eq!(node.rtt_ms, Some(120));
+        assert_eq!(node.fail_streak, 0);
+    }
+
+    #[tokio::test]
+    async fn uninitialized_scheduler_ensure_plane_reports_missing_snapshot() {
+        let sch = ProbeScheduler::new(ProbeConfig::default());
+        let err = sch
+            .ensure_plane()
+            .await
+            .expect_err("纯手动模式未初始化时 ensure_plane 必须返回未就绪错误以便上层按需初始化");
+        assert!(err.to_string().contains("探测面尚未就绪"));
     }
 }
