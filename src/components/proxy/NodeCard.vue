@@ -123,7 +123,12 @@
  */
 import { computed } from "vue";
 import { useSpeedtestStore } from "@/stores/speedtest.store";
-import { useUnlockStore, UNLOCK_SERVICE_META, unlockStatusColor } from "@/stores/unlock.store";
+import { useSettingsStore } from "@/stores/settings.store";
+import {
+  useUnlockStore,
+  getEnabledUnlockServiceEntries,
+  unlockStatusColor,
+} from "@/stores/unlock.store";
 import type { UnlockStatus, UnlockServiceId } from "@/types";
 import BaseIcon from "@/components/common/BaseIcon.vue";
 import SvgIcon from "@/components/common/SvgIcon.vue";
@@ -170,17 +175,18 @@ function onCardClick() {
 }
 
 const speedtestStore = useSpeedtestStore();
+const settingsStore = useSettingsStore();
 const unlockStore = useUnlockStore();
 
-// 解锁徽章：有检测结果时按 G/C/O 三胶囊展示（任一服务有值即整行显示）
+// 解锁徽章：仅展示设置中已启用的站点胶囊（空数组 = 全部启用）
 const unlockBadges = computed(() => {
   const rec = unlockStore.unlockMap[props.nodeTag];
   if (!rec || !rec.services) return [];
+  const enabledEntries = getEnabledUnlockServiceEntries(
+    settingsStore.settings.unlock_services_enabled
+  );
   const out: { key: string; badge: string; color: string; label: string }[] = [];
-  for (const [id, meta] of Object.entries(UNLOCK_SERVICE_META) as [
-    UnlockServiceId,
-    { badge: string; label: string },
-  ][]) {
+  for (const [id, meta] of enabledEntries) {
     const status = rec.services[id] as UnlockStatus | undefined;
     out.push({
       key: id,
@@ -192,7 +198,7 @@ const unlockBadges = computed(() => {
   return out;
 });
 
-/** 徽章组 title：服务名=状态汇总，含出口 IP 归属地 */
+/** 徽章组 title：服务名=状态汇总（仅展示已启用站点），含出口 IP 归属地 */
 const unlockTitle = computed(() => {
   const rec = unlockStore.unlockMap[props.nodeTag];
   if (!rec || !rec.services) return "";
@@ -202,7 +208,10 @@ const unlockTitle = computed(() => {
     risky: "风控疑似",
     failed: "不可达",
   };
-  const parts = Object.entries(UNLOCK_SERVICE_META).map(([id, meta]) => {
+  const enabledEntries = getEnabledUnlockServiceEntries(
+    settingsStore.settings.unlock_services_enabled
+  );
+  const parts = enabledEntries.map(([id, meta]) => {
     const st = rec.services?.[id as UnlockServiceId];
     return `${meta.label}: ${st ? statusLabel[st] ?? st : "未测"}`;
   });

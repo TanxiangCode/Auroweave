@@ -7,17 +7,24 @@ import BaseIcon from "@/components/common/BaseIcon.vue";
  * 第一行：分组标题 + 节点数（左） / 搜索框（右）
  * 第二行：排序/视图/筛选收纳为 3 个控件，主测速按钮置右，定位与刷新改图标按钮
  */
-import { ref, onMounted, onUnmounted } from "vue";
+import { ref, computed, onMounted, onUnmounted } from "vue";
 import SvgIcon from "@/components/common/SvgIcon.vue";
 import type { NodeSortConfig } from "@/types";
 import { groupDisplayName } from "@/utils/region";
-import { UNLOCK_SERVICE_META } from "@/stores/unlock.store";
+import { useSettingsStore } from "@/stores/settings.store";
+import { getEnabledUnlockServiceEntries } from "@/stores/unlock.store";
 
-/** 解锁筛选下拉选项：每服务一组「可用/封锁」（与后端 UnlockService 枚举同源） */
-const unlockFilterOptions = Object.entries(UNLOCK_SERVICE_META).flatMap(([id, meta]) => [
-  { value: `${id}:yes`, label: `${meta.label} 可用` },
-  { value: `${id}:no`, label: `${meta.label} 封锁` },
-]);
+const settingsStore = useSettingsStore();
+
+/** 解锁筛选下拉选项：仅展示设置中已启用的解锁站点（与后端 UnlockService 枚举同源） */
+const unlockFilterOptions = computed(() =>
+  getEnabledUnlockServiceEntries(settingsStore.settings.unlock_services_enabled).flatMap(
+    ([id, meta]) => [
+      { value: `${id}:yes`, label: `${meta.label} 可用` },
+      { value: `${id}:no`, label: `${meta.label} 封锁` },
+    ]
+  )
+);
 
 withDefaults(
   defineProps<{

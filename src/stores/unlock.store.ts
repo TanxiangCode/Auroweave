@@ -32,6 +32,23 @@ export const UNLOCK_SERVICE_META: Record<
   copilot: { badge: "P", label: "Copilot" },
 };
 
+/**
+ * 获取当前已启用的解锁站点条目列表（空数组或未配置时返回全部，与设置页语义一致）
+ */
+export function getEnabledUnlockServiceEntries(
+  enabledList?: string[]
+): [UnlockServiceId, { badge: string; label: string }][] {
+  const allEntries = Object.entries(UNLOCK_SERVICE_META) as [
+    UnlockServiceId,
+    { badge: string; label: string },
+  ][];
+  if (!enabledList || enabledList.length === 0) {
+    return allEntries;
+  }
+  const enabledSet = new Set(enabledList);
+  return allEntries.filter(([id]) => enabledSet.has(id));
+}
+
 /** 服务状态 → 徽章颜色 token */
 export function unlockStatusColor(status?: UnlockStatus): string {
   switch (status) {

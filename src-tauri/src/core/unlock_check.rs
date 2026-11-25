@@ -391,8 +391,11 @@ fn classify_gemini(resp: &ServiceResponse, params: &UnlockCheckParams) -> Unlock
             UnlockStatus::Yes
         };
     }
-    // 2. 回退：旧 marker（混淆 ID 轮换期间用户可在 settings 自救）
-    if resp.body.contains(&params.gemini_marker) {
+    // 2. 回退：最新功能特征（edHLke / XgpeRd）或旧 marker（Google 轮换期用户可在 settings 自救）
+    if resp.body.contains("[45700351,null,true")
+        || resp.body.contains("[45631641,null,true")
+        || resp.body.contains(&params.gemini_marker)
+    {
         return UnlockStatus::Yes;
     }
     // 3. 封锁文案特征命中即判 No
@@ -613,8 +616,8 @@ async fn fetch_service_response_with(
     fetch_service_response_streaming(client, url, headers, None).await
 }
 
-/// 正文读取上限：1MB（Gemini 首页 ~853KB，扩至 1MB 防止截断导致漏匹配三字码）
-const MAX_BODY_BYTES: usize = 1024 * 1024;
+/// 正文读取上限：2MB（实测 Gemini 首页已涨至 ~920KB，扩至 2MB 防止接近 1MB 截断漏匹配尾部地区码）
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// 单请求等待响应头阶段超时
 const HEADERS_TIMEOUT: Duration = Duration::from_secs(12);
 /// 流式分块正文读取阶段总时间上限
@@ -896,13 +899,24 @@ async fn probe_service(
     }
 }
 
-/// Netflix 探测：fast.com CDN API → title 双探
+/// Netflix 探测：并发 title 双探为主判据（准确区分全解锁与仅自制剧），fast.com CDN 退居降级参考
 async fn probe_netflix(client: &reqwest::Client) -> UnlockStatus {
-    // 步骤1：CDN 判定（403=IP 封禁；200 取 targets[0].location.country）
+    // 主判据：并发探测非自制剧（81280792）与自制剧（70143836）
+    // 许多仅解锁自制剧的机房 IP 访问 fast.com 也会返回 200，不能仅凭 CDN 200 判全解锁。
+    let (non_original, original) = tokio::join!(
+        netflix_title_status(client, "81280792"),
+        netflix_title_status(client, "70143836")
+    );
+    let concluded = netflix_conclude(non_original, original);
+    if concluded != UnlockStatus::Failed {
+        return concluded;
+    }
+
+    // 降级参考：仅当 title 双探均无法拿到 HTTP 状态时，回退查 fast.com CDN
     match fetch_service_response(client, NETFLIX_CDN_URL).await {
-        Ok(r) if r.status == 403 => return UnlockStatus::No,
+        Ok(r) if r.status == 403 => UnlockStatus::No,
         Ok(r) if (200..300).contains(&r.status) => {
-            let region = serde_json::from_str::<serde_json::Value>(&r.body)
+            let has_region = serde_json::from_str::<serde_json::Value>(&r.body)
                 .ok()
                 .and_then(|v| {
                     v.get("targets")?
@@ -910,20 +924,18 @@ async fn probe_netflix(client: &reqwest::Client) -> UnlockStatus {
                         .get("location")?
                         .get("country")?
                         .as_str()
-                        .map(String::from)
-                });
-            if region.is_some() {
-                return UnlockStatus::Yes;
+                        .map(|_| true)
+                })
+                .unwrap_or(false);
+            if has_region {
+                // 无法证实非自制剧解锁时保守记为 Risky（仅自制/部分可达）
+                UnlockStatus::Risky
+            } else {
+                UnlockStatus::Failed
             }
         }
-        // CDN 异常（4xx/5xx/网络失败）：留给 title 双探兜底
-        _ => {}
+        _ => UnlockStatus::Failed,
     }
-
-    // 步骤2：title 双探（跟随重定向后取最终状态码）
-    let non_original = netflix_title_status(client, "81280792").await;
-    let original = netflix_title_status(client, "70143836").await;
-    netflix_conclude(non_original, original)
 }
 
 async fn netflix_title_status(client: &reqwest::Client, title_id: &str) -> Option<u16> {
@@ -1886,5 +1898,18 @@ mod tests {
             "早停机制应在首个 chunk 命中后立即返回，耗时应远小于 5 秒，实际: {:?}",
             elapsed
         );
+    }
+
+    #[test]
+    fn gemini_body_limit_covers_920kb_page_and_recognizes_feature_flags() {
+        assert!(MAX_BODY_BYTES >= 2 * 1024 * 1024, "Gemini 页面已超 920KB，缓冲上限应至少 2MB");
+
+        let resp = ServiceResponse {
+            status: 200,
+            final_url: "https://gemini.google.com/app".to_string(),
+            body: r#"<html>[45700351,null,true,null,null,null,"edHLke"]</html>"#.to_string(),
+            truncated: false,
+        };
+        assert_eq!(classify_gemini(&resp, &params()), UnlockStatus::Yes);
     }
 }
