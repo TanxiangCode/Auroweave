@@ -932,6 +932,10 @@ async fn build_and_apply_config(
     let config_path = config_dir.join("config.json");
     let backup_path = config_dir.join("config.backup.json");
 
+    // 读取写盘前的既有最终配置字节（已包含 rebuild_config_from_settings 叠加项），
+    // 用于运行态判定新配置是否与当前生效配置完全一致。
+    let previous_config_bytes = fs::read(&config_path).ok();
+
     // 备份当前配置文件
     if config_path.exists() {
         let _ = fs::copy(&config_path, &backup_path);
@@ -975,6 +979,22 @@ async fn build_and_apply_config(
         crate::probe::spawn_pipeline_refresh(app_handle);
         let _ = app_handle.emit("proxy-groups-updated", "config-rebuilt");
         return Ok(node_count);
+    }
+
+    // 运行态先将设置覆写落盘得到最终 config.json，再与修改前内容对比：
+    // 若订阅更新后节点与规则完全未变，跳过内核与 TUN 重启，避免每小时闪断。
+    if let Err(e) = crate::commands::settings::rebuild_config_from_settings(app_handle) {
+        log::warn!("[subscription] 叠加设置覆写失败（继续走常规重启应用）: {}", e);
+    } else {
+        let next_config_bytes = fs::read(&config_path).ok();
+        if previous_config_bytes.is_some() && previous_config_bytes == next_config_bytes {
+            log::info!(
+                "[subscription] 聚合配置内容未变化，跳过内核重启（{} 个节点）",
+                node_count
+            );
+            let _ = app_handle.emit("proxy-groups-updated", "config-unchanged");
+            return Ok(node_count);
+        }
     }
 
     let clash_client = ClashApiClient::default();

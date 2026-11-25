@@ -199,6 +199,7 @@ fn init_file_logging() {
     {
         let subscriber = tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::new("info"))
+            .with_ansi(false)
             .with_writer(file)
             .finish();
         let _ = tracing::subscriber::set_global_default(subscriber);
@@ -238,6 +239,11 @@ fn format_day(days: i64) -> String {
 fn cleanup_old_logs(logs_dir: &std::path::Path) {
     const RETAIN_DAYS: i64 = 7;
     let today = unix_day_now();
+    // 清理早期无日期轮转遗留的 service.log，防止数十 MB 历史文件长期占位
+    let legacy_log = logs_dir.join("service.log");
+    if legacy_log.exists() {
+        let _ = std::fs::remove_file(legacy_log);
+    }
     let Ok(entries) = std::fs::read_dir(logs_dir) else {
         return;
     };

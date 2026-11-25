@@ -739,7 +739,8 @@ impl SidecarManager {
         // ---- 阶段3: 拉起子进程，管道捕获 stdout/stderr ----
         use std::process::Stdio;
         let mut cmd = tokio::process::Command::new(&binary_path);
-        cmd.arg("run")
+        cmd.arg("--disable-color")
+            .arg("run")
             .arg("-c")
             .arg(config_path)
             .env("ENABLE_DEPRECATED_MISSING_DOMAIN_RESOLVER", "true")
@@ -1037,7 +1038,8 @@ impl SidecarManager {
 
         use std::process::Stdio;
         let mut cmd = tokio::process::Command::new(&binary_path);
-        cmd.arg("run")
+        cmd.arg("--disable-color")
+            .arg("run")
             .arg("-c")
             .arg(config_path)
             .env("ENABLE_DEPRECATED_MISSING_DOMAIN_RESOLVER", "true")
