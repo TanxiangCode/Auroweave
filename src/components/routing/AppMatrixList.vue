@@ -177,6 +177,7 @@ import { parseProcessInfo, type ParsedAppInfo } from "@/utils/process-helper";
 import { useToast } from "@/composables/useToast";
 import { useSettingsStore } from "@/stores/settings.store";
 import OutboundSelector from "./OutboundSelector.vue";
+import { groupDisplayName } from "@/utils/region";
 
 interface GroupedAppProcess {
   processName: string;
@@ -334,7 +335,10 @@ async function handleRuleChange(processName: string, outboundTag: string) {
     appRules.value[processName] = outboundTag;
   }
   await saveAppRule(processName, outboundTag);
-  toast.success("应用分流已更新", `[${processName}] → ${outboundTag || '默认策略'}`);
+  toast.success(
+    "应用分流已更新",
+    `[${processName}] → ${outboundTag ? groupDisplayName(outboundTag) : '默认策略'}`
+  );
 }
 
 onMounted(() => {

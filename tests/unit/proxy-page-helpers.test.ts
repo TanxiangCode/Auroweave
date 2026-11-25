@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ProxyGroup, ProxyNode } from "@/types";
+import { groupDisplayName } from "@/utils/region";
 import {
   getLatencyTestNodeTags,
   hasProxyGroupTag,
@@ -74,5 +75,20 @@ describe("地区分组识别（探测面改造回归）", () => {
   it("urltest 类型的老配置也能识别（向后兼容）", () => {
     const groups = [group("US-auto", "urltest"), group("JP-auto", "urltest")];
     expect(groups.filter(isRegion)).toHaveLength(2);
+  });
+});
+
+describe("策略组友好名称展示 (groupDisplayName)", () => {
+  it("将自定义组前缀 custom- / custom: 映射为中文", () => {
+    expect(groupDisplayName("custom-Gemini可用")).toBe("自定义-Gemini可用");
+    expect(groupDisplayName("custom:日本优选")).toBe("自定义-日本优选");
+  });
+
+  it("系统内置组、地区组与普通节点保持预期展示名", () => {
+    expect(groupDisplayName("proxy")).toBe("主选择器");
+    expect(groupDisplayName("auto")).toBe("自动优选");
+    expect(groupDisplayName("balance")).toBe("负载均衡");
+    expect(groupDisplayName("US-auto")).toBe("美国 · 自动优选");
+    expect(groupDisplayName("日本-01")).toBe("日本-01");
   });
 });

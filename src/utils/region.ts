@@ -118,7 +118,8 @@ const SYSTEM_GROUP_NAMES: Record<string, string> = {
  *
  * - "AE-auto" → "阿联酋 · 自动优选"（地区组，2026-10-16 前直接显示裸 tag）
  * - proxy / auto / balance → 系统组中文名
- * - 自定义区域组（用户自建）原样返回
+ * - custom-xxx / custom:xxx → "自定义-xxx"
+ * - 普通节点名原样返回
  */
 export function groupDisplayName(tag: string): string {
   const sys = SYSTEM_GROUP_NAMES[tag];
@@ -126,6 +127,6 @@ export function groupDisplayName(tag: string): string {
   const m = /^([A-Za-z]{2})-auto$/.exec(tag.trim());
   if (m) return `${regionName(m[1])} · 自动优选`;
   const customMatch = /^custom[:-](.+)$/.exec(tag.trim());
-  if (customMatch) return customMatch[1];
+  if (customMatch) return `自定义-${customMatch[1]}`;
   return tag;
 }

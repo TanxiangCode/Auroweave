@@ -79,6 +79,7 @@ import { formatBytes, formatSpeed } from "@/utils/format";
 import type { SemanticAuditRecord } from "@/utils/semantic-translator";
 import { isEmojiIcon } from "@/utils/process-helper";
 import { getNativeAppIcon } from "@/utils/app-icon-cache";
+import { groupDisplayName } from "@/utils/region";
 
 const props = defineProps<{
   record: SemanticAuditRecord;
@@ -98,9 +99,9 @@ const outboundDisplayName = computed(() => {
   if (rec.type === "blocked") return "已阻断 (Block)";
   if (rec.chains && rec.chains.length > 0) {
     // 若 chains 有多层（如 proxy -> 香港 01），优先显示最终承载流量的末端物理节点
-    return rec.chains[rec.chains.length - 1];
+    return groupDisplayName(rec.chains[rec.chains.length - 1]);
   }
-  return rec.outbound || "代理";
+  return rec.outbound ? groupDisplayName(rec.outbound) : "代理";
 });
 
 /** 完整转发链 Tooltip 提示 */
@@ -109,9 +110,9 @@ const outboundTooltip = computed(() => {
   if (rec.type === "direct") return "直连流量 (Direct)";
   if (rec.type === "blocked") return "规则阻断连接";
   if (rec.chains && rec.chains.length > 1) {
-    return `转发链路: ${rec.chains.join(" → ")}`;
+    return `转发链路: ${rec.chains.map(groupDisplayName).join(" → ")}`;
   }
-  return `出站节点: ${rec.outbound}`;
+  return `出站节点: ${groupDisplayName(rec.outbound)}`;
 });
 
 function getBadgeClass(badge: string): string {

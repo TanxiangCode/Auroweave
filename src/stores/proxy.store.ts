@@ -11,6 +11,7 @@ import { RECENT_GROUPS_MAX } from "@/constants";
 import { useToast } from "@/composables/useToast";
 import { useUnlockStore } from "@/stores/unlock.store";
 import { useSettingsStore } from "@/stores/settings.store";
+import { groupDisplayName } from "@/utils/region";
 
 export const useProxyStore = defineStore("proxy", () => {
   const toast = useToast();
@@ -265,13 +266,13 @@ export const useProxyStore = defineStore("proxy", () => {
         ? "节点聚合"
         : path[0] === "auto"
         ? "自动选择"
-        : path[0];
+        : groupDisplayName(path[0]);
       // 追溯到链路末端仍无节点名：说明该组尚未选出节点，如实显示"未知节点"
-      const leafName = leafTag ? leafTag : "未知节点";
+      const leafName = leafTag ? groupDisplayName(leafTag) : "未知节点";
       return `${groupLabel} (${leafName})`;
     }
 
-    return leafTag;
+    return groupDisplayName(leafTag);
   });
 
   // ---- 动作 ----

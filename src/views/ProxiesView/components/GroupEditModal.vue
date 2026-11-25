@@ -8,6 +8,7 @@ import { ref, watch } from "vue";
 import { useSettingsStore } from "@/stores/settings.store";
 import { useToast } from "@/composables/useToast";
 import { applyLoadBalance } from "@/api/ipc/proxy";
+import { groupDisplayName } from "@/utils/region";
 
 const props = defineProps<{
   visible: boolean;
@@ -65,7 +66,7 @@ async function applyLb() {
   <Teleport to="body">
     <div v-if="visible" class="modal-backdrop">
       <div class="modal-card glass-effect">
-        <h3><BaseIcon name="Sliders" :size="16" /> 编辑分组配置 — {{ groupTag }}</h3>
+        <h3><BaseIcon name="Sliders" :size="16" /> 编辑分组配置 — {{ groupDisplayName(groupTag) }}</h3>
         <div class="edit-form">
           <!--
             P1 修复（2026-09-27）：balance 组已由 urltest 改为 selector

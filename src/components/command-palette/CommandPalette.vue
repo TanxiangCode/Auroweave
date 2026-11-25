@@ -60,6 +60,7 @@ import { ref, computed, watch, nextTick, onMounted, onUnmounted } from "vue";
 import { useProxyStore } from "@/stores/proxy.store";
 import { useToast } from "@/composables/useToast";
 import { useRouter } from "vue-router";
+import { groupDisplayName } from "@/utils/region";
 
 export interface CommandItem {
   id: string;
@@ -191,16 +192,18 @@ const allCommands = computed<CommandItem[]>(() => {
 
   // 动态加入已有代理分组和节点
   proxyStore.groups.forEach((group) => {
+    const groupTitle = groupDisplayName(group.tag);
     group.proxies.slice(0, 30).forEach((proxyName) => {
+      const nodeTitle = groupDisplayName(proxyName);
       list.push({
         id: `node-${group.tag}-${proxyName}`,
         category: "代理节点",
         icon: "MapPin",
-        title: proxyName,
-        subtitle: `属于分组: ${group.tag}`,
+        title: nodeTitle,
+        subtitle: `属于分组: ${groupTitle}`,
         action: async () => {
           await proxyStore.selectNode(group.tag, proxyName);
-          toast.success("节点选择成功", `[${group.tag}] 切换至: ${proxyName}`);
+          toast.success("节点选择成功", `[${groupTitle}] 切换至: ${nodeTitle}`);
         },
       });
     });

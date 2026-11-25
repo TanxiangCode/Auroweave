@@ -255,6 +255,7 @@ import {
 } from "@/api/ipc/routing";
 import { useToast } from "@/composables/useToast";
 import OutboundSelector from "./OutboundSelector.vue";
+import { groupDisplayName } from "@/utils/region";
 
 const rules = ref<CustomRuleItem[]>([]);
 const searchQuery = ref("");
@@ -410,7 +411,7 @@ async function submitRule() {
   if (res.success) {
     toast.success(
       editing ? "规则已更新" : "规则已保存",
-      `[${formRule.value.payload}] → ${formRule.value.outbound_tag}`
+      `[${formRule.value.payload}] → ${groupDisplayName(formRule.value.outbound_tag)}`
     );
     showModal.value = false;
     await fetchData();
@@ -428,7 +429,7 @@ async function toggleRuleEnabled(rule: CustomRuleItem) {
 async function handleOutboundChange(rule: CustomRuleItem, outbound: string) {
   rule.outbound_tag = outbound;
   await addCustomRule(rule);
-  toast.success("分流策略已更新", `[${rule.payload}] → ${outbound}`);
+  toast.success("分流策略已更新", `[${rule.payload}] → ${groupDisplayName(outbound)}`);
 }
 
 async function handleDeleteRule(id: string) {

@@ -11,6 +11,7 @@ import BatchProgressCard from "@/components/speedtest/BatchProgressCard.vue";
 import { useSpeedtestStore } from "@/stores/speedtest.store";
 import NodeCard from "@/components/proxy/NodeCard.vue";
 import { useSpeedtest } from "./hooks/useSpeedtest";
+import { groupDisplayName } from "@/utils/region";
 
 const speedtestStore = useSpeedtestStore();
 
@@ -64,7 +65,7 @@ onMounted(() => {
           :class="{ active: group.tag === activeGroupTag }"
           @click="activeGroupTag = group.tag"
         >
-          {{ group.tag }}
+          {{ groupDisplayName(group.tag) }}
         </button>
       </div>
 

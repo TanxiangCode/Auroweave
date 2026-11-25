@@ -82,7 +82,7 @@
                 @click="selectOption(node.tag)"
               >
                 <span class="opt-icon"><BaseIcon name="Globe" :size="14" /></span>
-                <span class="opt-name mono">{{ node.tag }}</span>
+                <span class="opt-name mono">{{ groupDisplayName(node.tag) }}</span>
                 <span class="node-delay" v-if="node.latency?.latency && node.latency.latency > 0">{{ node.latency.latency }} ms</span>
                 <span class="check-icon" v-if="modelValue === node.tag"><BaseIcon name="Check" :size="13" /></span>
               </div>
@@ -100,6 +100,7 @@ import BaseIcon from "@/components/common/BaseIcon.vue";
 import { ref, computed, onMounted, onUnmounted, nextTick } from "vue";
 import { getGroupNodes } from "@/api/ipc/proxy";
 import type { ProxyNode } from "@/types";
+import { groupDisplayName } from "@/utils/region";
 
 const props = defineProps<{
   modelValue?: string;
@@ -124,7 +125,7 @@ const currentLabel = computed(() => {
   if (v === "direct") return "DIRECT 直连";
   if (v === "proxy") return "PROXY 代理";
   if (v === "block") return "BLOCK 阻断";
-  return v;
+  return groupDisplayName(v);
 });
 
 const currentType = computed(() => {

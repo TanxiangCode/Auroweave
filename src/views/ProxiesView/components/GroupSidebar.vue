@@ -186,7 +186,7 @@ function getGroupCurrentNodeText(group: ProxyGroup): string {
       return "balance";
     }
   }
-  return group.now || "";
+  return group.now ? groupDisplayName(group.now) : "";
 }
 
 /** 地区组代码 → 中文名（"AE-auto" 显示为"阿联酋"而非裸 tag，见 utils/region） */
@@ -222,9 +222,9 @@ function regionName(code: string): string {
           class="recent-tag-capsule"
           :class="{ active: tag === selectedGroupTag }"
           @click="emit('select', tag)"
-          :title="`快速切换到 ${tag}`"
+          :title="`快速切换到 ${groupDisplayName(tag)}`"
         >
-          {{ tag }}
+          {{ groupDisplayName(tag) }}
         </button>
       </div>
     </div>
@@ -343,9 +343,9 @@ function regionName(code: string): string {
                 v-if="group.now"
                 class="group-current-node"
                 :class="{ 'highlight-active': routingGroupTags.has(group.tag) }"
-                :title="`当前出口: ${group.now}`"
+                :title="`当前出口: ${groupDisplayName(group.now)}`"
               >
-                {{ group.now }}
+                {{ groupDisplayName(group.now) }}
               </span>
               <span v-else class="group-current-node muted">测速中...</span>
             </div>
@@ -424,9 +424,9 @@ function regionName(code: string): string {
                 :class="{
                   'highlight-active': group.tag.startsWith('custom-') && routingGroupTags.has(group.tag)
                 }"
-                :title="group.tag.startsWith('custom-') ? `当前出口: ${group.now}` : group.now"
+                :title="group.tag.startsWith('custom-') ? `当前出口: ${groupDisplayName(group.now)}` : groupDisplayName(group.now)"
               >
-                {{ group.now }}
+                {{ groupDisplayName(group.now) }}
               </span>
               <span v-else-if="group.proxies.length > 0" class="group-current-node">
                 {{ group.proxies.length }} 个节点

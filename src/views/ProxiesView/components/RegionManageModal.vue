@@ -91,7 +91,7 @@ const {
               <option value="virtual">仅本地筛选视图（不进主选择器/内核）</option>
             </select>
             <span v-if="editingRule.group_type && editingRule.group_type !== 'virtual'" class="form-hint">
-              将生成真实策略组 custom-{{ editingRule.name || '…' }} 并重启内核，可在节点列表中直接切换
+              将生成真实策略组 自定义-{{ editingRule.name || '…' }} 并重启内核，可在节点列表中直接切换
             </span>
           </div>
           <div v-if="editingRule.match_type === 'keyword'" class="form-row">
