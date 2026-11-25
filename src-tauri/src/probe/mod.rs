@@ -253,6 +253,15 @@ pub fn pipeline_configs_from_settings(
             sel_cfg.min_gain_ms = tol.clamp(1, 1000) as u16;
         }
     }
+    // 收集所有启用且类型为 urltest 的自定义分组，纳入 AutoSelector 自动优选托管范围
+    for rule in &settings.custom_group_rules {
+        let enabled = rule.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        let group_type = rule.get("group_type").and_then(|v| v.as_str()).unwrap_or("virtual");
+        let name = rule.get("name").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+        if enabled && group_type == "urltest" && !name.is_empty() {
+            sel_cfg.auto_custom_groups.insert(format!("custom-{}", name));
+        }
+    }
     // 选点器新鲜度窗口必须始终跟随最终 Standby 间隔，防止备用节点过期
     sel_cfg.fresh_ms = probe_cfg.fresh_ms;
     (probe_cfg, sel_cfg)
@@ -711,5 +720,23 @@ mod pipeline_config_tests {
         assert!(super::is_auto_probe_target("JP-auto"));
         assert!(super::is_auto_probe_target("custom-Gemini可用"));
         assert!(!super::is_auto_probe_target("香港 01"));
+    }
+
+    #[test]
+    fn pipeline_configs_collects_enabled_urltest_custom_groups_only() {
+        let mut s = AppSettings::default();
+        s.custom_group_rules = vec![
+            serde_json::json!({ "name": "Gemini可用", "enabled": true, "group_type": "urltest" }),
+            serde_json::json!({ "name": "手选组", "enabled": true, "group_type": "selector" }),
+            serde_json::json!({ "name": "均衡组", "enabled": true, "group_type": "balance" }),
+            serde_json::json!({ "name": "纯展示", "enabled": true, "group_type": "virtual" }),
+            serde_json::json!({ "name": "禁用优选", "enabled": false, "group_type": "urltest" }),
+        ];
+        let (_, sel) = pipeline_configs_from_settings(&s);
+        assert!(sel.auto_custom_groups.contains("custom-Gemini可用"));
+        assert!(!sel.auto_custom_groups.contains("custom-手选组"));
+        assert!(!sel.auto_custom_groups.contains("custom-均衡组"));
+        assert!(!sel.auto_custom_groups.contains("custom-纯展示"));
+        assert!(!sel.auto_custom_groups.contains("custom-禁用优选"));
     }
 }

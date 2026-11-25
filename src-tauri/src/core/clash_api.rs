@@ -213,7 +213,7 @@ impl ClashApiClient {
     }
 
     /// 使 /proxies 快照失效（select_node 等写操作后调用，保证下次读到最新 now）
-    fn invalidate_proxies_snapshot(&self) {
+    pub(crate) fn invalidate_proxies_snapshot(&self) {
         let cache = PROXIES_SNAPSHOT.get_or_init(|| std::sync::Mutex::new(None));
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         *guard = None;

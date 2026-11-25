@@ -24,7 +24,7 @@
 /// 2. **最小驻留时间**：切过之后 `hold_ms` 内不再动，给连接建立留出稳定窗口。
 use super::table::ProbeTable;
 use crate::core::clash_api::ClashApiClient;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use tokio::sync::RwLock;
@@ -40,9 +40,12 @@ pub struct SelectorConfig {
     /// 被控的组 tag
     pub group_tag: String,
     /// 顶层 selector 组 tag（route.final）：路径感知门控的观察对象。
-    /// 顶层当前不指向被控组 = 用户手动接管（地区组/裸节点直挂），优选降级为
-    /// 只入队写缓存不切换；回归沿（顶层切回被控组）立即取队中最优切一次。
+    /// 顶层当前指向受托管的自动优选组（`auto` / `*-auto` / `urltest` 型自定义组）时，
+    /// 优选跟随该组执行；指向手动节点或 `selector` 型自定义组时，优选降级为
+    /// 只入队写缓存不切换；回归沿（顶层切回托管组）立即取队中最优切一次。
     pub root_group: String,
+    /// 需要由 AutoSelector 驱动自动优选的自定义策略组 tag 集合（`group_type == "urltest"` 的 `custom-*` 组）
+    pub auto_custom_groups: HashSet<String>,
     /// 新候选至少要比当前快这么多毫秒才值得切换
     pub min_gain_ms: u16,
     /// 两次切换之间的最小间隔（防止连续抖动）
@@ -56,6 +59,7 @@ impl Default for SelectorConfig {
         Self {
             group_tag: "auto".to_string(),
             root_group: "proxy".to_string(),
+            auto_custom_groups: HashSet::new(),
             // 实测候选间延迟差异常在几十毫秒；50ms 阈值过滤噪声，
             // 又不至于让明显更快的节点（差 200ms+）被忽略
             min_gain_ms: 50,
@@ -65,6 +69,16 @@ impl Default for SelectorConfig {
             fresh_ms: super::effective_fresh_ms(super::DEFAULT_STANDBY_INTERVAL_MS),
         }
     }
+}
+
+/// 判断目标策略组是否属于由 AutoSelector 托管的自动优选组：
+/// - 被控主自动组（默认 `"auto"`）
+/// - 地区自动优选组（`"*-auto"`）
+/// - 规则类型为 `urltest` 的自定义分组（`cfg.auto_custom_groups`）
+pub fn is_managed_auto_group(target: &str, cfg: &SelectorConfig) -> bool {
+    target == cfg.group_tag
+        || target.ends_with("-auto")
+        || cfg.auto_custom_groups.contains(target)
 }
 
 /// 选点决策结果
@@ -299,6 +313,16 @@ pub struct AutoSelector {
     /// 扫池收敛待决：成员集变更时记录上弦时刻戳；可选集全员探明（或已知冷却退避）
     /// 的那一刻做一次忽略增益阈值的收敛切换到全局最优（「探完切最优」），随后回归常规迟滞。0 表示未上弦。
     convergence_armed_at: AtomicI64,
+    /// 上一轮实际执行优选的策略组 tag（用于检测托管组切换沿）
+    active_group: RwLock<Option<String>>,
+}
+
+/// 解析目标策略组状态时的 Hold 原因
+enum TargetGroupHold {
+    /// 内核 /proxies 不可用或目标组不存在
+    Unavailable,
+    /// 顶层指向非托管组（用户手动接管）
+    TakenOver(Option<String>),
 }
 
 impl AutoSelector {
@@ -316,6 +340,7 @@ impl AutoSelector {
             no_candidate_logged: AtomicBool::new(false),
             taken_over: AtomicBool::new(false),
             convergence_armed_at: AtomicI64::new(0),
+            active_group: RwLock::new(None),
         }
     }
 
@@ -372,35 +397,51 @@ impl AutoSelector {
         self.cfg.read().await.clone()
     }
 
-    /// 读内核当前选择 + 被控组的真实成员列表 + 顶层组当前选择（同一次 GET /proxies）
+    /// 读内核顶层路由 + 解析实际受托管的目标优选组 + 读取该组当前选择与真实成员列表（同一次 GET /proxies）
     ///
     /// 成员列表是**内核真相**：探测面的 members 来自订阅聚合解析结果，可能
-    /// 包含被 ConfigBuilder 排除出 auto 组的 tag（公告/伪节点、保留名冲突），
-    /// 对它们发 PUT 会被内核 400 拒绝——2026-10-16 实录：SKYLUMO.CC
-    /// （.cc 结尾被判伪节点）反复触发「切换失败 → 无健康候选」。
+    /// 包含被 ConfigBuilder 排除出组的 tag（公告/伪节点、保留名冲突），
+    /// 对它们发 PUT 会被内核 400 拒绝。
     ///
-    /// 顶层选择（root_now）供路径感知门控：None = 配置里没有该组（自定义
-    /// 拓扑），门控退化为旧行为（不拦截）。
-    pub async fn current_group_state(&self) -> Option<(String, Vec<String>, Option<String>)> {
-        let (group_tag, root_group) = {
-            let c = self.cfg.read().await;
-            (c.group_tag.clone(), c.root_group.clone())
+    /// 路径感知门控：
+    /// - 顶层存在且指向受托管自动组（`auto` / `*-auto` / `urltest` 型 `custom-*`）→ 跟随该组优选；
+    /// - 顶层存在但指向非托管目标（裸节点 / `balance` / `selector` 型自定义组）→ 返回 `TakenOver`；
+    /// - 顶层不存在（自定义拓扑）→ 退回默认 `cfg.group_tag`。
+    async fn resolve_target_group_state(
+        &self,
+        cfg: &SelectorConfig,
+    ) -> Result<(String, String, Vec<String>), TargetGroupHold> {
+        let json = self
+            .client
+            .get_proxies()
+            .await
+            .map_err(|_| TargetGroupHold::Unavailable)?;
+        let proxies = json.get("proxies").ok_or(TargetGroupHold::Unavailable)?;
+        let root_now = proxies
+            .get(&cfg.root_group)
+            .and_then(|g| g.get("now"))
+            .and_then(|n| n.as_str())
+            .map(String::from);
+
+        let target_group = match root_now {
+            Some(ref target) if is_managed_auto_group(target, cfg) => target.clone(),
+            Some(other) => return Err(TargetGroupHold::TakenOver(Some(other))),
+            None => cfg.group_tag.clone(),
         };
+
+        let (now, members) = extract_group_state(proxies, &target_group)
+            .ok_or(TargetGroupHold::Unavailable)?;
+        Ok((target_group, now, members))
+    }
+
+    /// 读内核默认被控组的当前选择 + 真实成员列表 + 顶层组当前选择（供外部/集成测试查询）
+    pub async fn current_group_state(&self) -> Option<(String, Vec<String>, Option<String>)> {
+        let cfg = self.cfg.read().await.clone();
         let json = self.client.get_proxies().await.ok()?;
-        let group = json.get("proxies")?.get(&group_tag)?;
-        let now = group.get("now")?.as_str()?.to_string();
-        let members = group
-            .get("all")
-            .and_then(|a| a.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let root_now = json
-            .get("proxies")
-            .and_then(|p| p.get(&root_group))
+        let proxies = json.get("proxies")?;
+        let (now, members) = extract_group_state(proxies, &cfg.group_tag)?;
+        let root_now = proxies
+            .get(&cfg.root_group)
             .and_then(|g| g.get("now"))
             .and_then(|n| n.as_str())
             .map(String::from);
@@ -411,7 +452,7 @@ impl AutoSelector {
     ///
     /// 手选 = 用户意图的显式表达，必须与本模块的常规优选协调：
     /// - 写入手选 pin：hold_ms 驻留窗口内常规优选不得覆盖（emergency 可越过）
-    /// - 同步 last_switch_at：与自动切换共用同一套驻留语义（仅被控组）
+    /// - 同步 last_switch_at：与自动切换共用同一套驻留语义（仅当前受托管组或主被控组）
     ///
     /// pin 按 group_tag 记录：守卫的路径感知故障转移据此判断「用户是否
     /// 显式选过顶层/宿主组当前的选择」——2026-10-19 修复前只有 auto 组
@@ -423,9 +464,11 @@ impl AutoSelector {
             .write()
             .await
             .insert(group_tag.to_string(), (node_tag.to_string(), now));
-        // last_switch_at / last_current 只对被控组（auto）的切换节律有意义：
-        // 其他组没有自动切换，写入会污染 auto 的驻留判定。
-        if group_tag == self.cfg.read().await.group_tag {
+        // last_switch_at / last_current 只对当前受托管的优选组有意义：
+        // 顶层或其他非托管组手选不得污染被控组的驻留判定与当前观测。
+        let is_active_target = group_tag == self.cfg.read().await.group_tag
+            || self.active_group.read().await.as_deref() == Some(group_tag);
+        if is_active_target {
             *self.last_switch_at.write().await = Some(now);
             // 手选后立即记录为当前选择，省一次 GET /proxies（内核已应用该选择）
             *self.last_current.write().await = Some(node_tag.to_string());
@@ -549,36 +592,36 @@ impl AutoSelector {
             return Decision::Hold;
         }
 
-        // 当前选择以内核为准（用户可能手动切过）；内核不可用则本轮不动
-        let (current, group_members, root_now) = match self.current_group_state().await {
-            Some(state) => state,
-            None => {
-                log::debug!("[selector] Hold：内核 auto 组状态不可用");
-                return Decision::Hold;
-            }
-        };
+        // 当前目标组与选中节点以内核为准（用户可能手动切过）；非托管接管或内核不可用则本轮不动
+        let (target_group, current, group_members) =
+            match self.resolve_target_group_state(&cfg).await {
+                Ok(state) => state,
+                Err(TargetGroupHold::TakenOver(root_now)) => {
+                    if !self.taken_over.swap(true, Ordering::Relaxed) {
+                        log::info!(
+                            "[selector] 顶层 {} 指向 {}（用户手动接管），优选暂停切换、探测照常入队",
+                            cfg.root_group,
+                            root_now.as_deref().unwrap_or("?")
+                        );
+                    }
+                    return Decision::Hold;
+                }
+                Err(TargetGroupHold::Unavailable) => {
+                    log::debug!("[selector] Hold：内核托管优选组状态不可用");
+                    return Decision::Hold;
+                }
+            };
         *self.last_current.write().await = Some(current.clone());
-
-        // 路径感知门控：顶层（默认 proxy 组）当前不指向被控组 = 用户手动
-        // 接管了别的路径（地区组/裸节点直挂顶层）。此时切被控组对用户流量
-        // 毫无作用、只制造无谓抖动——优选降级为「只入队写缓存」（探测与表
-        // 更新不经 run_once，照常进行）；观测到回归沿（顶层切回被控组）时
-        // 立即取队中最优切一次。顶层组缺失（自定义拓扑）保持旧行为不拦截。
-        let root_routes_here = root_now
-            .as_deref()
-            .map(|n| n == cfg.group_tag)
-            .unwrap_or(true);
-        if !root_routes_here {
-            if !self.taken_over.swap(true, Ordering::Relaxed) {
-                log::info!(
-                    "[selector] 顶层 {} 指向 {}（用户手动接管），优选暂停切换、探测照常入队",
-                    cfg.root_group,
-                    root_now.as_deref().unwrap_or("?")
-                );
-            }
-            return Decision::Hold;
-        }
         let returned_from_takeover = self.taken_over.swap(false, Ordering::Relaxed);
+        let group_switched = {
+            let mut ag = self.active_group.write().await;
+            let changed = ag.as_deref() != Some(target_group.as_str());
+            let had_prev = ag.is_some();
+            if changed {
+                *ag = Some(target_group.clone());
+            }
+            changed && had_prev
+        };
 
         // 可选集 = 探测面成员 ∩ 内核真实组成员。
         // 探测面 members 来自聚合解析结果，可能包含被 ConfigBuilder 排除出
@@ -644,11 +687,11 @@ impl AutoSelector {
             self.no_candidate_logged.store(false, Ordering::Relaxed);
         }
 
-        // 用户手选 pin：被控组当前节点是驻留窗口内的手选时生效
+        // 用户手选 pin：目标组当前节点是驻留窗口内的手选时生效
         let user_pinned = {
             let pins = self.user_pins.read().await;
             matches!(
-                pins.get(cfg.group_tag.as_str()),
+                pins.get(target_group.as_str()),
                 Some((tag, at)) if tag == &current && now - at < cfg.hold_ms
             )
         };
@@ -687,11 +730,11 @@ impl AutoSelector {
             user_pinned,
         );
 
-        // 事件性升级：扫池收敛 / 手动接管回归沿到来，而常规决策因迟滞 Hold
+        // 事件性升级：扫池收敛 / 手动接管回归沿 / 切换托管策略组到来，而常规决策因迟滞 Hold
         // 时，直接切到全局最优（fast 语义：先保可用/回归即用最优）。
         let mut d = upgrade_hold_for_event(
             &d,
-            convergence_ready || returned_from_takeover,
+            convergence_ready || returned_from_takeover || group_switched,
             user_pinned,
             best_score_ref,
             &current,
@@ -704,14 +747,14 @@ impl AutoSelector {
         }
 
         if let Decision::Switch { from, to, rtt_ms, emergency, fast } = &d {
-            match self.client.select_node(&cfg.group_tag, to).await {
+            match self.client.select_node(&target_group, to).await {
                 Ok(()) => {
                     *self.last_switch_at.write().await = Some(now);
                     // 同步更新最近观测到的当前选择：避免外层 run_selection 紧接着读
                     // last_seen_current() 仍拿到切换前的旧节点并误将死节点重新 touch_active
                     *self.last_current.write().await = Some(to.clone());
                     // 切换成功即作废该组的手选 pin（内核选择已变，pin 失去对象）
-                    self.user_pins.write().await.remove(&cfg.group_tag);
+                    self.user_pins.write().await.remove(&target_group);
                     if *emergency {
                         // 仅在故障转移（当前节点已确认失效）时定向切断仍挂在旧节点上的连接；
                         // 常规优选与 fast 切换保留存量健康连接，避免长连接被无故打断。
@@ -719,14 +762,14 @@ impl AutoSelector {
                         if *rtt_ms == 0 {
                             log::warn!(
                                 "[selector] 紧急回退：{} 已失效且无新鲜健康候选，{} -> {}（陈旧/未探测节点，试通）",
-                                cfg.group_tag,
+                                target_group,
                                 current,
                                 to
                             );
                         } else {
                             log::warn!(
                                 "[selector] 故障转移：{} 已失效，{} -> {}（{}ms）",
-                                cfg.group_tag,
+                                target_group,
                                 current,
                                 to,
                                 rtt_ms
@@ -735,7 +778,7 @@ impl AutoSelector {
                     } else if *fast {
                         log::info!(
                             "[selector] {} 立即切换（先保可用）: {} -> {}（{}ms）",
-                            cfg.group_tag,
+                            target_group,
                             current,
                             to,
                             rtt_ms
@@ -743,7 +786,7 @@ impl AutoSelector {
                     } else {
                         log::info!(
                             "[selector] {} 切换: {} -> {}（{}ms）",
-                            cfg.group_tag,
+                            target_group,
                             current,
                             to,
                             rtt_ms
@@ -769,6 +812,24 @@ impl AutoSelector {
         let t = self.table.read().await;
         t.best_of(&members, now_ms(), fresh_ms)
     }
+}
+
+fn extract_group_state(
+    proxies: &serde_json::Value,
+    group_tag: &str,
+) -> Option<(String, Vec<String>)> {
+    let group = proxies.get(group_tag)?;
+    let now = group.get("now")?.as_str()?.to_string();
+    let members = group
+        .get("all")
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some((now, members))
 }
 
 fn now_ms() -> i64 {
@@ -1482,7 +1543,8 @@ mod tests {
         let table = Arc::new(RwLock::new(t));
 
         let client = Arc::new(ClashApiClient::new(Some(format!("http://{}", addr))));
-        let sel = AutoSelector::new(cfg(), table.clone()).with_client(client);
+        client.invalidate_proxies_snapshot();
+        let sel = AutoSelector::new(cfg(), table.clone()).with_client(client.clone());
         sel.set_members(members).await;
 
         // 1. 常规优选切换（NodeA 健康，只是 NodeB 更快）：不应关闭任何存量连接
@@ -1521,6 +1583,7 @@ mod tests {
         );
 
         server.abort();
+        client.invalidate_proxies_snapshot();
     }
 
     #[tokio::test]
@@ -1542,7 +1605,8 @@ mod tests {
         let table = Arc::new(RwLock::new(t));
 
         let client = Arc::new(ClashApiClient::new(Some(format!("http://{}", addr))));
-        let sel = AutoSelector::new(cfg(), table).with_client(client);
+        client.invalidate_proxies_snapshot();
+        let sel = AutoSelector::new(cfg(), table).with_client(client.clone());
         sel.set_members(members).await;
         // 关闭刚 set_members 触发的收敛事件，纯验证常规加权优选 + 迟滞增益
         sel.disarm_convergence_for_test();
@@ -1560,5 +1624,184 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    async fn spawn_multi_group_mock_clash_server(
+        root_now: Arc<std::sync::Mutex<String>>,
+        group_state: Arc<std::sync::Mutex<HashMap<String, (String, Vec<String>)>>>,
+        put_calls: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let root_now = root_now.clone();
+                let group_state = group_state.clone();
+                let put_calls = put_calls.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+
+                    let resp = if method == "GET" && path == "/proxies" {
+                        let r_now = root_now.lock().unwrap().clone();
+                        let state = group_state.lock().unwrap();
+                        let mut proxies = serde_json::Map::new();
+                        let all_groups: Vec<String> = state.keys().cloned().collect();
+                        proxies.insert(
+                            "proxy".to_string(),
+                            serde_json::json!({ "type": "Selector", "now": r_now, "all": all_groups }),
+                        );
+                        for (g, (cur, members)) in state.iter() {
+                            proxies.insert(
+                                g.clone(),
+                                serde_json::json!({ "type": "Selector", "now": cur, "all": members }),
+                            );
+                        }
+                        let body = serde_json::json!({ "proxies": proxies }).to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if method == "PUT" && path.starts_with("/proxies/") {
+                        let encoded_group = path.trim_start_matches("/proxies/");
+                        let decoded_group = urlencoding::decode(encoded_group)
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|_| encoded_group.to_string());
+                        if let Some((_, body)) = req.split_once("\r\n\r\n") {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+                                if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                                    put_calls.lock().unwrap().push((decoded_group.clone(), name.to_string()));
+                                    if let Some((cur, _)) = group_state.lock().unwrap().get_mut(&decoded_group) {
+                                        *cur = name.to_string();
+                                    }
+                                }
+                            }
+                        }
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn managed_custom_urltest_and_region_groups_auto_switch_while_manual_holds() {
+        let now = now_ms();
+        let root_now = Arc::new(std::sync::Mutex::new("custom-Gemini可用".to_string()));
+        let mut init_groups = HashMap::new();
+        init_groups.insert(
+            "auto".to_string(),
+            ("NodeA".to_string(), vec!["NodeA".to_string(), "NodeB".to_string(), "NodeC".to_string()]),
+        );
+        init_groups.insert(
+            "custom-Gemini可用".to_string(),
+            ("NodeA".to_string(), vec!["NodeA".to_string(), "NodeB".to_string()]),
+        );
+        init_groups.insert(
+            "JP-auto".to_string(),
+            ("NodeC".to_string(), vec!["NodeB".to_string(), "NodeC".to_string()]),
+        );
+        init_groups.insert(
+            "custom-手选组".to_string(),
+            ("NodeA".to_string(), vec!["NodeA".to_string(), "NodeB".to_string()]),
+        );
+        let group_state = Arc::new(std::sync::Mutex::new(init_groups));
+        let put_calls = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let (addr, server) = spawn_multi_group_mock_clash_server(
+            root_now.clone(),
+            group_state.clone(),
+            put_calls.clone(),
+        )
+        .await;
+
+        let mut t = ProbeTable::new();
+        let members = vec!["NodeA".to_string(), "NodeB".to_string(), "NodeC".to_string()];
+        t.reset_to(&members, now);
+        t.get_mut("NodeA").unwrap().record_success(400, now);
+        t.get_mut("NodeB").unwrap().record_success(120, now);
+        t.get_mut("NodeC").unwrap().record_success(350, now);
+        let table = Arc::new(RwLock::new(t));
+
+        let mut sel_cfg = cfg();
+        sel_cfg.auto_custom_groups.insert("custom-Gemini可用".to_string());
+        let client = Arc::new(ClashApiClient::new(Some(format!("http://{}", addr))));
+        client.invalidate_proxies_snapshot();
+        let sel = AutoSelector::new(sel_cfg, table).with_client(client.clone());
+        sel.set_members(members).await;
+        sel.disarm_convergence_for_test();
+
+        // 1. 顶层指向 custom-Gemini可用（urltest 型）：应自动切换到组内最优 NodeB，且 PUT 到 custom-Gemini可用
+        let d1 = sel.run_once().await;
+        assert_eq!(
+            d1,
+            Decision::Switch {
+                from: "NodeA".into(),
+                to: "NodeB".into(),
+                rtt_ms: 120,
+                emergency: false,
+                fast: false,
+            }
+        );
+        assert_eq!(
+            put_calls.lock().unwrap().last().cloned(),
+            Some(("custom-Gemini可用".to_string(), "NodeB".to_string()))
+        );
+
+        // 2. 顶层切到 JP-auto（地区优选组）：应触发托管组切换沿并切换到组内最优 NodeB（事件性升级 fast=true）
+        *root_now.lock().unwrap() = "JP-auto".to_string();
+        let d2 = sel.run_once().await;
+        assert_eq!(
+            d2,
+            Decision::Switch {
+                from: "NodeC".into(),
+                to: "NodeB".into(),
+                rtt_ms: 120,
+                emergency: false,
+                fast: true,
+            }
+        );
+        assert_eq!(
+            put_calls.lock().unwrap().last().cloned(),
+            Some(("JP-auto".to_string(), "NodeB".to_string()))
+        );
+
+        // 3. 顶层切到未托管的 custom-手选组（selector 型）：必须暂停优选并标记 taken_over
+        *root_now.lock().unwrap() = "custom-手选组".to_string();
+        let d3 = sel.run_once().await;
+        assert_eq!(d3, Decision::Hold);
+        assert!(sel.taken_over_for_test(), "指向 selector 型自定义组应判定为手动接管");
+
+        // 4. 切回 custom-Gemini可用，但用户在组内手选了 NodeA（pin 保护期内）：必须保持 Hold
+        {
+            let mut st = group_state.lock().unwrap();
+            st.get_mut("custom-Gemini可用").unwrap().0 = "NodeA".to_string();
+        }
+        *root_now.lock().unwrap() = "custom-Gemini可用".to_string();
+        sel.notify_user_selection("custom-Gemini可用", "NodeA").await;
+        let d4 = sel.run_once().await;
+        assert_eq!(d4, Decision::Hold, "驻留期内组内手选 pin 必须保护不被优选覆盖");
+
+        server.abort();
+        client.invalidate_proxies_snapshot();
     }
 }

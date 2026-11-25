@@ -569,16 +569,22 @@ impl NodeProbe {
 
     /// 记录一次「主实例实测」延迟（健康守卫回写）
     ///
-    /// 与 `record_success` 的区别：这是**主实例**（用户真实路径）测得的延迟，
-    /// 比探测面（独立 test-core 进程）更权威——同一进程、同一连接资源。
-    /// 顺带把下次探测推后一个间隔，免除探测面对该节点的重复测量。
+    /// 与 `record_success` 的区别：守卫经主实例测得的是冷连接延迟，而轻平面测的是
+    /// 复用连接（热连接）延迟；若直接无条件写入 `rtt_samples`，会让当前活跃节点
+    /// 携带偏高的冷连接样本与候选池里的热连接样本竞争，导致被误判「不够快」。
+    ///
+    /// 因此此处仅更新存活态（`last_ok_at`、`fail_streak=0`、`tier=Active`），
+    /// 仅当节点尚无轻平面延迟基线（`rtt_ms.is_none()`，如冷启动或刚从失败恢复）时
+    /// 才回填一次延迟作为保底基线，且不推迟 `next_due_at`，让轻平面按 60s Active
+    /// 节奏继续提供同口径的热连接样本。
     pub fn record_observed(&mut self, rtt_ms: u16, now: i64) {
-        self.push_sample(rtt_ms);
-        self.rtt_ms = Some(rtt_ms);
+        if self.rtt_ms.is_none() {
+            self.push_sample(rtt_ms);
+            self.rtt_ms = Some(rtt_ms);
+        }
         self.last_ok_at = Some(now);
         self.fail_streak = 0;
         self.tier = ProbeTier::Active;
-        self.next_due_at = now + self.base_interval_ms();
     }
 
     /// 记录一次失败（按分类退避）
@@ -2064,5 +2070,31 @@ mod empirical_timeout_tests {
         assert_eq!(snap.get("ok-node"), Some(&128));
         assert_eq!(snap.get("failed-node"), Some(&0));
         assert!(!snap.contains_key("untested-node"));
+    }
+
+    #[test]
+    fn record_observed_preserves_hot_probe_samples_and_only_backfills_when_empty() {
+        let mut t = ProbeTable::new();
+        let now = 1_000_000_000i64;
+        t.reset_to(&["hot-node".to_string(), "cold-node".to_string()], now);
+
+        // 1. 已有轻平面热连接样本：record_observed 不得混入冷连接样本或推迟 next_due_at
+        let hot = t.get_mut("hot-node").unwrap();
+        hot.record_success(120, now);
+        let original_due = hot.next_due_at;
+        hot.record_observed(850, now + 1000);
+        assert_eq!(hot.rtt_ms, Some(120), "已有热连接延迟时不得被冷连接样本覆盖");
+        assert_eq!(hot.rtt_samples, vec![120], "不得把冷连接样本混入 rtt_samples");
+        assert_eq!(hot.next_due_at, original_due, "不得推迟轻平面 Active 探测节奏");
+        assert_eq!(hot.last_ok_at, Some(now + 1000));
+        assert_eq!(hot.tier, ProbeTier::Active);
+
+        // 2. 尚无基线样本的节点：record_observed 正常回填保底延迟
+        let cold = t.get_mut("cold-node").unwrap();
+        assert_eq!(cold.rtt_ms, None);
+        cold.record_observed(456, now + 2000);
+        assert_eq!(cold.rtt_ms, Some(456));
+        assert_eq!(cold.rtt_samples, vec![456]);
+        assert_eq!(cold.tier, ProbeTier::Active);
     }
 }

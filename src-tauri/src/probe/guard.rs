@@ -477,12 +477,18 @@ impl ActiveHealthGuard {
                 // 更新全局 EWMA 先验：让「从未探测过的新节点」也能拿到
                 // 合理的初始超时，而非一律用兜底值
                 self.adaptive.observe(rtt);
-                // 实测延迟写回节点表：比探测面更权威（同一进程同一资源），
-                // 且顺带免除探测面对该节点的重复探测
-                if let Some(n) = self.table.write().await.get_mut(&current) {
-                    n.record_observed(rtt, now);
-                }
-                self.notify_latency_sync(&current, rtt as u32, false, now);
+                // 实测延迟写回节点表（保持热连接口径，仅无基线时保底回填），
+                // 并优先同步表中统一口径的展示延迟，避免前端冷/热延迟来回跳变
+                let sync_rtt = {
+                    let mut tbl = self.table.write().await;
+                    if let Some(n) = tbl.get_mut(&current) {
+                        n.record_observed(rtt, now);
+                        n.display_latency_ms().unwrap_or(rtt as u32)
+                    } else {
+                        rtt as u32
+                    }
+                };
+                self.notify_latency_sync(&current, sync_rtt, false, now);
                 GuardOutcome::Healthy {
                     node: current,
                     rtt_ms: rtt,
