@@ -289,16 +289,32 @@ async function save() {
 
         <div class="setting-item">
           <div class="item-label">
+            <span>包含上传测速</span>
+            <span class="sub-label">
+              默认关闭（仅测量下载速率），批量测速速度提升近一倍且减少流量消耗；开启后额外测量上行吞吐。
+            </span>
+          </div>
+          <input
+            v-model="settingsStore.settings.speedtest_include_upload"
+            type="checkbox"
+            class="switch"
+            @change="save"
+          />
+        </div>
+
+        <div class="setting-item">
+          <div class="item-label">
             <span>上下行并行测速</span>
             <span class="sub-label">
               吞吐测试同时跑上传与下载，耗时约减半；但共享带宽会互相挤压导致单侧读数偏低。
-              默认关闭（串行测量精度更高），追求整体速度估算时可开启。
+              默认关闭（串行测量精度更高），开启「包含上传测速」后可用。
             </span>
           </div>
           <input
             v-model="settingsStore.settings.speedtest_parallel_updown"
             type="checkbox"
             class="switch"
+            :disabled="!settingsStore.settings.speedtest_include_upload"
             @change="save"
           />
         </div>

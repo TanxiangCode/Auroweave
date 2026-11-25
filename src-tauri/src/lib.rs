@@ -103,8 +103,12 @@ pub fn run() {
             ));
             builder
         }
-                // 日志级别：默认 Trace
-                .level(log::LevelFilter::Trace)
+                // 日志级别：开发态 Debug 便于排查，生产态 Info 避免高频探测 Debug 刷爆日志轮转
+                .level(if cfg!(debug_assertions) {
+                    log::LevelFilter::Debug
+                } else {
+                    log::LevelFilter::Info
+                })
                 // Tauri 内部框架仅记录 Warn 以上，减少噪音
                 .level_for("tauri", log::LevelFilter::Warn)
                 .level_for("tao", log::LevelFilter::Warn)
@@ -188,6 +192,7 @@ pub fn run() {
             commands::speedtest::speedtest_cancel_batch,
             commands::speedtest::speedtest_cancel_latency,
             commands::speedtest::speedtest_get_results,
+            commands::speedtest::speedtest_get_latency_results,
             commands::speedtest::speedtest_get_history,
             // AI 服务解锁检测
             commands::unlock_check::unlock_check_single,

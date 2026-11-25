@@ -324,6 +324,10 @@ pub struct AppSettings {
     #[serde(default)]
     pub speedtest_download_mb_cap: u32,
 
+    /// 是否包含上行上传测速（默认关=仅测下行，批量测速速度更快、节省流量且免受上传源限流干扰）
+    #[serde(default)]
+    pub speedtest_include_upload: bool,
+
     /// 上下行并行测速（默认关=串行保精度；开启后单节点耗时约减半，
     /// 上下行同时挤占带宽数值轻微偏低——test-core 专属端口下互不干扰）
     #[serde(default)]
@@ -437,6 +441,7 @@ impl Default for AppSettings {
             unlock_test_concurrency: default_unlock_test_concurrency(),
             speedtest_test_concurrency: 1,
             speedtest_download_mb_cap: 0,
+            speedtest_include_upload: false,
             speedtest_parallel_updown: false,
 
             // 首页右翼统计胶囊（默认全开，可到设置-首页显示关闭）

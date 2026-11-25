@@ -12,8 +12,10 @@ import {
   cancelBatchSpeedTest,
   cancelLatencyTest,
   getSpeedTestResults,
+  getLatencyResults,
   listenSpeedTestProgress,
   listenLatencyTestProgress,
+  listenProbeLatencySync,
   type BatchProgressPayload,
 } from "@/api/ipc/speedtest";
 import {
@@ -92,6 +94,7 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
   // 初始化监听
   let unlistenProgress: (() => void) | null = null;
   let unlistenLatencyProgress: (() => void) | null = null;
+  let unlistenProbeLatencySync: (() => void) | null = null;
 
   // init() 幂等哨兵：并发调用共享同一 Promise，防止重复注册事件监听
   let initPromise: Promise<void> | null = null;
@@ -119,9 +122,16 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
       return initPromise;
     }
     initPromise = (async () => {
-      const res = await getSpeedTestResults();
+      const [res, latencyRes] = await Promise.all([
+        getSpeedTestResults(),
+        getLatencyResults().catch(() => ({ success: false, data: undefined })),
+      ]);
       if (res.success && res.data) {
-        throughputMap.value = { ...res.data };
+        throughputMap.value = { ...res.data, ...throughputMap.value };
+      }
+      if (latencyRes.success && latencyRes.data) {
+        // 当前会话已手动测过的节点优先保留，用后端快照补齐其余节点
+        latencyMap.value = { ...latencyRes.data, ...latencyMap.value };
       }
 
       if (!unlistenProgress) {
@@ -193,14 +203,37 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
             testingLatencyNodes.value = new Set(testingLatencyNodes.value);
           }
 
-          const hasActiveBatch = latencyBatchProgress.value !== null;
-          if (!hasActiveBatch || latencyBatchCancelled.value) return;
+          const activeBatch = latencyBatchProgress.value;
+          if (!activeBatch || latencyBatchCancelled.value) return;
 
-          latencyBatchProgress.value = {
-            current_index: payload.current_index,
-            total: payload.total,
-            current_node: payload.current_node,
-          };
+          // 过滤吞吐联动单点补测事件（total === 1），避免覆盖正在进行的批量延迟进度条
+          if (payload.total > 1 || activeBatch.total === 1) {
+            latencyBatchProgress.value = {
+              current_index: payload.current_index,
+              total: payload.total,
+              current_node: payload.current_node,
+            };
+          }
+        });
+      }
+
+      if (!unlistenProbeLatencySync) {
+        unlistenProbeLatencySync = await listenProbeLatencySync((updates) => {
+          if (!updates || typeof updates !== "object") return;
+          let changed = false;
+          const next = { ...latencyMap.value };
+          for (const [tag, ms] of Object.entries(updates)) {
+            if (!tag || typeof ms !== "number" || ms < 0) continue;
+            // 正在手动测延迟中的节点跳过静默回填，防止覆盖刚清掉准备转圈的「未测」状态
+            if (testingLatencyNodes.value.has(tag)) continue;
+            if (next[tag] !== ms) {
+              next[tag] = ms;
+              changed = true;
+            }
+          }
+          if (changed) {
+            latencyMap.value = next;
+          }
         });
       }
       initDone = true;

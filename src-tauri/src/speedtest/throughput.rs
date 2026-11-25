@@ -3,37 +3,40 @@
 use super::ThroughputResult;
 use crate::error::AppError;
 use reqwest::Proxy;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::time::timeout;
 
-/// 默认主下载测速源：微软 Azure 全球边缘 CDN（VS Code 安装包，全球 Anycast 高速边缘，无 CF 盾与限流）
+/// 默认主下载测速源：Google Chrome 官方安装包（全球 Anycast CDN，极少被机场屏蔽且实测稳定 200）
 pub const DEFAULT_SPEEDTEST_URL: &str =
-    "https://vscode.download.prss.microsoft.com/dbazure/download/stable/fabdb6a30b49f79a7aba0f2ad9df9b399473380f/VSCodeUserSetup-x64-1.96.2.exe";
+    "https://dl.google.com/chrome/install/ChromeStandaloneSetup64.exe";
 pub const DEFAULT_SPEED_URL: &str = DEFAULT_SPEEDTEST_URL;
 
 /// 历史旧版默认测速源（GitHub ripgrep 发行包），用于向下兼容老配置自动升级
 pub const OLD_RIPGREP_SPEED_URL: &str =
     "https://github.com/BurntSushi/ripgrep/releases/download/15.2.0/ripgrep-15.2.0-aarch64-apple-darwin.tar.gz";
 
-/// 跨服务商候选回退下载源列表（彻底移除极易触发 429 限流的 proof.ovh.net，全部采用全球高质量 CDN 边缘大文件）
+/// 跨服务商全球 Anycast 候选回退下载源列表（实测全 200，移除易被屏蔽/跨洲单点源）
 pub const FALLBACK_DOWNLOAD_URLS: &[&str] = &[
     DEFAULT_SPEEDTEST_URL,
     "https://mensura.cdn-apple.com/api/v1/gm/large",
+    "https://vscode.download.prss.microsoft.com/dbazure/download/stable/fabdb6a30b49f79a7aba0f2ad9df9b399473380f/VSCodeUserSetup-x64-1.96.2.exe",
+    "https://awscli.amazonaws.com/AWSCLIV2.msi",
     "https://speed.cloudflare.com/__down?bytes=100000000",
-    "https://ash-speed.hetzner.com/100MB.bin",
-    "https://cachefly.cachefly.net/100mb.test",
 ];
 pub const DEFAULT_SPEED_URLS: &[&str] = FALLBACK_DOWNLOAD_URLS;
 
 fn download_candidates(test_url: &str) -> Vec<String> {
     let trimmed = test_url.trim();
-    // 兼容所有历史默认 URL：包含 ripgrep-15.2.0（无论是 darwin.tar.gz 还是 windows-msvc.zip）
-    // 或者为上一版的 speed.cloudflare.com/__down，都自动升级为高质量候选列表（以 Apple CDN 为首选）
+    // 兼容历史默认源：自动升级为大厂全球 Anycast 候选列表
     let is_legacy_default = trimmed.is_empty()
         || trimmed.contains("ripgrep-15.2.0")
-        || trimmed.contains("speed.cloudflare.com/__down");
+        || trimmed.contains("speed.cloudflare.com/__down")
+        || trimmed.contains("ash-speed.hetzner.com")
+        || trimmed.contains("cachefly.cachefly.net")
+        || trimmed.contains("proof.ovh.net");
 
     let primary = if is_legacy_default {
         DEFAULT_SPEED_URL
@@ -53,6 +56,49 @@ fn download_candidates(test_url: &str) -> Vec<String> {
         }
     }
     urls
+}
+
+/// 测速源短期熔断阈值：连续失败 3 次即冷却 120 秒，避免后续节点重复撞墙拖慢批量
+const SOURCE_FAIL_THRESHOLD: u32 = 3;
+const SOURCE_COOLDOWN_SECS: u64 = 120;
+
+static SOURCE_CIRCUIT: OnceLock<std::sync::Mutex<HashMap<String, (u32, Option<Instant>)>>> =
+    OnceLock::new();
+
+fn source_circuit() -> &'static std::sync::Mutex<HashMap<String, (u32, Option<Instant>)>> {
+    SOURCE_CIRCUIT.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn is_source_cooling(url: &str) -> bool {
+    let key = endpoint_label(url);
+    let mut map = source_circuit().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((fails, until)) = map.get_mut(&key) {
+        if let Some(deadline) = *until {
+            if Instant::now() < deadline {
+                return true;
+            }
+            // 冷却期满，复位计数允许重新试探
+            *fails = 0;
+            *until = None;
+        }
+    }
+    false
+}
+
+fn record_source_success(url: &str) {
+    let key = endpoint_label(url);
+    let mut map = source_circuit().lock().unwrap_or_else(|e| e.into_inner());
+    map.remove(&key);
+}
+
+fn record_source_failure(url: &str) {
+    let key = endpoint_label(url);
+    let mut map = source_circuit().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(key).or_insert((0, None));
+    entry.0 = entry.0.saturating_add(1);
+    if entry.0 >= SOURCE_FAIL_THRESHOLD {
+        entry.1 = Some(Instant::now() + Duration::from_secs(SOURCE_COOLDOWN_SECS));
+    }
 }
 
 fn endpoint_label(url: &str) -> String {
@@ -150,19 +196,10 @@ async fn connectivity_precheck(egress_port: u16, fallback_url: Option<&str>) -> 
     }
 }
 
-/// 针对单个节点或当前代理，进行限定时长的下载与上传吞吐量测速
+/// 针对单个节点或当前代理，进行限定时长的下载与（可选）上传吞吐量测速
 ///
-/// `egress_port`：流量出口的本地 mixed 端口——主实例（selector 已被调用方
-/// 切到目标节点）或 test-core 专属端口（inbound 规则已钉死到目标节点）。
-/// `test_url` 为用户设置的下载数据源（空串回退 GitHub 默认）；内置预设按不同
-/// 服务商自动回退，自定义地址只使用用户填写值。上传仍沿用 Cloudflare /__up。
-/// `parallel_updown`：上下行并行（O-6，settings.speedtest_parallel_updown；
-/// test-core 专属端口下互不干扰；主 mixed 端口下会互相挤占带宽）。
-/// `download_cap_mb`：单节点下载字节上限（MB，0=不限）——快节点按时长测
-/// 会吃掉大量流量，流量敏感场景可设上限止盈，bps 按实际时长计算仍准确。
-///
-/// 先做 3 秒连通性预检：不通直接返回 0 结果（与真实 0 带宽同语义，日志区分），
-/// 避免死节点把 4 个下载源的首包等待 + 上传尝试全部串行烧完。
+/// 兼容旧接口：默认同时测试下行与上行。批量/单节点设置开关请调用
+/// [`run_single_throughput_test_with_options`]。
 pub async fn run_single_throughput_test_with_url(
     node_tag: &str,
     duration_secs: u64,
@@ -170,6 +207,28 @@ pub async fn run_single_throughput_test_with_url(
     test_url: &str,
     parallel_updown: bool,
     download_cap_mb: u64,
+) -> Result<ThroughputResult, AppError> {
+    run_single_throughput_test_with_options(
+        node_tag,
+        duration_secs,
+        egress_port,
+        test_url,
+        parallel_updown,
+        download_cap_mb,
+        true,
+    )
+    .await
+}
+
+/// 针对单个节点或当前代理执行吞吐量测速（支持 `include_upload` 开关控制是否测上传）
+pub async fn run_single_throughput_test_with_options(
+    node_tag: &str,
+    duration_secs: u64,
+    egress_port: u16,
+    test_url: &str,
+    parallel_updown: bool,
+    download_cap_mb: u64,
+    include_upload: bool,
 ) -> Result<ThroughputResult, AppError> {
     let test_urls = download_candidates(test_url);
 
@@ -186,7 +245,7 @@ pub async fn run_single_throughput_test_with_url(
     };
 
     // 双端点连通性预检：不通直接返回 0 结果（与真实 0 带宽同语义，日志区分），
-    // 避免死节点把 4 个下载源的首包等待 + 上传尝试全部串行烧完
+    // 避免死节点把多个下载源的首包等待 + 上传尝试全部串行烧完
     if !connectivity_precheck(egress_port, test_urls.get(start_index).map(String::as_str)).await {
         log::warn!(
             "[throughput] 节点 [{}] 连通性预检未通过（gstatic 与测速源首包均无响应），吞吐测试按 0 记录（不再轮询测速源）",
@@ -216,7 +275,7 @@ pub async fn run_single_throughput_test_with_url(
         .build()
         .map_err(|e| AppError::Network(e.to_string()))?;
 
-    if parallel_updown {
+    if include_upload && parallel_updown {
         // 上下行并行：互不等待，总耗时 ≈ max(下行, 上行)（test-core 专属端口
         // 下两路独立节点出站；主 mixed 端口下共享出口会互相挤占）
         let (dl, ul) = tokio::join!(
@@ -239,17 +298,21 @@ pub async fn run_single_throughput_test_with_url(
         });
     }
 
-    // 1. 下载测速（失败记日志，与真实 0 带宽区分）
+    // 1. 下载测速（去慢启动时间片稳态估算）
     let download_bps =
         measure_download_with_fallback(&client, duration_secs, &test_urls, start_index, cap_bytes).await;
 
-    // 2. 上传测速 (循环上传分块，计算真实平均吞吐率)
-    let upload_bps = match measure_upload(&client, duration_secs).await {
-        Ok(b) => b,
-        Err(e) => {
-            log::warn!("[throughput] 上传测速失败: {}", e);
-            0
+    // 2. 上传测速（仅开启 include_upload 时执行）
+    let upload_bps = if include_upload {
+        match measure_upload(&client, duration_secs).await {
+            Ok(b) => b,
+            Err(e) => {
+                log::warn!("[throughput] 上传测速失败: {}", e);
+                0
+            }
         }
+    } else {
+        0
     };
 
     Ok(ThroughputResult {
@@ -268,6 +331,51 @@ fn header_wait(duration_secs: u64) -> Duration {
     Duration::from_secs(duration_secs + 1)
 }
 
+/// 时间片采样间隔与 Warmup 慢启动裁剪窗口
+const SAMPLE_WINDOW_MS: u64 = 250;
+const WARMUP_TRIM_SECS: f64 = 0.50;
+
+/// 基于时间片采样计算稳态下载吞吐（bytes/s）
+///
+/// 在跨国高延迟链路中，前 ~500ms 往往处于 TCP/QUIC 拥塞窗口爬坡期，简单用
+/// `total_bytes / elapsed` 会把 3 秒短测显著拉低；此处剔除冷启动窗口，并对
+/// 剩余时间片速率做 20% 谷底 / 10% 突发尖峰截尾均值估算。
+pub(crate) fn compute_steady_throughput_bps(
+    samples: &[(f64, u64)],
+    total_bytes: u64,
+    total_elapsed_secs: f64,
+) -> u64 {
+    if total_elapsed_secs <= 0.1 || total_bytes == 0 {
+        return 0;
+    }
+    let avg_bps = (total_bytes as f64 / total_elapsed_secs) as u64;
+    if total_elapsed_secs < 1.5 || samples.len() < 4 {
+        return avg_bps;
+    }
+
+    let mut elapsed_acc = 0.0;
+    let mut steady_rates: Vec<f64> = Vec::new();
+    for &(dt, bytes) in samples {
+        elapsed_acc += dt;
+        if elapsed_acc > WARMUP_TRIM_SECS && dt > 0.01 {
+            steady_rates.push(bytes as f64 / dt);
+        }
+    }
+
+    if steady_rates.len() < 3 {
+        return avg_bps;
+    }
+
+    steady_rates.sort_by(|a, b| a.total_cmp(b));
+    let n = steady_rates.len();
+    let trim_low = (n * 20) / 100;
+    let trim_high = (n * 10) / 100;
+    let slice = &steady_rates[trim_low..(n - trim_high).max(trim_low + 1)];
+    let mean = slice.iter().sum::<f64>() / (slice.len() as f64);
+    let result = mean.round().max(0.0) as u64;
+    if result > 0 { result } else { avg_bps }
+}
+
 async fn measure_download_with_fallback(
     client: &reqwest::Client,
     duration_secs: u64,
@@ -275,10 +383,21 @@ async fn measure_download_with_fallback(
     start_index: usize,
     cap_bytes: Option<u64>,
 ) -> u64 {
-    for k in 0..test_urls.len() {
-        let url = &test_urls[(start_index + k) % test_urls.len()];
+    let ordered: Vec<&String> = (0..test_urls.len())
+        .map(|k| &test_urls[(start_index + k) % test_urls.len()])
+        .collect();
+    // 优先尝试非熔断源；若全部处于熔断冷却，兜底全放行避免无源可测
+    let active: Vec<&String> = ordered
+        .iter()
+        .copied()
+        .filter(|u| !is_source_cooling(u))
+        .collect();
+    let candidates = if active.is_empty() { ordered } else { active };
+
+    for (k, url) in candidates.into_iter().enumerate() {
         match measure_download(client, duration_secs, url, cap_bytes).await {
             Ok(bps) if bps > 0 => {
+                record_source_success(url);
                 if k > 0 {
                     log::info!(
                         "[throughput] 首选测速源不可用，已切换备用源: {}",
@@ -287,15 +406,21 @@ async fn measure_download_with_fallback(
                 }
                 return bps;
             }
-            Ok(_) => log::warn!(
-                "[throughput] 下载测速源未返回数据: {}",
-                endpoint_label(url)
-            ),
-            Err(e) => log::warn!(
-                "[throughput] 下载测速源不可用 [{}]: {}",
-                endpoint_label(url),
-                e
-            ),
+            Ok(_) => {
+                record_source_failure(url);
+                log::warn!(
+                    "[throughput] 下载测速源未返回数据: {}",
+                    endpoint_label(url)
+                );
+            }
+            Err(e) => {
+                record_source_failure(url);
+                log::warn!(
+                    "[throughput] 下载测速源不可用 [{}]: {}",
+                    endpoint_label(url),
+                    e
+                );
+            }
         }
     }
     log::warn!("[throughput] 所有下载测速源均不可用");
@@ -425,8 +550,11 @@ async fn measure_download(
         return Err(err);
     }
 
-    // 阶段 2：已收到首包，维持传输直至 duration_secs 到期或达到容量上限
+    // 阶段 2：已收到首包，维持传输并按 250ms 时间片采样直至到期或达容量上限
     let deadline = Instant::now() + duration + Duration::from_millis(500);
+    let mut samples: Vec<(f64, u64)> = Vec::with_capacity((duration_secs as usize * 4) + 2);
+    let mut last_sample_at = transfer_start.get().copied().unwrap_or_else(Instant::now);
+    let mut last_sample_bytes = 0u64;
     while Instant::now() < deadline && !stop_flag.load(Ordering::Relaxed) {
         if join_set.is_empty() {
             break;
@@ -440,19 +568,31 @@ async fn measure_download(
             _ = tokio::time::sleep(Duration::from_millis(50)) => {}
             _ = join_set.join_next() => {}
         }
+        let dt = last_sample_at.elapsed();
+        if dt >= Duration::from_millis(SAMPLE_WINDOW_MS) {
+            let cur_bytes = downloaded_bytes.load(Ordering::Relaxed);
+            samples.push((dt.as_secs_f64(), cur_bytes.saturating_sub(last_sample_bytes)));
+            last_sample_at = Instant::now();
+            last_sample_bytes = cur_bytes;
+        }
     }
 
     stop_flag.store(true, Ordering::Relaxed);
     join_set.abort_all();
 
     let total_bytes = downloaded_bytes.load(Ordering::Relaxed);
+    let tail_dt = last_sample_at.elapsed().as_secs_f64();
+    if tail_dt > 0.05 {
+        samples.push((tail_dt, total_bytes.saturating_sub(last_sample_bytes)));
+    }
     let elapsed = transfer_start
         .get()
         .map(|s| s.elapsed().as_secs_f64())
         .unwrap_or(0.0);
 
-    if elapsed > 0.1 && total_bytes > 0 {
-        Ok((total_bytes as f64 / elapsed) as u64)
+    let steady_bps = compute_steady_throughput_bps(&samples, total_bytes, elapsed);
+    if steady_bps > 0 {
+        Ok(steady_bps)
     } else {
         Err(AppError::Network("下载测速未收到有效数据".to_string()))
     }
@@ -480,9 +620,20 @@ enum UploadAttempt {
 /// 上传测速：主端点失败（封禁/连接失败）时换备用源，出口不可达（首包
 /// 超时）则不换——给死节点省一个 wait 的首包预算。
 async fn measure_upload(client: &reqwest::Client, duration_secs: u64) -> Result<u64, AppError> {
-    for (index, url) in UPLOAD_URLS.iter().enumerate() {
+    let active: Vec<&&str> = UPLOAD_URLS
+        .iter()
+        .filter(|u| !is_source_cooling(u))
+        .collect();
+    let candidates: Vec<&str> = if active.is_empty() {
+        UPLOAD_URLS.to_vec()
+    } else {
+        active.into_iter().copied().collect()
+    };
+
+    for (index, url) in candidates.into_iter().enumerate() {
         match upload_via(client, duration_secs, url).await {
             UploadAttempt::Measured(bps) => {
+                record_source_success(url);
                 if index > 0 {
                     log::info!(
                         "[throughput] 主上传源不可用，已切换备用源: {}",
@@ -499,6 +650,7 @@ async fn measure_upload(client: &reqwest::Client, duration_secs: u64) -> Result<
                 return Ok(0);
             }
             UploadAttempt::Rejected(reason) => {
+                record_source_failure(url);
                 log::warn!(
                     "[throughput] 上传测速源被拒 [{}]: {}",
                     endpoint_label(url),
@@ -586,7 +738,12 @@ async fn upload_via(
                 let payload = get_zero_payload(cur_size);
                 let chunk_start = Instant::now();
 
-                let req = attach_request_headers(client.post(&url).body(payload), &url);
+                let builder = if url.contains("mensura.cdn-apple.com/api/v1/gm/slurp") {
+                    client.put(&url)
+                } else {
+                    client.post(&url)
+                };
+                let req = attach_request_headers(builder.body(payload), &url);
                 let res = match timeout(sub_timeout, req.send()).await {
                     Ok(r) => r,
                     Err(_) => {
@@ -677,7 +834,7 @@ mod tests {
         let urls = download_candidates(DEFAULT_SPEED_URL);
         assert_eq!(urls[0], DEFAULT_SPEED_URL);
         assert_eq!(urls.len(), DEFAULT_SPEED_URLS.len());
-        assert!(urls.iter().any(|url| url == "https://ash-speed.hetzner.com/100MB.bin"));
+        assert!(urls.iter().any(|url| url == "https://awscli.amazonaws.com/AWSCLIV2.msi"));
     }
 
     #[test]
@@ -953,18 +1110,47 @@ mod tests {
 
     #[test]
     fn legacy_source_auto_upgrades_to_apple_cdn() {
-        // 传入历史版本 ripgrep 链接（darwin 或 windows）或旧版 cloudflare __down，自动无缝升级为 Apple CDN 主源
+        // 传入历史版本 ripgrep 链接或旧版 cloudflare/hetzner/cachefly 默认源，自动无缝升级为新 Anycast 池
         for legacy in [
             OLD_RIPGREP_SPEED_URL,
             "https://github.com/BurntSushi/ripgrep/releases/download/15.2.0/ripgrep-15.2.0-x86_64-pc-windows-msvc.zip",
             "https://speed.cloudflare.com/__down?bytes=100000000",
             "https://speed.cloudflare.com/__down?bytes=25000000",
+            "https://ash-speed.hetzner.com/100MB.bin",
+            "https://cachefly.cachefly.net/100mb.test",
         ] {
             let urls = download_candidates(legacy);
             assert_eq!(urls[0], DEFAULT_SPEEDTEST_URL);
             assert_eq!(urls.len(), FALLBACK_DOWNLOAD_URLS.len());
-            assert!(urls.iter().any(|u| u == "https://cachefly.cachefly.net/100mb.test"));
+            assert!(urls.iter().any(|u| u == "https://mensura.cdn-apple.com/api/v1/gm/large"));
         }
+    }
+
+    #[test]
+    fn steady_throughput_trims_slow_start_and_outlier_spike() {
+        // 前 0.5s 慢启动仅 100 KB/s，中间稳态 8 个 250ms 切片稳定为 10 MB/s（2.5MB/片），
+        // 末尾掺入 1 个 50 MB/s 突发尖峰与 1 个 2 MB/s 偶发谷底：应被裁剪后逼近 10 MB/s
+        let mut samples = vec![
+            (0.25, 25_000),   // 0.25s: 慢启动忽略
+            (0.25, 25_000),   // 0.50s: 慢启动忽略
+            (0.25, 500_000),  // 谷底 2 MB/s（截尾去掉）
+        ];
+        for _ in 0..8 {
+            samples.push((0.25, 2_500_000)); // 稳态 10 MB/s
+        }
+        samples.push((0.25, 12_500_000)); // 突发尖峰 50 MB/s（截尾去掉）
+
+        let total_bytes: u64 = samples.iter().map(|s| s.1).sum();
+        let total_secs: f64 = samples.iter().map(|s| s.0).sum();
+        let steady = compute_steady_throughput_bps(&samples, total_bytes, total_secs);
+        assert_eq!(steady, 10_000_000, "稳态估算应去除慢启动与极值，精确收敛到 10 MB/s");
+
+        // 极短测速样本不足时自动退化为总平均
+        let short_samples = vec![(0.4, 400_000), (0.4, 400_000)];
+        assert_eq!(
+            compute_steady_throughput_bps(&short_samples, 800_000, 0.8),
+            1_000_000
+        );
     }
 
     #[test]

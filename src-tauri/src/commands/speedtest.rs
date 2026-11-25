@@ -5,7 +5,7 @@ use crate::error::{ApiResponse, AppError};
 use crate::probe::scheduler::{ProbeOutcome, ProbePlane, ProbeScheduler};
 use crate::speedtest::plane::ThroughputPlane;
 use crate::speedtest::scheduler::SpeedTestScheduler;
-use crate::speedtest::throughput::run_single_throughput_test_with_url;
+use crate::speedtest::throughput::run_single_throughput_test_with_options;
 use crate::speedtest::ThroughputResult;
 use log::info;
 use std::collections::HashMap;
@@ -32,6 +32,81 @@ pub async fn speedtest_cancel_latency() -> Result<ApiResponse<()>, AppError> {
     LATENCY_CANCELLED.store(true, Ordering::Relaxed);
     info!("[speedtest] 收到取消批量延迟测试指令");
     Ok(ApiResponse::ok(()))
+}
+
+/// 批量延迟测速初始并发窗口节点间错峰间隔（毫秒）
+const LATENCY_INITIAL_STAGGER_MS: u64 = 100;
+/// 批量延迟测速补位派发错峰间隔（毫秒），防止超时齐退后同时齐射下一波
+const LATENCY_REFILL_STAGGER_MS: u64 = 50;
+/// 首轮超时节点队尾低并发补测窗口大小
+const LATENCY_RETRY_CONCURRENCY: usize = 3;
+/// 首轮超时节点队尾低并发补测错峰间隔（毫秒）
+const LATENCY_RETRY_STAGGER_MS: u64 = 150;
+
+/// 通用有界错峰延迟测速执行波次（首轮与队尾低并发补测共用）
+async fn dispatch_latency_wave<F>(
+    plane: &ProbePlane,
+    tags: Vec<String>,
+    url: &str,
+    timeout: Duration,
+    reuse: bool,
+    window: usize,
+    initial_stagger_ms: u64,
+    refill_stagger_ms: u64,
+    mut on_each: F,
+) where
+    F: FnMut(String, u16),
+{
+    let mut queue = tags.into_iter();
+    let mut join_set = tokio::task::JoinSet::new();
+    let mut in_flight = 0usize;
+    let window = window.max(1);
+    while in_flight < window {
+        if LATENCY_CANCELLED.load(Ordering::Relaxed) {
+            break;
+        }
+        let Some(tag) = queue.next() else { break };
+        if in_flight > 0 && initial_stagger_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(initial_stagger_ms)).await;
+            if LATENCY_CANCELLED.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        in_flight += 1;
+        join_set.spawn(measure_tag(
+            plane.clone(),
+            tag,
+            url.to_string(),
+            timeout,
+            reuse,
+        ));
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok((tag, delay)) = joined {
+            on_each(tag, delay);
+        }
+        in_flight = in_flight.saturating_sub(1);
+        if LATENCY_CANCELLED.load(Ordering::Relaxed) {
+            continue; // 取消后不再补位
+        }
+        if let Some(tag) = queue.next() {
+            if refill_stagger_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(refill_stagger_ms)).await;
+                if LATENCY_CANCELLED.load(Ordering::Relaxed) {
+                    continue;
+                }
+            }
+            in_flight += 1;
+            join_set.spawn(measure_tag(
+                plane.clone(),
+                tag,
+                url.to_string(),
+                timeout,
+                reuse,
+            ));
+        }
+    }
 }
 
 /// 触发批量延迟测试：全部经轻平面（常驻探测面）测量
@@ -105,6 +180,7 @@ pub async fn speedtest_run_latency(
     let plane = match crate::probe::ensure_plane_covering(&app_handle, &node_tags).await {
         Ok(p) => p,
         Err(e) => {
+            log::warn!("[speedtest] 探测面未就绪，延迟测试中止: {}", e);
             emit_latency_terminal(&app_handle, node_tags.len());
             return Ok(ApiResponse::err(
                 AppError::Sidecar(format!("探测面未就绪，无法测延迟: {}", e)),
@@ -128,34 +204,24 @@ pub async fn speedtest_run_latency(
     //
     // 1. 一次性 spawn 会让取消形同失效；
     // 2. 机场同一地区的多个节点常 CNAME 到同一台共享中转机（如 10 个节点共用一个
-    //    `*-sg2-arm1` 中转 IP），若 `window = 128` 在同一毫秒齐射 TLS/QUIC 握手，
-    //    会触发远端中转机瞬时限流/UDP 丢包，导致批量测速大面积超时而单点测速全通。
-    // 因此将手动批量派发窗口收敛至 `min(concurrency, 16)`，并在初始派发间加入
-    // 15ms 微错峰，削平同源中转机的瞬时握手尖峰。
-    let mut queue = node_tags.clone().into_iter();
-    let mut join_set = tokio::task::JoinSet::new();
-    let mut in_flight = 0usize;
-    let window = concurrency.min(16).max(1);
-    while in_flight < window {
-        let Some(tag) = queue.next() else { break };
-        if in_flight > 0 {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-        in_flight += 1;
-        join_set.spawn(measure_tag(
-            plane.clone(),
-            tag,
-            url.clone(),
-            timeout,
-            reuse,
-        ));
-    }
-
+    //    `*-sg2-arm1` 中转 IP），若短时间内齐射 TLS/QUIC 握手，会触发远端中转机
+    //    瞬时限流/UDP 丢包，导致批量测速大面积超时而单点测速全通。
+    // 因此将初始窗口错峰拉长至 100ms、补位错峰 50ms，并在首轮结束后对超时节点做
+    // 低并发（3 并发、150ms 错峰）自动补测。
     let mut results = HashMap::new();
     let mut pending_records = Vec::new();
     let mut done_index = 0usize;
-    while let Some(joined) = join_set.join_next().await {
-        if let Ok((tag, delay)) = joined {
+    let window = concurrency.min(16).max(1);
+    dispatch_latency_wave(
+        &plane,
+        node_tags.clone(),
+        &url,
+        timeout,
+        reuse,
+        window,
+        LATENCY_INITIAL_STAGGER_MS,
+        LATENCY_REFILL_STAGGER_MS,
+        |tag, delay| {
             record_latency_result(
                 &app_handle,
                 &mut done_index,
@@ -165,22 +231,9 @@ pub async fn speedtest_run_latency(
                 tag,
                 delay,
             );
-        }
-        in_flight = in_flight.saturating_sub(1);
-        if LATENCY_CANCELLED.load(Ordering::Relaxed) {
-            continue; // 取消后不再补位
-        }
-        if let Some(tag) = queue.next() {
-            in_flight += 1;
-            join_set.spawn(measure_tag(
-                plane.clone(),
-                tag,
-                url.clone(),
-                timeout,
-                reuse,
-            ));
-        }
-    }
+        },
+    )
+    .await;
 
     // 取消后未派发的节点、以及任务 panic 等异常未覆盖的节点，一律补 0，
     // 保证进度事件数与 total 一致。与测速/解锁统一使用空节点终止哨兵：前端
@@ -199,6 +252,59 @@ pub async fn speedtest_run_latency(
             );
         }
     }
+
+    // 队尾低并发补测：仅批量场景且未取消时，对首轮超时节点以 3 并发 + 150ms 错峰复测一次
+    if node_tags.len() > 1 && !LATENCY_CANCELLED.load(Ordering::Relaxed) {
+        let retry_tags: Vec<String> = node_tags
+            .iter()
+            .filter(|tag| results.get(*tag).copied().unwrap_or(0) == 0)
+            .cloned()
+            .collect();
+        if !retry_tags.is_empty() {
+            log::info!(
+                "[speedtest] 批量延迟首轮有 {} 个超时节点，启动低并发补测（并发 {}，错峰 {}ms）",
+                retry_tags.len(),
+                LATENCY_RETRY_CONCURRENCY,
+                LATENCY_RETRY_STAGGER_MS
+            );
+            let mut recovered_count = 0usize;
+            dispatch_latency_wave(
+                &plane,
+                retry_tags,
+                &url,
+                timeout,
+                reuse,
+                LATENCY_RETRY_CONCURRENCY,
+                LATENCY_RETRY_STAGGER_MS,
+                LATENCY_RETRY_STAGGER_MS,
+                |tag, delay| {
+                    if delay > 0 {
+                        recovered_count += 1;
+                        results.insert(tag.clone(), delay);
+                        if let Some(entry) = pending_records.iter_mut().find(|(t, _)| *t == tag) {
+                            entry.1 = delay;
+                        } else {
+                            pending_records.push((tag.clone(), delay));
+                        }
+                        let _ = app_handle.emit(
+                            "latency-test-progress",
+                            LatencyProgressPayload {
+                                current_index: total,
+                                total,
+                                current_node: tag,
+                                delay,
+                            },
+                        );
+                    }
+                },
+            )
+            .await;
+            if recovered_count > 0 {
+                log::info!("[speedtest] 队尾低并发补测救回 {} 个节点", recovered_count);
+            }
+        }
+    }
+
     emit_latency_terminal(&app_handle, total);
 
     // 攒批写库：300 节点原逐条 fsync，合并为单事务（spawn_blocking 不阻塞 async worker）
@@ -463,6 +569,7 @@ pub async fn speedtest_run_single(
     // 用户选择的下载数据源（设置页 speed_test_url；支持预设回退与自定义地址）
     let settings = crate::commands::settings::settings_get_internal(&app_handle);
     let test_url = settings.speed_test_url.clone();
+    let include_upload = settings.speedtest_include_upload;
     let parallel_updown = settings.speedtest_parallel_updown;
     let download_cap_mb = settings.speedtest_download_mb_cap as u64;
     // ---- 主路径：重平面（常驻专属内核，按 tag 取端口）----
@@ -500,8 +607,10 @@ pub async fn speedtest_run_single(
             .is_ok()
         {
             // 单点用 5 秒探测时长（批量 3 秒）：单点更看重读数稳定而非总耗时。
+            // 测速打满宽带可能挤占主实例探活，用 full_suspend 防止健康守卫误判切换。
             // resolve 必须在**拿到时隙之后**由平面内部完成：先取端口再排队等时隙
             // 的话，排队那几秒里平面可能已重建，打出去的就是旧端口。
+            let _suspend = crate::probe::full_suspend(&app_handle).await;
             let key = node_tag.clone();
             let url_owned = test_url.clone();
             let result = plane
@@ -509,15 +618,16 @@ pub async fn speedtest_run_single(
                     let tag = key.clone();
                     let url = url_owned.clone();
                     async move {
-                        run_single_throughput_test_with_url(
+                        run_single_throughput_test_with_options(
                             &tag,
                             5,
                             port,
                             &url,
                             parallel_updown,
                             download_cap_mb,
+                            include_upload,
                         )
-                            .await
+                        .await
                     }
                 })
                 .await;
@@ -528,6 +638,12 @@ pub async fn speedtest_run_single(
                         res.download_bps,
                         res.upload_bps,
                         None,
+                    );
+                    crate::probe::on_throughput_measured(
+                        &app_handle,
+                        node_tag.clone(),
+                        res.download_bps,
+                        res.tested_at,
                     );
                     info!("[speedtest] 单节点测速完成（重平面）: [{}]", node_tag);
                     return Ok(ApiResponse::ok(res));
@@ -584,13 +700,14 @@ pub async fn speedtest_run_single(
     // 编译器不会报）；批量测速在飞时这里就排队。
     let result = plane
         .with_slot(|| {
-            run_single_throughput_test_with_url(
+            run_single_throughput_test_with_options(
                 &node_tag,
                 5,
                 mixed_port,
                 &test_url,
                 parallel_updown,
                 download_cap_mb,
+                include_upload,
             )
         })
         .await;
@@ -598,6 +715,12 @@ pub async fn speedtest_run_single(
     // 持久化单节点测速历史
     if let Ok(ref res) = result {
         crate::core::stats_db::add_speedtest_record(&node_tag, res.download_bps, res.upload_bps, None);
+        crate::probe::on_throughput_measured(
+            &app_handle,
+            node_tag.clone(),
+            res.download_bps,
+            res.tested_at,
+        );
     }
 
     // 还原用户原选中节点（重试一次 + 两次失败显式告警，判据见 egress_rotation）
@@ -675,6 +798,15 @@ pub async fn speedtest_get_results(
         Err(e) => log::warn!("[speedtest] 读取持久化测速结果失败: {}", e),
     }
     Ok(ApiResponse::ok(results))
+}
+
+/// 获取探测表中已缓存的延迟结果快照（与 speedtest_get_results 对称）
+#[tauri::command]
+pub async fn speedtest_get_latency_results(
+    probe: State<'_, Arc<ProbeScheduler>>,
+) -> Result<ApiResponse<HashMap<String, u32>>, AppError> {
+    let snapshot = probe.table().read().await.latency_snapshot();
+    Ok(ApiResponse::ok(snapshot))
 }
 
 /// 查询节点测速历史（SQLite 持久化，时间倒序）

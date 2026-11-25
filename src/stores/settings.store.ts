@@ -53,6 +53,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   test_core_port_base: 0,
   /** test-core 批量探测并发上限（2-16） */
   unlock_test_concurrency: 8,
+  /** 是否包含上行上传测速（默认关 = 仅测下行） */
+  speedtest_include_upload: false,
   /** 上下行并行测速（默认关 = 串行保精度） */
   speedtest_parallel_updown: false,
 

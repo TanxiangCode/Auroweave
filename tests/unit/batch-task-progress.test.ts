@@ -13,6 +13,7 @@ const hub = vi.hoisted(() => ({
   unlockProgressCb: null as null | ((p: any) => void),
   speedProgressCb: null as null | ((p: any) => void),
   latencyProgressCb: null as null | ((p: any) => void),
+  probeLatencySyncCb: null as null | ((updates: Record<string, number>) => void),
 }));
 
 vi.mock("@/composables/useToast", () => ({
@@ -42,12 +43,17 @@ vi.mock("@/api/ipc/speedtest", () => ({
   cancelBatchSpeedTest: vi.fn(async () => ({ success: true })),
   cancelLatencyTest: vi.fn(async () => ({ success: true })),
   getSpeedTestResults: vi.fn(async () => ({ success: true, data: {} })),
+  getLatencyResults: vi.fn(async () => ({ success: true, data: { "boot-node": 88 } })),
   listenSpeedTestProgress: vi.fn(async (cb: (p: any) => void) => {
     hub.speedProgressCb = cb;
     return () => {};
   }),
   listenLatencyTestProgress: vi.fn(async (cb: (p: any) => void) => {
     hub.latencyProgressCb = cb;
+    return () => {};
+  }),
+  listenProbeLatencySync: vi.fn(async (cb: (updates: Record<string, number>) => void) => {
+    hub.probeLatencySyncCb = cb;
     return () => {};
   }),
 }));
@@ -228,5 +234,33 @@ describe("批量吞吐量测速进度", () => {
 
     hub.speedProgressCb!({ current_index: 2, total: 2, current_node: "" });
     expect(store.testingNodes.size).toBe(0);
+  });
+});
+
+describe("后台探测延迟静默同步", () => {
+  it("初始化回填延迟快照，且后台事件静默同步但不覆盖正在手测的节点", async () => {
+    const store = useSpeedtestStore();
+    await store.init();
+
+    // 初始化应自动从 getLatencyResults 同步快照
+    expect(store.latencyMap["boot-node"]).toBe(88);
+
+    // 正在手动测延迟的节点 "a" 不应被后台推送覆盖；普通节点 "c" 与超时节点 "d" 应正常同步
+    let resolveLatency: (v: any) => void;
+    vi.mocked(runLatencyTest).mockImplementationOnce(
+      () => new Promise((r) => { resolveLatency = r; })
+    );
+    const testing = store.testLatency("proxy", ["a"]);
+    await Promise.resolve();
+    expect(store.testingLatencyNodes.has("a")).toBe(true);
+
+    hub.probeLatencySyncCb!({ a: 999, c: 120, d: 0 });
+    expect(store.latencyMap.a).toBeUndefined();
+    expect(store.latencyMap.c).toBe(120);
+    expect(store.latencyMap.d).toBe(0);
+
+    resolveLatency!({ success: true, data: { a: 45 } });
+    await testing;
+    expect(store.latencyMap.a).toBe(45);
   });
 });

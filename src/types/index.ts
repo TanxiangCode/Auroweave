@@ -407,6 +407,8 @@ export interface AppSettings {
   speedtest_test_concurrency?: number;
   /** 吞吐测速单节点下载字节上限（MB，0=不限） */
   speedtest_download_mb_cap?: number;
+  /** 是否包含上行上传测速（默认关=仅测下行，更快且省流量） */
+  speedtest_include_upload?: boolean;
   /** 上下行并行测速（默认关=串行保精度） */
   speedtest_parallel_updown?: boolean;
   core: {

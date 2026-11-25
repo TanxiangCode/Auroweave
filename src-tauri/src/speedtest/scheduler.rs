@@ -10,7 +10,7 @@
 ///
 /// 串行语义：`ThroughputPlane::acquire()` 的时隙锁，**按并发块获取/释放**。
 /// 锁序固定为 rotation_lock → plane 时隙，两处降级路径同序，不构成环形等待。
-use super::{throughput::run_single_throughput_test_with_url, BatchProgress, ThroughputResult};
+use super::{throughput::run_single_throughput_test_with_options, BatchProgress, ThroughputResult};
 use crate::core::clash_api::ClashApiClient;
 
 use std::collections::HashMap;
@@ -18,6 +18,11 @@ use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
 use tokio::sync::mpsc;
 use log::{info, warn};
+
+/// 批量吞吐测速块内多路并发节点之间的启动错峰（毫秒）
+const THROUGHPUT_INTRA_CHUNK_STAGGER_MS: u64 = 200;
+/// 批量吞吐测速相邻节点/批次之间的冷却间隔（毫秒），便于连接排空并削平握手尖峰
+const THROUGHPUT_INTER_CHUNK_COOLDOWN_MS: u64 = 150;
 
 pub struct SpeedTestScheduler {
     cancel_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
@@ -55,6 +60,8 @@ impl SpeedTestScheduler {
         let port_base = settings.test_core_port_base;
         // 吞吐并发默认 1（串行）：并发抢带宽数值失真；上限 4 防误配拖垮全批
         let concurrency = (settings.speedtest_test_concurrency.max(1) as usize).min(4);
+        // 是否包含上传测速（默认关，仅测下行）
+        let include_upload = settings.speedtest_include_upload;
         // 上下行并行测速（O-6，默认关保精度）
         let parallel_updown = settings.speedtest_parallel_updown;
         // 单节点下载字节上限（0=不限）
@@ -92,17 +99,38 @@ impl SpeedTestScheduler {
             }
 
             if plane_ready {
+                // 批量下载打满宽带会挤占主实例探活通道，整个重平面批量期间持 Full 挂起，
+                // 避免健康守卫将主出口误判超时并连环故障转移（结束/取消退出作用域自动解除）。
+                let _suspend = crate::probe::full_suspend(&app).await;
                 // 一次锁住 concurrency 个节点、测完即放手。整批握锁会把后来的
                 // 单点测速挡 20-40 分钟；逐节点握锁又会让用户显式设置的 2-4 路
                 // 并发被静默降级成串行。
-                for chunk in node_tags.chunks(concurrency) {
+                for (chunk_idx, chunk) in node_tags.chunks(concurrency).enumerate() {
                     if rx.try_recv().is_ok() {
                         cancelled = true;
                         break;
                     }
+                    if chunk_idx > 0 {
+                        tokio::select! {
+                            _ = rx.recv() => {
+                                cancelled = true;
+                                break;
+                            }
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(THROUGHPUT_INTER_CHUNK_COOLDOWN_MS)) => {}
+                        }
+                    }
                     let _slot = plane.acquire().await;
                     let mut join_set = tokio::task::JoinSet::new();
-                    for tag in chunk {
+                    for (in_chunk_idx, tag) in chunk.iter().enumerate() {
+                        if in_chunk_idx > 0 {
+                            tokio::select! {
+                                _ = rx.recv() => {
+                                    cancelled = true;
+                                    break;
+                                }
+                                _ = tokio::time::sleep(std::time::Duration::from_millis(THROUGHPUT_INTRA_CHUNK_STAGGER_MS)) => {}
+                            }
+                        }
                         let tag = tag.clone();
                         let plane = plane.clone();
                         let test_url = test_url.clone();
@@ -117,13 +145,14 @@ impl SpeedTestScheduler {
                                     let t = t2.clone();
                                     let u = u2.clone();
                                     async move {
-                                        run_single_throughput_test_with_url(
+                                        run_single_throughput_test_with_options(
                                             &t,
                                             3,
                                             port,
                                             &u,
                                             parallel_updown,
                                             download_cap_mb,
+                                            include_upload,
                                         )
                                         .await
                                     }
@@ -164,6 +193,12 @@ impl SpeedTestScheduler {
                                             current_node: tag.clone(),
                                             result: Some(res.clone()),
                                         },
+                                    );
+                                    crate::probe::on_throughput_measured(
+                                        &app,
+                                        tag.clone(),
+                                        res.download_bps,
+                                        res.tested_at,
                                     );
                                     persist_one((tag, res));
                                     continue;
@@ -223,6 +258,7 @@ impl SpeedTestScheduler {
                         &cache,
                         parallel_updown,
                         download_cap_mb,
+                        include_upload,
                         &plane,
                     )
                     .await;
@@ -303,6 +339,7 @@ async fn run_selector_loop(
     cache: &Arc<Mutex<HashMap<String, ThroughputResult>>>,
     parallel_updown: bool,
     download_cap_mb: u64,
+    include_upload: bool,
     plane: &Arc<super::plane::ThroughputPlane>,
 ) {
     // 锁序固定：先出口轮换互斥，再按需取重平面时隙（见 run_selector_loop 内）。
@@ -317,10 +354,19 @@ async fn run_selector_loop(
         .and_then(|json| json.get("proxies")?.get(&group_tag)?.get("now")?.as_str().map(|s| s.to_string()));
     let original_now = original_now.filter(|s| !s.is_empty());
 
-    for node_tag in node_tags {
+    for (idx, node_tag) in node_tags.into_iter().enumerate() {
         if rx.try_recv().is_ok() {
             warn!("批量测速已由用户取消");
             break;
+        }
+        if idx > 0 {
+            tokio::select! {
+                _ = rx.recv() => {
+                    warn!("批量测速已由用户取消");
+                    break;
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(THROUGHPUT_INTER_CHUNK_COOLDOWN_MS)) => {}
+            }
         }
 
         // 1. 切换选择器节点。失败时跳过该节点（记录 0 结果），
@@ -347,20 +393,29 @@ async fn run_selector_loop(
         // 数字一起失真——所以每节点也要占一个重平面时隙。
         let res = {
             let _slot = plane.acquire().await;
-            run_single_throughput_test_with_url(
+            run_single_throughput_test_with_options(
                 &node_tag,
                 3,
                 mixed_port,
                 test_url,
                 parallel_updown,
                 download_cap_mb,
+                include_upload,
             )
             .await
                 .unwrap_or_else(|_| zero_result())
         };
 
-        // 3. 更新缓存 + 落库
+        // 3. 更新缓存 + 落库 + 联动探测表测速权重
         cache.lock().unwrap_or_else(|e| e.into_inner()).insert(node_tag.clone(), res.clone());
+        if res.download_bps > 0 || res.upload_bps > 0 {
+            crate::probe::on_throughput_measured(
+                app,
+                node_tag.clone(),
+                res.download_bps,
+                res.tested_at,
+            );
+        }
         persist_one((node_tag.clone(), res.clone()));
         *done_index += 1;
 

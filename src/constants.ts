@@ -17,15 +17,19 @@ export const SINGBOX_API_PORT = 9090;
 // 测速服务器（默认列表，可在设置页覆盖）
 // ============================================================
 
-/** 吞吐量测速预设：不同 CDN/服务商，避免单一测速源故障导致整批 0。 */
+/** 吞吐量测速预设：全球大厂 Anycast 静态文件 CDN，极少被屏蔽且无需 CF 盾。 */
 export const SPEED_TEST_PRESETS = [
   {
-    label: "GitHub Release · ripgrep 15.2.0",
-    url: "https://github.com/BurntSushi/ripgrep/releases/download/15.2.0/ripgrep-15.2.0-aarch64-apple-darwin.tar.gz",
+    label: "Google · Chrome CDN",
+    url: "https://dl.google.com/chrome/install/ChromeStandaloneSetup64.exe",
   },
-  { label: "Hetzner · Ashburn", url: "https://ash-speed.hetzner.com/100MB.bin" },
-  { label: "OVH · Proof", url: "https://proof.ovh.net/files/10Mb.dat" },
-  { label: "Cloudflare · Speed", url: "https://speed.cloudflare.com/__down?bytes=25000000" },
+  { label: "Apple · 全球测速 CDN", url: "https://mensura.cdn-apple.com/api/v1/gm/large" },
+  {
+    label: "Microsoft · Azure CDN",
+    url: "https://vscode.download.prss.microsoft.com/dbazure/download/stable/fabdb6a30b49f79a7aba0f2ad9df9b399473380f/VSCodeUserSetup-x64-1.96.2.exe",
+  },
+  { label: "AWS · CloudFront CDN", url: "https://awscli.amazonaws.com/AWSCLIV2.msi" },
+  { label: "Cloudflare · Speed (兜底)", url: "https://speed.cloudflare.com/__down?bytes=100000000" },
 ] as const;
 
 export const DEFAULT_SPEED_TEST_URL = SPEED_TEST_PRESETS[0].url;

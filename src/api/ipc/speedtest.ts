@@ -59,6 +59,20 @@ export async function getSpeedTestResults(): Promise<ApiResponse<Record<string, 
   return await invokeWithTimeout("speedtest_get_results");
 }
 
+/** 获取探测表中已缓存的节点延迟快照（nodeTag -> ms，0 表示最近探测失败/超时） */
+export async function getLatencyResults(): Promise<ApiResponse<Record<string, number>>> {
+  return await invokeWithTimeout("speedtest_get_latency_results");
+}
+
+/** 监听后端自动探测/健康守卫的延迟增量同步事件 */
+export async function listenProbeLatencySync(
+  callback: (updates: Record<string, number>) => void
+): Promise<UnlistenFn> {
+  return await listen<Record<string, number>>("probe-latency-sync", (event) => {
+    callback(event.payload);
+  });
+}
+
 /** 监听批量测速实时进度事件 */
 export async function listenSpeedTestProgress(
   callback: (payload: BatchProgressPayload) => void
