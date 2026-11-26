@@ -759,6 +759,7 @@ impl AutoSelector {
                         // 仅在故障转移（当前节点已确认失效）时定向切断仍挂在旧节点上的连接；
                         // 常规优选与 fast 切换保留存量健康连接，避免长连接被无故打断。
                         self.client.cleanup_failed_outbound_connections(from).await;
+                        self.table.write().await.record_failover(from, now);
                         if *rtt_ms == 0 {
                             log::warn!(
                                 "[selector] 紧急回退：{} 已失效且无新鲜健康候选，{} -> {}（陈旧/未探测节点，试通）",

@@ -434,18 +434,53 @@ pub struct NodeProbe {
     /// 最近一次吞吐测速时间戳（毫秒；用于计算时间衰减）
     #[serde(default)]
     pub speed_tested_at: Option<i64>,
+    /// 近期故障转移时间戳列表（毫秒，仅内存态，用于计算不稳定度惩罚）
+    #[serde(skip)]
+    pub recent_failovers: Vec<i64>,
 }
 
 /// 测速权重有效期（7 天）：超过该时长后权重完全衰减回中性 1.0，避免陈旧测速长期绑架选点
 pub const SPEED_WEIGHT_MAX_AGE_MS: i64 = 7 * 24 * 3600 * 1000;
 /// 高速节点最大等效延迟折扣因子（0.60 = 最多折算 40% 延迟优势，防止极高延迟节点强行反超低延迟节点）
 pub const SPEED_MIN_FACTOR: f64 = 0.60;
-/// 低速/0 速节点最大等效延迟惩罚因子（1.25 = 适度惩罚，避开低延迟但无带宽的假快节点）
-pub const SPEED_SLOW_PENALTY_MAX: f64 = 1.25;
-/// 测速权重中性基准带宽（Mbps）：低于此值轻度惩罚，高于此值按对数平滑折扣
+/// 低速/0 速节点最大等效延迟惩罚因子（1.50 = 明显拉大极慢节点与高速节点的等效差距）
+pub const SPEED_SLOW_PENALTY_MAX: f64 = 1.50;
+/// 测速权重中性基准带宽（Mbps）：低于此值惩罚，高于此值按对数平滑折扣
 const SPEED_NEUTRAL_MBPS: f64 = 5.0;
-/// 测速折扣封顶带宽（Mbps）：达到或超过该速度时取得最大折扣 `SPEED_MIN_FACTOR`
-const SPEED_CAP_MBPS: f64 = 500.0;
+/// 测速折扣封顶带宽（Mbps）：100 Mbps（12.5 MB/s）即取得最大折扣 `SPEED_MIN_FACTOR`
+const SPEED_CAP_MBPS: f64 = 100.0;
+
+/// 近期故障转移观察窗口（30 分钟）：窗口内发生过故障转移的节点会被临时降权，随时间线性衰减至 0
+pub const UNSTABLE_WINDOW_MS: i64 = 30 * 60 * 1000;
+/// 单次近期故障转移基础惩罚（等效延迟 +80ms）
+pub const UNSTABLE_PENALTY_PER_FAILOVER_MS: u16 = 80;
+/// 近期故障转移累计惩罚上限（等效延迟 +400ms）
+pub const UNSTABLE_PENALTY_CAP_MS: u16 = 400;
+/// 同一节点故障转移记账去重窗口（5 秒），避免 guard 与 selector 同轮次重复计数
+const FAILOVER_DEDUP_MS: i64 = 5_000;
+const RECENT_FAILOVER_CAP: usize = 16;
+
+/// 计算近期故障转移带来的等效延迟惩罚（纯函数，便于单测）
+///
+/// 窗口内每条故障转移记录按剩余时间比例线性衰减：`80ms * (1 - age / 30min)`，
+/// 多条累加后封顶 `UNSTABLE_PENALTY_CAP_MS`（400ms）。
+pub fn instability_penalty_ms(failovers: &[i64], now: i64) -> u16 {
+    let total: f64 = failovers
+        .iter()
+        .filter_map(|&ts| {
+            let age = now - ts;
+            if (0..UNSTABLE_WINDOW_MS).contains(&age) {
+                let weight = 1.0 - (age as f64 / UNSTABLE_WINDOW_MS as f64);
+                Some((UNSTABLE_PENALTY_PER_FAILOVER_MS as f64) * weight)
+            } else {
+                None
+            }
+        })
+        .sum();
+    total
+        .round()
+        .clamp(0.0, UNSTABLE_PENALTY_CAP_MS as f64) as u16
+}
 
 /// 计算吞吐测速对延迟评分的乘数因子（纯函数，便于单测）
 ///
@@ -511,6 +546,7 @@ impl NodeProbe {
             rtt_samples: Vec::with_capacity(RTT_SAMPLE_CAP),
             download_bps: None,
             speed_tested_at: None,
+            recent_failovers: Vec::new(),
         }
     }
 
@@ -712,17 +748,35 @@ impl NodeProbe {
         self.speed_tested_at = Some(tested_at);
     }
 
-    /// 计算带测速权重的等效延迟评分，返回 `(real_rtt_ms, weighted_score_ms)`
+    /// 记录一次近期故障转移事件（5 秒内同节点去重，淘汰超窗记录并限制容量）
+    pub fn record_failover(&mut self, now: i64) {
+        self.recent_failovers
+            .retain(|&ts| now - ts >= 0 && now - ts < UNSTABLE_WINDOW_MS);
+        if self
+            .recent_failovers
+            .last()
+            .is_some_and(|&last| now - last < FAILOVER_DEDUP_MS)
+        {
+            return;
+        }
+        if self.recent_failovers.len() >= RECENT_FAILOVER_CAP {
+            self.recent_failovers.remove(0);
+        }
+        self.recent_failovers.push(now);
+    }
+
+    /// 计算带测速权重与近期不稳定度惩罚的等效延迟评分，返回 `(real_rtt_ms, weighted_score_ms)`
     ///
     /// 仍以 `effective_rtt_stable` 为健康准入门槛：非新鲜/失效节点返回 `None`，
-    /// 测速再快的死节点也绝不参与优选。无测速记录或记录过期时 `weighted_score_ms == real_rtt_ms`。
+    /// 测速再快的死节点也绝不参与优选。无测速记录或记录过期时 `weighted_score_ms == real_rtt_ms`（若无近期翻车）。
     pub fn effective_score_ms(&self, now: i64, max_age_ms: i64) -> Option<(u16, u16)> {
         let real_rtt = self.effective_rtt_stable(now, max_age_ms)?;
         let factor = speed_weight_factor(self.download_bps, self.speed_tested_at, now);
-        let score = ((real_rtt as f64) * factor)
+        let base_score = ((real_rtt as f64) * factor)
             .round()
             .clamp(1.0, u16::MAX as f64) as u16;
-        Some((real_rtt, score))
+        let penalty = instability_penalty_ms(&self.recent_failovers, now);
+        Some((real_rtt, base_score.saturating_add(penalty)))
     }
 
     /// 在 fresh 窗口内是否有过一次探测样本（成功或失败皆算）
@@ -913,7 +967,7 @@ impl ProbeTable {
         }
     }
 
-    /// 节点失效触发故障转移时调用：强制将该死节点从 Active 降级为 Cooling、作废当前延迟并按失败分类施加退避
+    /// 节点失效触发故障转移时调用：强制将该死节点从 Active 降级为 Cooling、作废当前延迟、记一次近期翻车并按失败分类施加退避
     /// （注：调用前 record_failure 已累加过 fail_streak，此处仅用 max(1) 兜底，避免双重累加）
     pub fn demote_failed_active(&mut self, tag: &str, class: FailureClass, now: i64) {
         if let Some(n) = self.nodes.get_mut(tag) {
@@ -922,7 +976,15 @@ impl ProbeTable {
             n.last_failed_at = Some(now);
             n.fail_streak = n.fail_streak.max(1);
             n.tier = ProbeTier::Cooling;
+            n.record_failover(now);
             n.schedule_next(now, Some(class));
+        }
+    }
+
+    /// 显式记录一次节点近期故障转移（AutoSelector 应急切换成功时调用，5 秒内自动去重）
+    pub fn record_failover(&mut self, tag: &str, now: i64) {
+        if let Some(n) = self.nodes.get_mut(tag) {
+            n.record_failover(now);
         }
     }
 
@@ -1990,18 +2052,18 @@ mod empirical_timeout_tests {
         assert!((speed_weight_factor(None, None, now) - 1.0).abs() < 1e-9);
         assert!((speed_weight_factor(Some(50_000_000), Some(now - SPEED_WEIGHT_MAX_AGE_MS), now) - 1.0).abs() < 1e-9);
 
-        // 0 bps 给予最高 1.25 惩罚，5 Mbps 中性 1.0
+        // 0 bps 给予最高 1.50 惩罚，5 Mbps 中性 1.0
         assert!((speed_weight_factor(Some(0), Some(now), now) - SPEED_SLOW_PENALTY_MAX).abs() < 1e-9);
         let five_mbps_bps = 625_000u64; // 5 Mbps
         assert!((speed_weight_factor(Some(five_mbps_bps), Some(now), now) - 1.0).abs() < 1e-6);
 
-        // 500+ Mbps 达到最小折扣 SPEED_MIN_FACTOR (0.60)
-        let five_hundred_mbps_bps = 62_500_000u64; // 500 Mbps
-        assert!((speed_weight_factor(Some(five_hundred_mbps_bps), Some(now), now) - SPEED_MIN_FACTOR).abs() < 1e-6);
+        // 100+ Mbps 达到最小折扣 SPEED_MIN_FACTOR (0.60)
+        let hundred_mbps_bps = 12_500_000u64; // 100 Mbps
+        assert!((speed_weight_factor(Some(hundred_mbps_bps), Some(now), now) - SPEED_MIN_FACTOR).abs() < 1e-6);
 
         // 半衰期（3.5 天）应收敛到 1.0 与 0.60 的中点 0.80
         let half_age_factor = speed_weight_factor(
-            Some(five_hundred_mbps_bps),
+            Some(hundred_mbps_bps),
             Some(now - SPEED_WEIGHT_MAX_AGE_MS / 2),
             now,
         );
@@ -2022,13 +2084,13 @@ mod empirical_timeout_tests {
 
         // untested-low: 120ms, 未测速 (score = 120)
         t.get_mut("untested-low").unwrap().record_success(120, now);
-        // fast-mid: 150ms, 500 Mbps (score = 150 * 0.60 = 90)
+        // fast-mid: 150ms, 100 Mbps (score = 150 * 0.60 = 90)
         t.get_mut("fast-mid").unwrap().record_success(150, now);
-        t.update_speed("fast-mid", 62_500_000, now);
-        // high-rtt-fast: 500ms, 500 Mbps (score = 500 * 0.60 = 300 -> 不会反超 120ms/150ms)
+        t.update_speed("fast-mid", 12_500_000, now);
+        // high-rtt-fast: 500ms, 100 Mbps (score = 500 * 0.60 = 300 -> 不会反超 120ms/150ms)
         t.get_mut("high-rtt-fast").unwrap().record_success(500, now);
-        t.update_speed("high-rtt-fast", 62_500_000, now);
-        // slow-low: 100ms, 0 bps (score = 100 * 1.25 = 125 -> 劣于 fast-mid 与 untested-low)
+        t.update_speed("high-rtt-fast", 12_500_000, now);
+        // slow-low: 100ms, 0 bps (score = 100 * 1.50 = 150 -> 劣于 fast-mid 与 untested-low)
         t.get_mut("slow-low").unwrap().record_success(100, now);
         t.update_speed("slow-low", 0, now);
 
@@ -2042,7 +2104,7 @@ mod empirical_timeout_tests {
             Some(("fast-mid".to_string(), 150))
         );
 
-        // 去掉 fast-mid 后，未测速的 120ms 应优于 0bps 惩罚后的 125ms
+        // 去掉 fast-mid 后，未测速的 120ms 应优于 0bps 惩罚后的 150ms
         let rest = vec![
             "untested-low".to_string(),
             "high-rtt-fast".to_string(),
@@ -2120,6 +2182,68 @@ mod empirical_timeout_tests {
             n.stable_rtt(),
             Some(185),
             "选点中位数必须只取最近 5 个样本并过滤其中单次离群抖动"
+        );
+    }
+
+    #[test]
+    fn instability_penalty_decays_over_time_and_caps() {
+        let now = 1_000_000_000i64;
+        assert_eq!(instability_penalty_ms(&[], now), 0);
+        // 刚刚翻车 1 次 -> +80ms；半衰期 15 分钟 -> +40ms；超过 30 分钟 -> 0ms
+        assert_eq!(
+            instability_penalty_ms(&[now], now),
+            UNSTABLE_PENALTY_PER_FAILOVER_MS
+        );
+        assert_eq!(
+            instability_penalty_ms(&[now - UNSTABLE_WINDOW_MS / 2], now),
+            UNSTABLE_PENALTY_PER_FAILOVER_MS / 2
+        );
+        assert_eq!(
+            instability_penalty_ms(&[now - UNSTABLE_WINDOW_MS], now),
+            0
+        );
+
+        // 高频翻车封顶 UNSTABLE_PENALTY_CAP_MS (400ms)
+        let many = vec![now; 10];
+        assert_eq!(instability_penalty_ms(&many, now), UNSTABLE_PENALTY_CAP_MS);
+
+        // record_failover 5 秒内去重
+        let mut n = NodeProbe::new("hy2", now);
+        n.record_failover(now);
+        n.record_failover(now + 2_000);
+        assert_eq!(n.recent_failovers.len(), 1, "5 秒内重复记账应去重");
+        n.record_failover(now + 10_000);
+        assert_eq!(n.recent_failovers.len(), 2);
+    }
+
+    #[test]
+    fn best_of_demotes_frequently_failing_fast_node_below_stable_node() {
+        let mut t = ProbeTable::new();
+        let now = 1_000_000_000i64;
+        let members = vec!["flaky-hy2".to_string(), "steady-reality".to_string()];
+        t.reset_to(&members, now);
+
+        // flaky-hy2 延迟 140ms、但近期翻车 2 次（+160ms -> score = 300）
+        t.get_mut("flaky-hy2").unwrap().record_success(140, now);
+        t.record_failover("flaky-hy2", now - 60_000);
+        t.record_failover("flaky-hy2", now - 10_000);
+        // steady-reality 延迟 180ms、零翻车（score = 180）
+        t.get_mut("steady-reality").unwrap().record_success(180, now);
+
+        assert_eq!(
+            t.best_of(&members, now, 300_000),
+            Some(("steady-reality".to_string(), 180)),
+            "频繁翻车的低延迟节点应让位于稳定节点"
+        );
+
+        // 30 分钟窗口衰减过后，若 flaky-hy2 重新保持健康则自动恢复优先
+        let later = now + UNSTABLE_WINDOW_MS + 1000;
+        t.get_mut("flaky-hy2").unwrap().record_success(140, later);
+        t.get_mut("steady-reality").unwrap().record_success(180, later);
+        assert_eq!(
+            t.best_of(&members, later, 300_000),
+            Some(("flaky-hy2".to_string(), 140)),
+            "翻车惩罚衰减归零后应允许恢复优先"
         );
     }
 }

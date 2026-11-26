@@ -810,6 +810,24 @@ pub fn apply_node_dial_defaults(
         }
     }
 
+    // Hysteria2 未指定带宽上限（走 BBR 拥塞控制）且未显式指定 bbr_profile 时，
+    // 默认采用 conservative（保守 BBR），减轻单端口 UDP 突发发包触发运营商 QoS 断流
+    if otype == "hysteria2" {
+        let has_rate_limit = obj.contains_key("up_mbps") || obj.contains_key("down_mbps");
+        let missing_bbr_profile = obj
+            .get("bbr_profile")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        if !has_rate_limit && missing_bbr_profile {
+            obj.insert(
+                "bbr_profile".to_string(),
+                Value::String("conservative".to_string()),
+            );
+            modified = true;
+        }
+    }
+
     modified
 }
 
@@ -3380,5 +3398,32 @@ mod tests {
         assert!(!apply_node_dial_defaults(&mut custom, None, true));
         assert_eq!(custom["domain_resolver"], "local");
         assert_eq!(custom["connect_timeout"], "2s");
+    }
+
+    #[test]
+    fn test_hysteria2_defaults_to_conservative_bbr_when_unspecified() {
+        let mut hy2 = json!({ "type": "hysteria2", "tag": "h1" });
+        assert!(apply_node_dial_defaults(&mut hy2, None, true));
+        assert_eq!(hy2["bbr_profile"], "conservative");
+
+        let mut hy2_explicit = json!({
+            "type": "hysteria2",
+            "tag": "h2",
+            "domain_resolver": canonical_node_domain_resolver(),
+            "connect_timeout": DEFAULT_NODE_CONNECT_TIMEOUT,
+            "bbr_profile": "aggressive"
+        });
+        assert!(!apply_node_dial_defaults(&mut hy2_explicit, None, true));
+        assert_eq!(hy2_explicit["bbr_profile"], "aggressive");
+
+        let mut hy2_brutal = json!({
+            "type": "hysteria2",
+            "tag": "h3",
+            "domain_resolver": canonical_node_domain_resolver(),
+            "connect_timeout": DEFAULT_NODE_CONNECT_TIMEOUT,
+            "up_mbps": 100
+        });
+        assert!(!apply_node_dial_defaults(&mut hy2_brutal, None, true));
+        assert!(hy2_brutal.get("bbr_profile").is_none());
     }
 }
