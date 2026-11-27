@@ -4,11 +4,12 @@
 ///
 /// 判据来源（2026-10-24 抓取核对，beck-8/subs-check master `check/platform/*.go`；
 /// v1 三服务判据源自 lmc999/RegionRestrictionCheck 2026-09-06 实测复核）：
-/// - Gemini：**主判据已切换**为正文 `,2,1,200,"XXX"` 提取地区三字码 + 封禁列表
-///   {CHN,RUS,BLR,CUB,IRN,PRK,SYR,HKG,MAC}。旧 marker `45631641,null,true` 是
-///   Google 混淆 ID，2026-10 初轮换后全量误报「未解锁」（本地库 10-10 起 yes
-///   归零、10-19 当天 213 个 no），上游同期已移除该魔法串。marker 保留为
-///   无三字码时的回退自救通道（settings 可更新）。
+/// - Gemini：**主判据已切换**为正文地区码提取（`"Vcenbf":"XX"` / `,2,1,200,"XXX"` /
+///   viewer session）+ 三级地区划分：
+///   - 封禁列表 {CHN,RUS,BLR,CUB,IRN,PRK,SYR} → No；
+///   - 免费任务区 {USA,JPN,KOR,CAN,AUS,IND}（对话与任务均可用）→ Yes；
+///   - 其余可对话但任务受限的地区 → Risky（部分可用）。
+///   旧 marker `45631641,null,true` 保留为无地区码时的回退自救通道（settings 可更新）。
 /// - Claude：主判据 `claude.ai/cdn-cgi/trace` 提取 `loc=XX` + 封禁列表
 ///   {AF,BY,CN,CU,HK,IR,KP,MO,RU,SY}（不依赖重定向行为）；trace 无结论时回退
 ///   旧重定向判据（302 落 app-unavailable-in-region），final_url 同时接受
@@ -226,12 +227,38 @@ const GEMINI_BLOCKED_ALPHA2: [&str; 7] =
 const GEMINI_BLOCKED_ALPHA3: [&str; 7] =
     ["CHN", "RUS", "BLR", "CUB", "IRN", "PRK", "SYR"];
 
+/// Gemini 免费任务区（ISO alpha-2）：官方开放对话与任务功能的 6 个地区
+const GEMINI_FULL_UNLOCK_ALPHA2: [&str; 6] = ["US", "JP", "KR", "CA", "AU", "IN"];
+/// Gemini 免费任务区（ISO alpha-3）
+const GEMINI_FULL_UNLOCK_ALPHA3: [&str; 6] = ["USA", "JPN", "KOR", "CAN", "AUS", "IND"];
+
 /// 校验是否属于 Gemini 封禁地区（兼容 alpha-2 与 alpha-3）
 fn is_gemini_blocked_region(code: &str) -> bool {
     if code.len() == 2 {
         GEMINI_BLOCKED_ALPHA2.contains(&code)
     } else {
         GEMINI_BLOCKED_ALPHA3.contains(&code)
+    }
+}
+
+/// 校验是否属于 Gemini 全解锁地区（对话 + 任务均可用，兼容 alpha-2 与 alpha-3）
+fn is_gemini_full_unlock_region(code: &str) -> bool {
+    if code.len() == 2 {
+        GEMINI_FULL_UNLOCK_ALPHA2.contains(&code)
+    } else {
+        GEMINI_FULL_UNLOCK_ALPHA3.contains(&code)
+    }
+}
+
+/// 按地区码判定 Gemini 解锁档位：
+/// 封禁区 → No；6 个免费任务区 → Yes；其余可对话但任务受限的地区 → Risky
+fn classify_gemini_region(code: &str) -> UnlockStatus {
+    if is_gemini_blocked_region(code) {
+        UnlockStatus::No
+    } else if is_gemini_full_unlock_region(code) {
+        UnlockStatus::Yes
+    } else {
+        UnlockStatus::Risky
     }
 }
 /// Claude 封禁地区（ISO alpha-2，cdn-cgi/trace loc=）
@@ -383,13 +410,9 @@ fn classify_gemini(resp: &ServiceResponse, params: &UnlockCheckParams) -> Unlock
     if resp.final_url.contains("/sorry/") {
         return UnlockStatus::Risky;
     }
-    // 1. 优先提取地区码（2 字母或 3 字母）
+    // 1. 优先提取地区码（2 字母或 3 字母），按封禁/全解锁/仅对话三级分类
     if let Some(region) = extract_gemini_region(&resp.body) {
-        return if is_gemini_blocked_region(&region) {
-            UnlockStatus::No
-        } else {
-            UnlockStatus::Yes
-        };
+        return classify_gemini_region(&region);
     }
     // 2. 回退：最新功能特征（edHLke / XgpeRd）或旧 marker（Google 轮换期用户可在 settings 自救）
     if resp.body.contains("[45700351,null,true")
@@ -419,17 +442,13 @@ fn classify_gemini(resp: &ServiceResponse, params: &UnlockCheckParams) -> Unlock
 }
 
 /// Gemini 地区回退分类：policies.google.com 的 `,200,"XXX"` 政策层片段或首部 Vcenbf。
-/// 页面无三字码且无 marker 时调用；有地区且非封禁即可用。
+/// 页面无三字码且无 marker 时调用；按统一地区分级规则判定。
 fn classify_gemini_policies(resp: &ServiceResponse) -> UnlockStatus {
     if !(200..300).contains(&resp.status) {
         return UnlockStatus::No;
     }
     if let Some(region) = extract_gemini_region(&resp.body).or_else(|| extract_policies_region(&resp.body)) {
-        if is_gemini_blocked_region(&region) {
-            UnlockStatus::No
-        } else {
-            UnlockStatus::Yes
-        }
+        classify_gemini_region(&region)
     } else {
         UnlockStatus::No
     }
@@ -809,7 +828,7 @@ async fn probe_service(
                         Ok(p) => {
                             let pol_status = classify_gemini_policies(&p);
                             match pol_status {
-                                UnlockStatus::Yes | UnlockStatus::No => pol_status,
+                                UnlockStatus::Yes | UnlockStatus::Risky | UnlockStatus::No => pol_status,
                                 _ => main_status,
                             }
                         }
@@ -1360,8 +1379,8 @@ mod tests {
 
     #[test]
     fn gemini_available_via_alpha2_vcenbf() {
-        // 首部 2.5KB 处注入的 "Vcenbf":"AE" / "US"
-        let body = r#"<!doctype html><html><head><script>window.WIZ_global_data={"Vcenbf":"AE"};</script></head><body>"#;
+        // 首部 2.5KB 处注入的 "Vcenbf":"US"（免费任务区）→ Yes
+        let body = r#"<!doctype html><html><head><script>window.WIZ_global_data={"Vcenbf":"US"};</script></head><body>"#;
         let resp = test_response(200, "https://gemini.google.com/", body);
         assert_eq!(classify_gemini(&resp, &params()), UnlockStatus::Yes);
     }
@@ -1410,8 +1429,8 @@ mod tests {
 
     #[test]
     fn gemini_hk_and_mac_unblocked_since_2026_03() {
-        // Google 2026-03 起对香港/澳门开放 Gemini——照搬旧上游列表会把
-        // HKG/MAC 出口误报为封锁（subs-check-pro 实录修正）。
+        // Google 2026-03 起对香港/澳门开放 Gemini 普通对话，但任务（Tasks）功能受限：
+        // 不得判为封禁 No，按部分可用归入 Risky。
         // 两种正文形态都必须能提取三字码
         for code in ["HKG", "MAC"] {
             for body in [
@@ -1423,10 +1442,56 @@ mod tests {
                 let resp = test_response(200, "https://gemini.google.com/", &body);
                 assert_eq!(
                     classify_gemini(&resp, &params()),
-                    UnlockStatus::Yes,
-                    "{code} 已解封（形态 {body}），必须判 Yes"
+                    UnlockStatus::Risky,
+                    "{code} 已开放对话但任务受限（形态 {body}），必须判 Risky"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn gemini_full_unlock_six_regions_are_yes() {
+        // 免费任务区 6 国（对话 + 任务全解锁），兼容 alpha-2 与 alpha-3
+        for code in ["US", "JP", "KR", "CA", "AU", "IN"] {
+            let body = format!(r#"<script>window.WIZ_global_data={{"Vcenbf":"{code}"}};</script>"#);
+            let resp = test_response(200, "https://gemini.google.com/", &body);
+            assert_eq!(
+                classify_gemini(&resp, &params()),
+                UnlockStatus::Yes,
+                "alpha-2 全解锁地区 {code} 必须判 Yes"
+            );
+        }
+        for code in ["USA", "JPN", "KOR", "CAN", "AUS", "IND"] {
+            let body = format!(r#"prefix,2,1,200,"{code}",suffix"#);
+            let resp = test_response(200, "https://gemini.google.com/", &body);
+            assert_eq!(
+                classify_gemini(&resp, &params()),
+                UnlockStatus::Yes,
+                "alpha-3 全解锁地区 {code} 必须判 Yes"
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_chat_only_regions_are_risky() {
+        // 非封禁但任务受限的地区（需升级 Pro 才可用任务，或 EEA/UK/CH/NG 等合规排除区）→ Risky
+        for code in ["SG", "TW", "AE", "DE", "GB", "CH", "NG"] {
+            let body = format!(r#"<script>window.WIZ_global_data={{"Vcenbf":"{code}"}};</script>"#);
+            let resp = test_response(200, "https://gemini.google.com/", &body);
+            assert_eq!(
+                classify_gemini(&resp, &params()),
+                UnlockStatus::Risky,
+                "alpha-2 任务受限地区 {code} 必须判 Risky"
+            );
+        }
+        for code in ["SGP", "TWN", "DEU", "GBR", "CHE", "NGA"] {
+            let body = format!(r#"prefix,2,1,200,"{code}",suffix"#);
+            let resp = test_response(200, "https://gemini.google.com/", &body);
+            assert_eq!(
+                classify_gemini(&resp, &params()),
+                UnlockStatus::Risky,
+                "alpha-3 任务受限地区 {code} 必须判 Risky"
+            );
         }
     }
 
@@ -1451,6 +1516,8 @@ mod tests {
     fn gemini_policies_fallback_classification() {
         let ok = test_response(200, "https://policies.google.com/terms", r#"2,1,200,"JPN""#);
         assert_eq!(classify_gemini_policies(&ok), UnlockStatus::Yes);
+        let risky = test_response(200, "https://policies.google.com/terms", r#"2,1,200,"SGP""#);
+        assert_eq!(classify_gemini_policies(&risky), UnlockStatus::Risky);
         let blocked = test_response(200, "https://policies.google.com/terms", r#"2,1,200,"CHN""#);
         assert_eq!(classify_gemini_policies(&blocked), UnlockStatus::No);
         let none = test_response(200, "https://policies.google.com/terms", "普通条款页");

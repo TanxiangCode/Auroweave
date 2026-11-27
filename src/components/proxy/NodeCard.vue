@@ -205,7 +205,7 @@ const unlockTitle = computed(() => {
   const statusLabel: Record<string, string> = {
     yes: "可用",
     no: "地区封锁",
-    risky: "风控疑似",
+    risky: "部分可用/风控",
     failed: "不可达",
   };
   const enabledEntries = getEnabledUnlockServiceEntries(
