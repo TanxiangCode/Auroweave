@@ -657,15 +657,15 @@ impl ActiveHealthGuard {
                     if to != from {
                         match self.client.select_node(&host, &to).await {
                             Ok(()) => {
-                                // 组选择已变，旧手选 pin 与抑制态全部解除
-                                self.selector.clear_pin(&host).await;
+                                // 组选择已变：清除旧手选 pin 并刷新 selector 驻留计时，防止兜底节点被过早切回
+                                let now = now_ms();
+                                self.selector.notify_external_failover(&host, &to, now).await;
                                 self.no_candidate_logged.store(false, Ordering::Relaxed);
                                 if let Ok(mut s) = self.suspect_suppressed_for.lock() {
                                     *s = None;
                                 }
                                 {
                                     let mut t = self.table.write().await;
-                                    let now = now_ms();
                                     t.demote_failed_active(&from, class, now);
                                     t.pin_active_deferred(&to, now);
                                 }
@@ -748,29 +748,35 @@ impl ActiveHealthGuard {
     pub fn spawn_loop(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let tick = Duration::from_millis(self.cfg.interval_ms);
+            // 首次疑似失败后放宽复探间隔至 >= 2s，给 QUIC 会话瞬时重建留出窗口，减少误切
+            let suspect_tick = Duration::from_millis(self.cfg.interval_ms.max(2000));
             while !self.stopped.load(Ordering::Relaxed) {
                 let out = self.run_once().await;
-                if let GuardOutcome::Suspect { node, fails } = &out {
-                    let now = now_ms();
-                    let suppressed = {
-                        let mut s = self.suspect_suppressed_for.lock().unwrap_or_else(|e| e.into_inner());
-                        let is_dup = s
-                            .as_ref()
-                            .is_some_and(|(n, ts)| n == node && now.saturating_sub(*ts) < 60_000);
-                        if !is_dup {
-                            *s = Some((node.clone(), now));
+                let sleep_dur = match &out {
+                    GuardOutcome::Suspect { node, fails } => {
+                        let now = now_ms();
+                        let suppressed = {
+                            let mut s = self.suspect_suppressed_for.lock().unwrap_or_else(|e| e.into_inner());
+                            let is_dup = s
+                                .as_ref()
+                                .is_some_and(|(n, ts)| n == node && now.saturating_sub(*ts) < 60_000);
+                            if !is_dup {
+                                *s = Some((node.clone(), now));
+                            }
+                            is_dup
+                        };
+                        if !suppressed {
+                            log::info!(
+                                "[guard] 当前节点探测失败 {}/{}",
+                                fails,
+                                self.cfg.fail_threshold
+                            );
                         }
-                        is_dup
-                    };
-                    if !suppressed {
-                        log::info!(
-                            "[guard] 当前节点探测失败 {}/{}",
-                            fails,
-                            self.cfg.fail_threshold
-                        );
+                        suspect_tick
                     }
-                }
-                tokio::time::sleep(tick).await;
+                    _ => tick,
+                };
+                tokio::time::sleep(sleep_dur).await;
             }
             log::info!("[guard] 守卫循环退出");
         })

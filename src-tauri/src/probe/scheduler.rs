@@ -652,6 +652,11 @@ impl ProbeScheduler {
             let mut t = self.table.write().await;
             t.set_intervals(self.config.read().await.tier_intervals());
             t.reset_to(&tags, now_ms());
+            t.set_protocols(
+                nodes
+                    .iter()
+                    .map(|n| (n.tag.clone(), n.r#type.to_ascii_lowercase())),
+            );
             // 回填持久化历史：重启后不必把 370 个节点全部重探一遍。
             // 只在「表刚建立」时回填（订阅刷新时表已保留存量状态，
             // 再回填会用旧数据覆盖刚探到的新结果）。

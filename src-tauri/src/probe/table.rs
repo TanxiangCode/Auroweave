@@ -437,6 +437,9 @@ pub struct NodeProbe {
     /// 近期故障转移时间戳列表（毫秒，仅内存态，用于计算不稳定度惩罚）
     #[serde(skip)]
     pub recent_failovers: Vec<i64>,
+    /// 节点协议类型（小写，如 "hysteria2" / "vless" / "anytls"，仅内存态用于协议级连续翻车退避）
+    #[serde(skip)]
+    pub protocol: Option<String>,
 }
 
 /// 测速权重有效期（7 天）：超过该时长后权重完全衰减回中性 1.0，避免陈旧测速长期绑架选点
@@ -459,6 +462,15 @@ pub const UNSTABLE_PENALTY_CAP_MS: u16 = 400;
 /// 同一节点故障转移记账去重窗口（5 秒），避免 guard 与 selector 同轮次重复计数
 const FAILOVER_DEDUP_MS: i64 = 5_000;
 const RECENT_FAILOVER_CAP: usize = 16;
+
+/// 协议级短期连续翻车统计窗口（5 分钟）：避免单类协议遇运营商 QoS 时在多节点间连环踩雷
+pub const PROTOCOL_FAILOVER_WINDOW_MS: i64 = 5 * 60 * 1000;
+/// 触发协议级短期退避所需的最少不同翻车节点数（单节点偶发波动不惩罚全协议）
+pub const PROTOCOL_FAILOVER_TRIGGER_NODES: usize = 2;
+/// 协议级退避窗口（15 分钟线性衰减归零，过后恢复协议正常优先级）
+pub const PROTOCOL_PENALTY_WINDOW_MS: i64 = 15 * 60 * 1000;
+/// 协议级退避基础等效延迟惩罚（+120ms，足够在拥塞期临时让位于稳定 TCP 兜底节点）
+pub const PROTOCOL_PENALTY_BASE_MS: u16 = 120;
 
 /// 计算近期故障转移带来的等效延迟惩罚（纯函数，便于单测）
 ///
@@ -547,6 +559,7 @@ impl NodeProbe {
             download_bps: None,
             speed_tested_at: None,
             recent_failovers: Vec::new(),
+            protocol: None,
         }
     }
 
@@ -810,6 +823,10 @@ impl NodeProbe {
 pub struct ProbeTable {
     nodes: HashMap<String, NodeProbe>,
     intervals: TierIntervals,
+    /// 各协议近期翻车节点记录：protocol -> Vec<(node_tag, ts)>
+    protocol_failovers: HashMap<String, Vec<(String, i64)>>,
+    /// 各协议最近触发协议级退避的时间戳
+    protocol_backoff_at: HashMap<String, i64>,
 }
 
 impl ProbeTable {
@@ -817,7 +834,69 @@ impl ProbeTable {
         Self {
             nodes: HashMap::new(),
             intervals: TierIntervals::default(),
+            protocol_failovers: HashMap::new(),
+            protocol_backoff_at: HashMap::new(),
         }
+    }
+
+    /// 批量同步节点协议类型（小写），供协议级短期连续翻车退避使用
+    pub fn set_protocols(&mut self, protocols: impl IntoIterator<Item = (String, String)>) {
+        for (tag, proto) in protocols {
+            if let Some(n) = self.nodes.get_mut(&tag) {
+                n.protocol = Some(proto.to_ascii_lowercase());
+            }
+        }
+    }
+
+    /// 记录一次协议级翻车：5 分钟内 ≥ 2 个不同同协议节点翻车时激活该协议的短期退避
+    fn record_protocol_failover(&mut self, tag: &str, protocol: &str, now: i64) {
+        let proto = protocol.to_ascii_lowercase();
+        if proto.is_empty() {
+            return;
+        }
+        let entries = self.protocol_failovers.entry(proto.clone()).or_default();
+        entries.retain(|(_, ts)| now - *ts >= 0 && now - *ts < PROTOCOL_FAILOVER_WINDOW_MS);
+        if let Some(existing) = entries.iter_mut().find(|(t, _)| t == tag) {
+            existing.1 = now;
+        } else {
+            entries.push((tag.to_string(), now));
+        }
+        if entries.len() >= PROTOCOL_FAILOVER_TRIGGER_NODES {
+            let prev = self.protocol_backoff_at.insert(proto.clone(), now);
+            if prev.is_none_or(|p| now - p >= PROTOCOL_FAILOVER_WINDOW_MS) {
+                log::warn!(
+                    "[probe] 协议 [{}] 在 5 分钟内已有 {} 个不同节点翻车，激活 {} 分钟短期退避 (+{}ms 线性衰减)",
+                    proto,
+                    entries.len(),
+                    PROTOCOL_PENALTY_WINDOW_MS / 60_000,
+                    PROTOCOL_PENALTY_BASE_MS
+                );
+            }
+        }
+    }
+
+    /// 计算协议级短期退避带来的等效延迟惩罚（线性衰减至 0）
+    pub fn protocol_penalty_ms(&self, protocol: Option<&str>, now: i64) -> u16 {
+        let Some(proto) = protocol else {
+            return 0;
+        };
+        let Some(&triggered_at) = self.protocol_backoff_at.get(&proto.to_ascii_lowercase()) else {
+            return 0;
+        };
+        let age = now - triggered_at;
+        if !(0..PROTOCOL_PENALTY_WINDOW_MS).contains(&age) {
+            return 0;
+        }
+        let ratio = 1.0 - (age as f64 / PROTOCOL_PENALTY_WINDOW_MS as f64);
+        ((PROTOCOL_PENALTY_BASE_MS as f64) * ratio).round() as u16
+    }
+
+    /// 计算节点综合评分（含测速权重、单节点近期翻车惩罚与协议级短期退避）
+    pub fn effective_score_for(&self, tag: &str, now: i64, max_age_ms: i64) -> Option<(u16, u16)> {
+        let n = self.nodes.get(tag)?;
+        let (real_rtt, score) = n.effective_score_ms(now, max_age_ms)?;
+        let proto_penalty = self.protocol_penalty_ms(n.protocol.as_deref(), now);
+        Some((real_rtt, score.saturating_add(proto_penalty)))
     }
 
     /// 设置分层间隔（用户配置的 interval 入口）
@@ -970,6 +1049,7 @@ impl ProbeTable {
     /// 节点失效触发故障转移时调用：强制将该死节点从 Active 降级为 Cooling、作废当前延迟、记一次近期翻车并按失败分类施加退避
     /// （注：调用前 record_failure 已累加过 fail_streak，此处仅用 max(1) 兜底，避免双重累加）
     pub fn demote_failed_active(&mut self, tag: &str, class: FailureClass, now: i64) {
+        let mut proto = None;
         if let Some(n) = self.nodes.get_mut(tag) {
             n.rtt_ms = None;
             n.last_ok_at = None;
@@ -978,13 +1058,22 @@ impl ProbeTable {
             n.tier = ProbeTier::Cooling;
             n.record_failover(now);
             n.schedule_next(now, Some(class));
+            proto = n.protocol.clone();
+        }
+        if let Some(p) = proto {
+            self.record_protocol_failover(tag, &p, now);
         }
     }
 
     /// 显式记录一次节点近期故障转移（AutoSelector 应急切换成功时调用，5 秒内自动去重）
     pub fn record_failover(&mut self, tag: &str, now: i64) {
+        let mut proto = None;
         if let Some(n) = self.nodes.get_mut(tag) {
             n.record_failover(now);
+            proto = n.protocol.clone();
+        }
+        if let Some(p) = proto {
+            self.record_protocol_failover(tag, &p, now);
         }
     }
 
@@ -1020,9 +1109,7 @@ impl ProbeTable {
         members
             .iter()
             .filter_map(|tag| {
-                self.nodes
-                    .get(tag)
-                    .and_then(|n| n.effective_score_ms(now, max_age_ms))
+                self.effective_score_for(tag, now, max_age_ms)
                     .map(|(real_rtt, score)| (tag.clone(), real_rtt, score))
             })
             .min_by(|a, b| {
@@ -2244,6 +2331,59 @@ mod empirical_timeout_tests {
             t.best_of(&members, later, 300_000),
             Some(("flaky-hy2".to_string(), 140)),
             "翻车惩罚衰减归零后应允许恢复优先"
+        );
+    }
+
+    #[test]
+    fn protocol_backoff_triggers_only_after_two_distinct_nodes_and_decays() {
+        let mut t = ProbeTable::new();
+        let now = 1_000_000_000i64;
+        let members = vec![
+            "hy2-1".to_string(),
+            "hy2-2".to_string(),
+            "tcp-reality".to_string(),
+        ];
+        t.reset_to(&members, now);
+        t.set_protocols(vec![
+            ("hy2-1".to_string(), "hysteria2".to_string()),
+            ("hy2-2".to_string(), "hysteria2".to_string()),
+            ("tcp-reality".to_string(), "vless".to_string()),
+        ]);
+
+        t.get_mut("hy2-1").unwrap().record_success(120, now);
+        t.get_mut("hy2-2").unwrap().record_success(125, now);
+        t.get_mut("tcp-reality").unwrap().record_success(180, now);
+
+        // 仅 1 个 hy2 节点翻车：不应触发全协议惩罚，未翻车的 hy2-2 依然优先
+        t.record_failover("hy2-1", now - 60_000);
+        assert_eq!(t.protocol_penalty_ms(Some("hysteria2"), now), 0);
+        assert_eq!(
+            t.best_of(&members, now, 300_000),
+            Some(("hy2-2".to_string(), 125))
+        );
+
+        // 5 分钟内第 2 个不同 hy2 节点也翻车（刚恢复或另有其他 hy2）：触发协议级短期退避 (+120ms -> 125+120=245 > 180)
+        t.record_failover("hy2-2", now);
+        assert_eq!(
+            t.protocol_penalty_ms(Some("hysteria2"), now),
+            PROTOCOL_PENALTY_BASE_MS
+        );
+        // 重新让 hy2-2 有新鲜样本（模拟探测面测出低延迟但正处协议退避期）
+        t.get_mut("hy2-2").unwrap().record_success(125, now);
+        assert_eq!(
+            t.best_of(&members, now, 300_000),
+            Some(("tcp-reality".to_string(), 180)),
+            "触发协议级退避后应优先切到稳定的 TCP 节点兜底"
+        );
+
+        // 15 分钟窗口过去后，协议级退避与单节点 30 分钟内已衰减，hy2 恢复正常优先
+        let later = now + UNSTABLE_WINDOW_MS + 1000;
+        t.get_mut("hy2-2").unwrap().record_success(125, later);
+        t.get_mut("tcp-reality").unwrap().record_success(180, later);
+        assert_eq!(t.protocol_penalty_ms(Some("hysteria2"), later), 0);
+        assert_eq!(
+            t.best_of(&members, later, 300_000),
+            Some(("hy2-2".to_string(), 125))
         );
     }
 }

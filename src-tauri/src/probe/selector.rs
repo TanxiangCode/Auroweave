@@ -481,6 +481,15 @@ impl AutoSelector {
         );
     }
 
+    /// 记录一次外部故障转移（如健康守卫在子组内切换），刷新驻留计时避免兜底节点被过早切回
+    pub async fn notify_external_failover(&self, group_tag: &str, to_node: &str, now: i64) {
+        self.user_pins.write().await.remove(group_tag);
+        *self.last_switch_at.write().await = Some(now);
+        if self.active_group.read().await.as_deref() == Some(group_tag) {
+            *self.last_current.write().await = Some(to_node.to_string());
+        }
+    }
+
     /// 某组当前选择是否为驻留窗口内的用户手选（守卫 failover 判据）
     pub async fn is_pinned(&self, group_tag: &str, node_tag: &str, now: i64) -> bool {
         let hold_ms = self.cfg.read().await.hold_ms;
@@ -651,8 +660,8 @@ impl AutoSelector {
         let (current_score, current_failed, best_scored) = {
             let t = self.table.read().await;
             let node = t.get(&current);
-            let cur = node
-                .and_then(|n| n.effective_score_ms(now, cfg.fresh_ms))
+            let cur = t
+                .effective_score_for(&current, now, cfg.fresh_ms)
                 .map(|(_, score)| score);
             // 「最近一次探测失败」才是失效判据（last_probe_failed）。
             // 不能用 rtt.is_none()：从未探测过的新节点同样为 None。

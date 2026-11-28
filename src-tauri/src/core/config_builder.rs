@@ -810,8 +810,10 @@ pub fn apply_node_dial_defaults(
         }
     }
 
-    // Hysteria2 未指定带宽上限（走 BBR 拥塞控制）且未显式指定 bbr_profile 时，
-    // 默认采用 conservative（保守 BBR），减轻单端口 UDP 突发发包触发运营商 QoS 断流
+    // Hysteria2 QUIC 稳定性默认调优：
+    // 1. 未指定带宽上限（走 BBR）且未显式指定 bbr_profile 时默认 conservative，减轻 UDP 突发 QoS；
+    // 2. 默认 keep_alive_period="10s" 维持 CGNAT/家用路由器 UDP 映射，防止静默假死；
+    // 3. 默认 disable_path_mtu_discovery=true 避免宽带丢弃 ICMP 分片包引发 QUIC 大包黑洞。
     if otype == "hysteria2" {
         let has_rate_limit = obj.contains_key("up_mbps") || obj.contains_key("down_mbps");
         let missing_bbr_profile = obj
@@ -824,6 +826,22 @@ pub fn apply_node_dial_defaults(
                 "bbr_profile".to_string(),
                 Value::String("conservative".to_string()),
             );
+            modified = true;
+        }
+        let missing_keep_alive = obj
+            .get("keep_alive_period")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        if missing_keep_alive {
+            obj.insert(
+                "keep_alive_period".to_string(),
+                Value::String("10s".to_string()),
+            );
+            modified = true;
+        }
+        if !obj.contains_key("disable_path_mtu_discovery") {
+            obj.insert("disable_path_mtu_discovery".to_string(), Value::Bool(true));
             modified = true;
         }
     }
@@ -3405,16 +3423,22 @@ mod tests {
         let mut hy2 = json!({ "type": "hysteria2", "tag": "h1" });
         assert!(apply_node_dial_defaults(&mut hy2, None, true));
         assert_eq!(hy2["bbr_profile"], "conservative");
+        assert_eq!(hy2["keep_alive_period"], "10s");
+        assert_eq!(hy2["disable_path_mtu_discovery"], true);
 
         let mut hy2_explicit = json!({
             "type": "hysteria2",
             "tag": "h2",
             "domain_resolver": canonical_node_domain_resolver(),
             "connect_timeout": DEFAULT_NODE_CONNECT_TIMEOUT,
-            "bbr_profile": "aggressive"
+            "bbr_profile": "aggressive",
+            "keep_alive_period": "20s",
+            "disable_path_mtu_discovery": false
         });
         assert!(!apply_node_dial_defaults(&mut hy2_explicit, None, true));
         assert_eq!(hy2_explicit["bbr_profile"], "aggressive");
+        assert_eq!(hy2_explicit["keep_alive_period"], "20s");
+        assert_eq!(hy2_explicit["disable_path_mtu_discovery"], false);
 
         let mut hy2_brutal = json!({
             "type": "hysteria2",
@@ -3423,7 +3447,9 @@ mod tests {
             "connect_timeout": DEFAULT_NODE_CONNECT_TIMEOUT,
             "up_mbps": 100
         });
-        assert!(!apply_node_dial_defaults(&mut hy2_brutal, None, true));
+        assert!(apply_node_dial_defaults(&mut hy2_brutal, None, true));
         assert!(hy2_brutal.get("bbr_profile").is_none());
+        assert_eq!(hy2_brutal["keep_alive_period"], "10s");
+        assert_eq!(hy2_brutal["disable_path_mtu_discovery"], true);
     }
 }

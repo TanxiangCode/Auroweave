@@ -514,6 +514,34 @@ pub async fn sync_probe_lifecycle(app: &tauri::AppHandle) {
     }
 }
 
+/// 停止健康守卫与负载均衡后台循环，并从槽位中取出句柄（确保下次开启代理时可重新创建并启动循环）
+pub fn stop_guard_and_lb(app: &tauri::AppHandle) {
+    if let Some(slot) = app.try_state::<GuardSlot>() {
+        slot.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .map(|g| g.stop());
+    }
+    if let Some(slot) = app.try_state::<LbSlot>() {
+        slot.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .map(|m| m.stop());
+    }
+}
+
+/// 完整停止探测管线（健康守卫、负载均衡循环与常驻探测面 test-core 进程）
+pub async fn shutdown_pipeline(app: &tauri::AppHandle) {
+    stop_guard_and_lb(app);
+    if let Some(probe) = app.try_state::<std::sync::Arc<ProbeScheduler>>() {
+        let _entry = pipeline_lock().lock().await;
+        probe.inner().shutdown().await;
+        log::info!("[probe] 探测管线及常驻探测面内核已停止");
+    }
+}
+
 /// 吞吐测速完成联动：
 /// 1. 将下载速度与测速时间同步写入内存 `ProbeTable`，供自动优选测速加权立即生效；
 /// 2. 若节点跑出了有效下载速度（`download_bps > 0`），但当前在探测表中仍处于

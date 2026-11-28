@@ -211,6 +211,9 @@ pub struct AppSettings {
     /// true = 维持旧行为，导入即加入聚合。
     #[serde(default = "default_import_auto_aggregate")]
     pub import_auto_aggregate: bool,
+    /// 节点域名解析失败达到阈值时自动刷新对应远程订阅（默认关闭）
+    #[serde(default = "default_false")]
+    pub auto_update_on_dns_fail: bool,
 
     // 网络代理端口与测速超时可配置项
     pub mixed_port: u16,
@@ -396,6 +399,7 @@ impl Default for AppSettings {
             auto_group_on_import: true,
             // 默认不聚合：新导入订阅为备用态，手动「加入聚合」后生效
             import_auto_aggregate: false,
+            auto_update_on_dns_fail: false,
 
             // 默认端口与超时设定
             mixed_port: 8890,
@@ -1795,12 +1799,26 @@ pub async fn core_stop(app_handle: tauri::AppHandle) -> ApiResponse<()> {
         let _ = crate::core::ipc_client::send_ipc_request("SHUTDOWN_CORE", None).await;
     }
 
-    // 2. 终止本地 TUN 计划任务与 sidecar 进程
-    #[cfg(target_os = "windows")]
-    if let Err(e) = crate::system::service_control::stop_direct_tun_task().await {
-        log::warn!("[core] 停止计划任务 TUN 失败: {}", e);
-    }
-    let _ = sm.stop().await;
+    // 2. 终止本地 TUN 计划任务与 sidecar 进程，并并发回收探测面与重平面测试内核
+    let stop_main_fut = async {
+        #[cfg(target_os = "windows")]
+        if let Err(e) = crate::system::service_control::stop_direct_tun_task().await {
+            log::warn!("[core] 停止计划任务 TUN 失败: {}", e);
+        }
+        let _ = sm.stop().await;
+    };
+    let stop_probe_fut = crate::probe::shutdown_pipeline(&app_handle);
+    let stop_throughput_fut = async {
+        if let Some(plane) = app_handle.try_state::<std::sync::Arc<crate::speedtest::plane::ThroughputPlane>>() {
+            if tokio::time::timeout(std::time::Duration::from_secs(3), plane.inner().stop())
+                .await
+                .is_err()
+            {
+                log::warn!("[core] 停止测速重平面超时（3s），跳过等待继续释放网络");
+            }
+        }
+    };
+    tokio::join!(stop_main_fut, stop_probe_fut, stop_throughput_fut);
 
     // 3. 彻底释放系统网络接管（清理 macOS TUN DNS 与系统代理）
     crate::system::sysproxy::restore_macos_tun_dns_silent();

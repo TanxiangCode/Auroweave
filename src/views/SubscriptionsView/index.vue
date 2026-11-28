@@ -13,6 +13,7 @@
 import { ref, computed, onMounted } from "vue";
 import { storeToRefs } from "pinia";
 import { useSubscriptionStore } from "@/stores/subscription.store";
+import { useSettingsStore } from "@/stores/settings.store";
 import { useToast } from "@/composables/useToast";
 import { useConfirm } from "@/composables/useConfirm";
 import { formatBytes, resolveAutoUpdateMinutes, formatAutoUpdateLabel } from "@/utils/format";
@@ -23,9 +24,32 @@ import SubscriptionInspectModal from "./components/SubscriptionInspectModal.vue"
 import type { Subscription } from "@/types";
 
 const subStore = useSubscriptionStore();
+const settingsStore = useSettingsStore();
 const toast = useToast();
 
 const { subscriptions } = storeToRefs(subStore);
+const togglingDnsAutoUpdate = ref(false);
+const autoUpdateOnDnsFail = computed(() => Boolean(settingsStore.settings.auto_update_on_dns_fail));
+
+/** 切换「节点域名失效时自动更新订阅」开关 */
+async function handleToggleDnsAutoUpdate() {
+  if (togglingDnsAutoUpdate.value) return;
+  togglingDnsAutoUpdate.value = true;
+  const next = !autoUpdateOnDnsFail.value;
+  try {
+    const res = await settingsStore.updateSettings({ auto_update_on_dns_fail: next });
+    if (res.success) {
+      toast.success(
+        next ? "已开启域名失效自动更新" : "已关闭域名失效自动更新",
+        next
+          ? "每 5 分钟巡检活跃订阅节点域名，解析大量失败时将自动刷新订阅"
+          : "已停止基于节点域名解析失败的自动刷新"
+      );
+    }
+  } finally {
+    togglingDnsAutoUpdate.value = false;
+  }
+}
 
 /** 正在操作中的订阅 ID 集合（支持多卡片同时显示 spinner） */
 const operatingIds = ref<Set<string>>(new Set());
@@ -56,7 +80,10 @@ function handleOpenInspect(sub: Subscription) {
 }
 
 onMounted(async () => {
-  await subStore.fetchAll();
+  await Promise.all([
+    subStore.fetchAll(),
+    settingsStore.loaded ? Promise.resolve() : settingsStore.fetchSettings(),
+  ]);
 });
 
 /** 统计总节点数 */
@@ -262,6 +289,22 @@ async function handleDelete(sub: Subscription) {
 
       <!-- 右侧操作栏 -->
       <div class="header-actions">
+        <button
+          type="button"
+          role="switch"
+          :aria-checked="autoUpdateOnDnsFail"
+          :disabled="togglingDnsAutoUpdate"
+          class="dns-auto-switch"
+          :class="{ active: autoUpdateOnDnsFail }"
+          @click="handleToggleDnsAutoUpdate"
+          title="开启后每 5 分钟巡检活跃远程订阅的节点域名解析，当解析失败达到阈值（≥3 个且占比 ≥30%，或少量域名全部失败）且本机网络正常时自动刷新对应订阅（30 分钟冷却防抖）"
+        >
+          <span class="switch-track">
+            <span class="switch-thumb"></span>
+          </span>
+          <span class="switch-label">域名失效自动更新</span>
+        </button>
+
         <button
           class="btn-action primary"
           @click="showImportModal = true"
@@ -555,6 +598,65 @@ async function handleDelete(sub: Subscription) {
   display: flex;
   align-items: center;
   gap: 10px;
+}
+
+.dns-auto-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border-normal);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.dns-auto-switch:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.dns-auto-switch.active {
+  border-color: color-mix(in srgb, var(--accent-cyan-vivid) 55%, transparent);
+  color: var(--text-primary);
+}
+
+.dns-auto-switch:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.switch-track {
+  position: relative;
+  width: 28px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--border-normal);
+  transition: background 0.2s ease;
+  flex-shrink: 0;
+}
+
+.dns-auto-switch.active .switch-track {
+  background: var(--accent-cyan-vivid);
+}
+
+.switch-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #ffffff;
+  transition: transform 0.2s ease;
+}
+
+.dns-auto-switch.active .switch-thumb {
+  transform: translateX(12px);
 }
 
 .btn-action {

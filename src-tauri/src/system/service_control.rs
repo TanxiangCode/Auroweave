@@ -652,12 +652,13 @@ pub fn query_direct_tun_task_running() -> Result<bool, String> {
     Ok(is_running_en || is_running_zh)
 }
 
-/// 检测 sing-box 进程是否正在运行
+/// 检测主内核 sing-box 进程是否正在运行
 ///
-/// 委托 `system::process` 模块通过进程名检测，用于 TUN 模式启动后的轮询确认。
+/// 委托 `system::process::find_main_singbox_pids` 仅检测主内核进程，
+/// 显式排除探测面与测速的 `config_test_*` 测试内核，避免 TUN 状态轮询误判。
 #[cfg(target_os = "windows")]
 pub fn query_singbox_process_running() -> bool {
-    crate::system::process::is_process_running(crate::system::process::PROCESS_NAME_SINGBOX)
+    !crate::system::process::find_main_singbox_pids().is_empty()
 }
 
 // 非 Windows 平台空桩实现

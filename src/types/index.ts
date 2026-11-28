@@ -339,6 +339,8 @@ export interface AppSettings {
    * true = 维持旧行为，导入即加入聚合。
    */
   import_auto_aggregate: boolean;
+  /** 节点域名解析失败达到阈值时自动刷新对应远程订阅（默认关闭） */
+  auto_update_on_dns_fail?: boolean;
 
   // 网络代理端口与测速超时可配置项
   mixed_port: number;

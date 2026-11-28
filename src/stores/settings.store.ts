@@ -37,6 +37,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   load_balance_interval_secs: 30,
   // 与后端 default_import_auto_aggregate 一致：默认不聚合（导入后备用）
   import_auto_aggregate: false,
+  auto_update_on_dns_fail: false,
   enable_app_traffic_tracking: true,
 
 

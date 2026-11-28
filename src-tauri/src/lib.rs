@@ -327,22 +327,8 @@ pub fn run() {
                 // 实例的 no-op，注释却宣称"清理短命测试内核"（已删）
                 let settings = commands::settings::settings_get_internal(app_handle);
 
-                // 健康守卫：停止循环（其依赖的主实例此时尚未停止）
-                if let Some(slot) = app_handle.try_state::<probe::GuardSlot>() {
-                    slot.0
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take()
-                        .map(|g| g.stop());
-                }
-                // 负载均衡轮换：停止循环
-                if let Some(slot) = app_handle.try_state::<probe::LbSlot>() {
-                    slot.0
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .as_ref()
-                        .map(|m| m.stop());
-                }
+                // 健康守卫与负载均衡轮换：停止循环（其依赖的主实例此时尚未停止）
+                probe::stop_guard_and_lb(app_handle);
 
                 // 测试内核与代理进程退出清理：统一注入 1.5s 硬超时并发回收，防止子进程管道假死导致退出卡顿
                 {

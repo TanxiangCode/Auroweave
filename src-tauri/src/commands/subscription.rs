@@ -71,6 +71,17 @@ const AUTO_UPDATE_POLL_SECS: u64 = 60;
 const AUTO_UPDATE_DUE_TOLERANCE_MS: i64 = 30_000;
 /// 到期/流量告警节流间隔（30 分钟）
 const SUBSCRIPTION_ALERT_INTERVAL_MS: i64 = 1_800_000;
+/// 节点域名解析失败巡检周期（5 分钟）
+const DNS_FAIL_CHECK_INTERVAL_MS: i64 = 5 * 60 * 1000;
+/// 单订阅触发域名失效自动刷新后的冷却时间（30 分钟，防止持续异常时高频刷接口）
+const DNS_FAIL_REFRESH_COOLDOWN_MS: i64 = 30 * 60 * 1000;
+/// 单订阅单次最多均匀抽检的唯一域名数量
+const DNS_FAIL_SAMPLE_LIMIT: usize = 12;
+/// 单次节点域名解析超时（秒）
+const DNS_LOOKUP_TIMEOUT_SECS: u64 = 3;
+/// 触发自动刷新所需的最小失败唯一域名数量与最低失败占比（%）
+const DNS_FAIL_MIN_COUNT: usize = 3;
+const DNS_FAIL_MIN_RATIO_PCT: usize = 30;
 
 /// 计算订阅的有效自动更新周期（毫秒）；0 或未启用返回 None
 pub fn effective_auto_update_interval_ms(sub: &Subscription) -> Option<i64> {
@@ -2140,6 +2151,172 @@ pub fn apply_filter_rules(
     outbounds
 }
 
+/// 从订阅节点列表提取待抽检的唯一域名（过滤 IP 字面量与空串，转小写去重后按步长均匀采样）
+pub fn extract_unique_node_domains(
+    outbounds: &[crate::core::parser::ParsedOutbound],
+    limit: usize,
+) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut domains = Vec::new();
+    for node in outbounds {
+        let Some(raw_server) = node.server.as_deref() else {
+            continue;
+        };
+        let host = raw_server.trim().to_ascii_lowercase();
+        if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+            continue;
+        }
+        if seen.insert(host.clone()) {
+            domains.push(host);
+        }
+    }
+    if limit > 0 && domains.len() > limit {
+        // 均匀抽样覆盖各地区节点，避免只测前几个节点造成误判
+        let total = domains.len();
+        (0..limit)
+            .map(|i| domains[i * total / limit].clone())
+            .collect()
+    } else {
+        domains
+    }
+}
+
+/// 判断节点域名解析失败数量是否达到自动更新订阅阈值
+pub fn should_trigger_dns_fail_refresh(failed: usize, total_checked: usize) -> bool {
+    if total_checked == 0 {
+        return false;
+    }
+    if total_checked < DNS_FAIL_MIN_COUNT {
+        return failed == total_checked;
+    }
+    failed >= DNS_FAIL_MIN_COUNT && failed.saturating_mul(100) >= total_checked.saturating_mul(DNS_FAIL_MIN_RATIO_PCT)
+}
+
+/// 异步校验单个域名是否可解析（带超时控制）
+async fn resolve_domain_ok(domain: &str) -> bool {
+    match tokio::time::timeout(
+        tokio::time::Duration::from_secs(DNS_LOOKUP_TIMEOUT_SECS),
+        tokio::net::lookup_host((domain, 443)),
+    )
+    .await
+    {
+        Ok(Ok(mut addrs)) => addrs.next().is_some(),
+        _ => false,
+    }
+}
+
+/// 基线域名连通性校验：排除本机断网或本机 DNS 服务异常导致的误触发
+async fn is_local_dns_healthy() -> bool {
+    for baseline in ["dns.alidns.com", "www.baidu.com"] {
+        if resolve_domain_ok(baseline).await {
+            return true;
+        }
+    }
+    false
+}
+
+/// 巡检活跃远程订阅的节点域名解析健康度，达到阈值且本机 DNS 正常时自动刷新对应订阅
+async fn check_dns_fail_and_auto_refresh(
+    app_handle: &AppHandle,
+    subs: &[Subscription],
+    now_ms: i64,
+    dns_fail_cooldown: &mut std::collections::HashMap<String, i64>,
+) {
+    if !crate::commands::settings::settings_get_internal(app_handle).auto_update_on_dns_fail {
+        return;
+    }
+    let Some(sidecar_mgr) = app_handle.try_state::<Arc<SidecarManager>>() else {
+        return;
+    };
+
+    // 本轮巡检懒加载一次基线网络状态，避免每个订阅重复探测
+    let mut local_dns_ok: Option<bool> = None;
+
+    for sub in subs {
+        if !sub.is_active || sub.source_type != "remote" || sub.url.trim().is_empty() {
+            continue;
+        }
+        if dns_fail_cooldown.get(&sub.id).is_some_and(|&until| now_ms < until) {
+            continue;
+        }
+        let Some(raw) = load_raw_subscription(&sub.id) else {
+            continue;
+        };
+        let Ok((_, parsed)) = parse_subscription_content(&raw) else {
+            continue;
+        };
+        let filtered = apply_filter_rules(parsed, sub.filter_rule.as_ref());
+        let domains = extract_unique_node_domains(&filtered, DNS_FAIL_SAMPLE_LIMIT);
+        if domains.is_empty() {
+            continue;
+        }
+
+        // 分块 4 并发解析，兼顾巡检速度与系统 DNS 负载
+        let mut failed = 0usize;
+        for chunk in domains.chunks(4) {
+            let mut set = tokio::task::JoinSet::new();
+            for domain in chunk {
+                let d = domain.clone();
+                set.spawn(async move { resolve_domain_ok(&d).await });
+            }
+            while let Some(res) = set.join_next().await {
+                if !matches!(res, Ok(true)) {
+                    failed += 1;
+                }
+            }
+        }
+
+        if !should_trigger_dns_fail_refresh(failed, domains.len()) {
+            continue;
+        }
+
+        let healthy = match local_dns_ok {
+            Some(v) => v,
+            None => {
+                let v = is_local_dns_healthy().await;
+                local_dns_ok = Some(v);
+                v
+            }
+        };
+        if !healthy {
+            log::warn!(
+                "[auto_updater] 订阅 {} 节点域名解析失败 ({}/{})，但本机基线 DNS 不可用，跳过自动刷新",
+                sub.name,
+                failed,
+                domains.len()
+            );
+            return;
+        }
+
+        log::warn!(
+            "[auto_updater] 订阅 {} 节点域名解析失败达到阈值 ({}/{})，触发自动刷新订阅...",
+            sub.name,
+            failed,
+            domains.len()
+        );
+        dns_fail_cooldown.insert(sub.id.clone(), now_ms + DNS_FAIL_REFRESH_COOLDOWN_MS);
+        match subscription_refresh(app_handle.clone(), sub.id.clone(), sidecar_mgr.clone()).await {
+            Ok(resp) if resp.success => {
+                log::info!("[auto_updater] 订阅 {} 因域名解析失败自动刷新成功", sub.name);
+            }
+            Ok(resp) => {
+                log::warn!(
+                    "[auto_updater] 订阅 {} 因域名解析失败自动刷新失败: {}",
+                    sub.name,
+                    resp.error.as_deref().unwrap_or("未知错误")
+                );
+            }
+            Err(e) => {
+                log::warn!(
+                    "[auto_updater] 订阅 {} 因域名解析失败自动刷新异常: {}",
+                    sub.name,
+                    e
+                );
+            }
+        }
+    }
+}
+
 /// 启动后台订阅自动静默更新调度器
 /// 同拍附带订阅到期/流量告警检查（30 分钟节流，内部去重持久化不重复轰炸）
 pub fn start_auto_update_scheduler(app_handle: AppHandle) {
@@ -2155,16 +2332,19 @@ pub fn start_auto_update_scheduler(app_handle: AppHandle) {
 
         let mut retry_backoff: std::collections::HashMap<String, (u32, i64)> =
             std::collections::HashMap::new();
+        let mut dns_fail_cooldown: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
         let mut last_alert_check_ms = chrono::Utc::now().timestamp_millis();
+        let mut last_dns_check_ms = last_alert_check_ms;
 
         loop {
             interval.tick().await;
             let subs = load_subscriptions();
             let now_ms = chrono::Utc::now().timestamp_millis();
 
-            for sub in subs {
+            for sub in &subs {
                 let retry_after = retry_backoff.get(&sub.id).map(|&(_, ts)| ts);
-                let Some(interval_ms) = should_auto_update_subscription(&sub, now_ms, retry_after) else {
+                let Some(interval_ms) = should_auto_update_subscription(sub, now_ms, retry_after) else {
                     continue;
                 };
 
@@ -2214,6 +2394,11 @@ pub fn start_auto_update_scheduler(app_handle: AppHandle) {
                         }
                     }
                 }
+            }
+
+            if now_ms - last_dns_check_ms >= DNS_FAIL_CHECK_INTERVAL_MS {
+                last_dns_check_ms = now_ms;
+                check_dns_fail_and_auto_refresh(&app_handle, &subs, now_ms, &mut dns_fail_cooldown).await;
             }
 
             if now_ms - last_alert_check_ms >= SUBSCRIPTION_ALERT_INTERVAL_MS {
@@ -2419,5 +2604,48 @@ mod tests {
             should_auto_update_subscription(&sub, due_ms, None),
             Some(3_600_000)
         );
+    }
+
+    #[test]
+    fn test_extract_unique_node_domains_filters_ip_dedups_and_samples() {
+        let make = |tag: &str, server: Option<&str>| crate::core::parser::ParsedOutbound {
+            tag: tag.to_string(),
+            r#type: "hysteria2".to_string(),
+            server: server.map(str::to_string),
+            server_port: Some(443),
+            raw_json: serde_json::json!({}),
+        };
+        let nodes = vec![
+            make("ip4", Some("1.1.1.1")),
+            make("ip6", Some("2606:4700:4700::1111")),
+            make("empty", Some("  ")),
+            make("none", None),
+            make("d1", Some("A.Example.com")),
+            make("d1_dup", Some("a.example.com")),
+            make("d2", Some("b.example.com")),
+            make("d3", Some("c.example.com")),
+            make("d4", Some("d.example.com")),
+        ];
+        let all = extract_unique_node_domains(&nodes, 10);
+        assert_eq!(
+            all,
+            vec!["a.example.com", "b.example.com", "c.example.com", "d.example.com"]
+        );
+        let sampled = extract_unique_node_domains(&nodes, 2);
+        assert_eq!(sampled.len(), 2);
+        assert_eq!(sampled, vec!["a.example.com", "c.example.com"]);
+    }
+
+    #[test]
+    fn test_should_trigger_dns_fail_refresh_thresholds() {
+        assert!(!should_trigger_dns_fail_refresh(0, 0));
+        // 少于 3 个唯一域名时需全部失败才触发
+        assert!(!should_trigger_dns_fail_refresh(1, 2));
+        assert!(should_trigger_dns_fail_refresh(2, 2));
+        // 3 个及以上时需同时满足 >= 3 个且占比 >= 30%
+        assert!(!should_trigger_dns_fail_refresh(2, 5));
+        assert!(!should_trigger_dns_fail_refresh(3, 12)); // 25% < 30%
+        assert!(should_trigger_dns_fail_refresh(4, 12)); // 33% >= 30%
+        assert!(should_trigger_dns_fail_refresh(3, 10)); // 30% >= 30%
     }
 }
