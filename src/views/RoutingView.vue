@@ -99,7 +99,7 @@ onActivated(() => {
     <!-- 主视图呈现区 -->
     <main class="routing-main">
       <KeepAlive>
-        <AppMatrixList v-if="activeTab === 'matrix'" />
+        <AppMatrixList v-if="activeTab === 'matrix'" @rules-changed="refreshStats" />
         <CustomRulesList v-else-if="activeTab === 'rules'" />
         <TopologyCanvas v-else />
       </KeepAlive>

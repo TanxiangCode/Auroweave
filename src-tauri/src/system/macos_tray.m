@@ -174,6 +174,97 @@ char* macos_get_app_icon_base64(const char* exe_path) {
     }
 }
 
+/// 弹出 macOS 原生文件选择对话框，挑选应用程序（.app）或可执行文件
+char* macos_pick_application_path(void) {
+    __block char *result = NULL;
+    void (^pickBlock)(void) = ^{
+        @autoreleasepool {
+            NSOpenPanel *panel = [NSOpenPanel openPanel];
+            [panel setTitle:@"选择应用程序"];
+            [panel setPrompt:@"选择"];
+            [panel setCanChooseFiles:YES];
+            [panel setCanChooseDirectories:NO];
+            [panel setAllowsMultipleSelection:NO];
+            [panel setTreatsFilePackagesAsDirectories:NO];
+            NSURL *appsDir = [NSURL fileURLWithPath:@"/Applications" isDirectory:YES];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:@"/Applications"]) {
+                [panel setDirectoryURL:appsDir];
+            }
+            [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
+            if ([panel runModal] == NSModalResponseOK) {
+                NSURL *url = [panel URL];
+                if (url && [url path]) {
+                    const char *utf8 = [[url path] UTF8String];
+                    if (utf8) {
+                        result = strdup(utf8);
+                    }
+                }
+            }
+        }
+    };
+    if ([NSThread isMainThread]) {
+        pickBlock();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), pickBlock);
+    }
+    return result;
+}
+
+/// 读取 .app bundle 内 Info.plist 的 CFBundleExecutable 与展示名称（兼容 binary/XML plist）
+/// 返回格式："<executable>\t<display_name>"，由调用方负责调用 macos_free_string 释放
+char* macos_read_app_bundle_meta(const char* app_bundle_path) {
+    if (!app_bundle_path || strlen(app_bundle_path) == 0) return NULL;
+    @autoreleasepool {
+        NSString *bundlePath = [NSString stringWithUTF8String:app_bundle_path];
+        if (!bundlePath) return NULL;
+
+        NSString *plistPath = [[bundlePath stringByAppendingPathComponent:@"Contents"]
+            stringByAppendingPathComponent:@"Info.plist"];
+        NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+        if (!dict || ![dict isKindOfClass:[NSDictionary class]]) {
+            return NULL;
+        }
+
+        NSString *execName = @"";
+        id rawExec = [dict objectForKey:@"CFBundleExecutable"];
+        if ([rawExec isKindOfClass:[NSString class]]) {
+            execName = [(NSString *)rawExec stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        }
+
+        NSString *displayName = @"";
+        id rawDisplay = [dict objectForKey:@"CFBundleDisplayName"];
+        if ([rawDisplay isKindOfClass:[NSString class]]) {
+            displayName = [(NSString *)rawDisplay stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        }
+        if ([displayName length] == 0) {
+            id rawBundleName = [dict objectForKey:@"CFBundleName"];
+            if ([rawBundleName isKindOfClass:[NSString class]]) {
+                displayName = [(NSString *)rawBundleName stringByTrimmingCharactersInSet:
+                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            }
+        }
+
+        if ([execName length] == 0 && [displayName length] == 0) {
+            return NULL;
+        }
+
+        NSString *sanitizedExec = [[execName stringByReplacingOccurrencesOfString:@"\t" withString:@" "]
+            stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+        sanitizedExec = [sanitizedExec stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
+
+        NSString *sanitizedDisp = [[displayName stringByReplacingOccurrencesOfString:@"\t" withString:@" "]
+            stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+        sanitizedDisp = [sanitizedDisp stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
+
+        NSString *combined = [NSString stringWithFormat:@"%@\t%@", sanitizedExec, sanitizedDisp];
+        const char *utf8 = [combined UTF8String];
+        if (!utf8) return NULL;
+        return strdup(utf8);
+    }
+}
+
 /// 释放由 C 分配的字符串内存
 void macos_free_string(char *ptr) {
     if (ptr) {

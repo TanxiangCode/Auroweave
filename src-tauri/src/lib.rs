@@ -200,6 +200,8 @@ pub fn run() {
             commands::unlock_check::unlock_check_cancel,
             commands::unlock_check::unlock_check_get_latest,
             commands::routing::routing_get_processes,
+            commands::routing::routing_get_installed_apps,
+            commands::routing::routing_pick_local_app,
             commands::routing::routing_get_process_icon,
             commands::routing::routing_get_app_rules,
             commands::routing::routing_save_app_rule,

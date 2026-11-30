@@ -1,7 +1,10 @@
 /// IPC 命令 — App-Matrix 应用分流路由
 /// 作者: TanXiang
 use crate::error::{ApiResponse, AppError};
-use crate::system::process::{get_active_processes, SystemProcess};
+use crate::system::process::{
+    get_active_processes, get_installed_apps, pick_local_application, InstalledAppInfo,
+    SystemProcess,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -106,6 +109,27 @@ pub struct AppRuleItem {
 pub async fn routing_get_processes() -> Result<ApiResponse<Vec<SystemProcess>>, AppError> {
     let list = get_active_processes();
     Ok(ApiResponse::ok(list))
+}
+
+/// 扫描本地已安装应用程序列表（用于手动选择分流应用）
+#[tauri::command]
+pub async fn routing_get_installed_apps() -> Result<ApiResponse<Vec<InstalledAppInfo>>, AppError> {
+    let list = tokio::task::spawn_blocking(get_installed_apps)
+        .await
+        .map_err(|e| AppError::Unknown(format!("扫描本地应用任务失败: {}", e)))?;
+    Ok(ApiResponse::ok(list))
+}
+
+/// 弹出系统原生文件选择对话框挑选本地应用，用户取消时返回 None
+#[tauri::command]
+pub async fn routing_pick_local_app() -> Result<ApiResponse<Option<InstalledAppInfo>>, AppError> {
+    let res = tokio::task::spawn_blocking(pick_local_application)
+        .await
+        .map_err(|e| AppError::Unknown(format!("打开应用选择窗口失败: {}", e)))?;
+    match res {
+        Ok(app_opt) => Ok(ApiResponse::ok(app_opt)),
+        Err(msg) => Ok(ApiResponse::err(AppError::Validation(msg), 400)),
+    }
 }
 
 /// 提取指定可执行文件的原生系统应用图标 (PNG Base64)

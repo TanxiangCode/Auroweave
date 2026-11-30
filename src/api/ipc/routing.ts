@@ -3,6 +3,7 @@
  * 作者: TanXiang
  */
 import type { ApiResponse } from "@/types";
+import { invoke } from "@tauri-apps/api/core";
 import { invokeWithTimeout } from "./client";
 
 export interface SystemProcessItem {
@@ -12,10 +13,27 @@ export interface SystemProcessItem {
   icon_base64?: string;
 }
 
+export interface InstalledAppItem {
+  name: string;
+  process_name: string;
+  exe_path: string;
+  icon_base64?: string;
+}
+
 
 /** 获取当前系统活跃应用进程列表 */
 export async function getSystemProcesses(): Promise<ApiResponse<SystemProcessItem[]>> {
   return await invokeWithTimeout("routing_get_processes");
+}
+
+/** 扫描本地已安装应用程序列表（含未启动应用，给 15s 超时避免扫描图标耗时触发误报） */
+export async function getInstalledApps(): Promise<ApiResponse<InstalledAppItem[]>> {
+  return await invokeWithTimeout("routing_get_installed_apps", undefined, 15000);
+}
+
+/** 弹出系统原生文件选择对话框挑选本地应用（等待用户交互，不设短超时） */
+export async function pickLocalApp(): Promise<ApiResponse<InstalledAppItem | null>> {
+  return await invoke("routing_pick_local_app");
 }
 
 /** 获取已保存的 App-Matrix 进程分流规则 */

@@ -241,10 +241,474 @@ pub struct SystemProcess {
     pub icon_base64: Option<String>,
 }
 
+/// 本地已安装或手动选择的应用程序信息
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InstalledAppInfo {
+    /// 应用展示名（如 "Visual Studio Code" / "Telegram"）
+    pub name: String,
+    /// 供 sing-box process_name 匹配使用的实际进程名（如 "studio" / "Telegram" / "chrome.exe"）
+    pub process_name: String,
+    /// 应用程序包或可执行文件完整路径
+    pub exe_path: String,
+    /// 原生应用图标 PNG Base64（可选）
+    pub icon_base64: Option<String>,
+}
+
 #[cfg(target_os = "macos")]
 extern "C" {
     fn macos_get_app_icon_base64(exe_path: *const std::os::raw::c_char) -> *mut std::os::raw::c_char;
+    fn macos_pick_application_path() -> *mut std::os::raw::c_char;
+    fn macos_read_app_bundle_meta(app_bundle_path: *const std::os::raw::c_char) -> *mut std::os::raw::c_char;
     fn macos_free_string(ptr: *mut std::os::raw::c_char);
+}
+
+#[cfg(target_os = "macos")]
+fn macos_read_bundle_meta(app_dir: &std::path::Path) -> Option<(Option<String>, Option<String>)> {
+    let path_str = app_dir.to_str()?;
+    let c_path = std::ffi::CString::new(path_str).ok()?;
+    unsafe {
+        let res_ptr = macos_read_app_bundle_meta(c_path.as_ptr());
+        if res_ptr.is_null() {
+            return None;
+        }
+        let raw = std::ffi::CStr::from_ptr(res_ptr)
+            .to_str()
+            .ok()
+            .map(|s| s.to_string());
+        macos_free_string(res_ptr);
+        let raw = raw?;
+        let mut parts = raw.splitn(2, '\t');
+        let exec = parts
+            .next()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let display = parts
+            .next()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Some((exec, display))
+    }
+}
+
+/// 从 XML plist 文本中解析指定 key 对应的首个 `<string>` 值
+pub fn parse_xml_plist_string_value(xml: &str, key: &str) -> Option<String> {
+    let needle = format!("<key>{}</key>", key);
+    let key_idx = xml.find(&needle)?;
+    let after_key = &xml[key_idx + needle.len()..];
+    // 跳过 key 与 value 之间的空白与注释，仅取紧随其后的标签
+    let trimmed = after_key.trim_start();
+    let rest = trimmed.strip_prefix("<string>")?;
+    let end_idx = rest.find("</string>")?;
+    let raw_val = rest[..end_idx].trim();
+    if raw_val.is_empty() {
+        return None;
+    }
+    let decoded = raw_val
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'");
+    let final_val = decoded.trim().to_string();
+    if final_val.is_empty() {
+        None
+    } else {
+        Some(final_val)
+    }
+}
+
+/// 从任意本地应用路径（macOS `.app` bundle 或可执行文件）解析 `InstalledAppInfo`
+pub fn resolve_app_from_path(path: &std::path::Path) -> Result<InstalledAppInfo, String> {
+    let raw_str = path.to_string_lossy();
+    if raw_str.trim().is_empty() || !path.exists() {
+        return Err("所选应用路径不存在".to_string());
+    }
+
+    let is_app_bundle = path.is_dir()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"));
+
+    if is_app_bundle {
+        let app_stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "无法识别应用程序名称".to_string())?;
+
+        let mut exec_name: Option<String> = None;
+        let mut display_name: Option<String> = None;
+
+        #[cfg(target_os = "macos")]
+        if let Some((native_exec, native_display)) = macos_read_bundle_meta(path) {
+            exec_name = native_exec;
+            display_name = native_display;
+        }
+
+        if exec_name.is_none() || display_name.is_none() {
+            let plist_path = path.join("Contents").join("Info.plist");
+            if let Ok(xml) = std::fs::read_to_string(&plist_path) {
+                if exec_name.is_none() {
+                    exec_name = parse_xml_plist_string_value(&xml, "CFBundleExecutable");
+                }
+                if display_name.is_none() {
+                    display_name = parse_xml_plist_string_value(&xml, "CFBundleDisplayName")
+                        .or_else(|| parse_xml_plist_string_value(&xml, "CFBundleName"));
+                }
+            }
+        }
+
+        // 若 Info.plist 未给出可执行文件名，则回退扫描 Contents/MacOS 目录首个常规非隐藏文件
+        if exec_name.is_none() {
+            let macos_dir = path.join("Contents").join("MacOS");
+            if let Ok(entries) = std::fs::read_dir(&macos_dir) {
+                let mut candidates: Vec<String> = entries
+                    .flatten()
+                    .filter_map(|entry| {
+                        let p = entry.path();
+                        if !p.is_file() {
+                            return None;
+                        }
+                        let name = p.file_name()?.to_str()?.to_string();
+                        if name.starts_with('.') {
+                            return None;
+                        }
+                        Some(name)
+                    })
+                    .collect();
+                candidates.sort();
+                exec_name = candidates.into_iter().next();
+            }
+        }
+
+        let process_name = exec_name.unwrap_or_else(|| app_stem.clone());
+        let name = display_name.unwrap_or(app_stem);
+        let candidate_exe = path.join("Contents").join("MacOS").join(&process_name);
+        let exe_path = if candidate_exe.exists() {
+            candidate_exe.to_string_lossy().to_string()
+        } else {
+            path.to_string_lossy().to_string()
+        };
+        let icon_base64 = get_native_app_icon(&exe_path);
+
+        return Ok(InstalledAppInfo {
+            name,
+            process_name,
+            exe_path,
+            icon_base64,
+        });
+    }
+
+    if path.is_dir() {
+        return Err("请选择应用程序或可执行文件，而非普通文件夹".to_string());
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "无法获取可执行文件名".to_string())?;
+
+    let display = if file_name.to_ascii_lowercase().ends_with(".exe") && file_name.len() > 4 {
+        file_name[..file_name.len() - 4].to_string()
+    } else {
+        file_name.clone()
+    };
+    let exe_path = path.to_string_lossy().to_string();
+    let icon_base64 = get_native_app_icon(&exe_path);
+
+    Ok(InstalledAppInfo {
+        name: display,
+        process_name: file_name,
+        exe_path,
+        icon_base64,
+    })
+}
+
+/// 弹出系统原生文件选择窗口手动挑选本地应用，用户取消时返回 `Ok(None)`
+pub fn pick_local_application() -> Result<Option<InstalledAppInfo>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let picked = unsafe {
+            let ptr = macos_pick_application_path();
+            if ptr.is_null() {
+                None
+            } else {
+                let s = std::ffi::CStr::from_ptr(ptr)
+                    .to_str()
+                    .ok()
+                    .map(|v| v.to_string());
+                macos_free_string(ptr);
+                s
+            }
+        };
+        return match picked {
+            Some(p) if !p.trim().is_empty() => {
+                resolve_app_from_path(std::path::Path::new(p.trim())).map(Some)
+            }
+            _ => Ok(None),
+        };
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+            Add-Type -AssemblyName System.Windows.Forms; \
+            $d = New-Object System.Windows.Forms.OpenFileDialog; \
+            $d.Title = '选择应用程序'; \
+            $d.Filter = '应用程序 (*.exe)|*.exe|所有文件 (*.*)|*.*'; \
+            if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }";
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.args(["-NoProfile", "-STA", "-Command", script]);
+        hide_window(&mut cmd);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("拉起系统文件选择框失败: {}", e))?;
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if stdout.is_empty() {
+            return Ok(None);
+        }
+        return resolve_app_from_path(std::path::Path::new(&stdout)).map(Some);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = std::process::Command::new("zenity")
+            .args(["--file-selection", "--title=选择应用程序"])
+            .output()
+        {
+            if out.status.success() {
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return if path.is_empty() {
+                    Ok(None)
+                } else {
+                    resolve_app_from_path(std::path::Path::new(&path)).map(Some)
+                };
+            }
+            return Ok(None);
+        }
+        if let Ok(out) = std::process::Command::new("kdialog")
+            .args(["--getopenfilename", ".", "--title", "选择应用程序"])
+            .output()
+        {
+            if out.status.success() {
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return if path.is_empty() {
+                    Ok(None)
+                } else {
+                    resolve_app_from_path(std::path::Path::new(&path)).map(Some)
+                };
+            }
+            return Ok(None);
+        }
+        return Err("当前桌面环境未安装文件选择器，请直接手动输入进程名".to_string());
+    }
+
+    #[allow(unreachable_code)]
+    Ok(None)
+}
+
+/// 扫描本地已安装应用程序列表（用于「添加应用」速选列表）
+pub fn get_installed_apps() -> Vec<InstalledAppInfo> {
+    let mut apps: Vec<InstalledAppInfo> = Vec::new();
+    let mut seen_proc_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut roots = vec![std::path::PathBuf::from("/Applications")];
+        if let Ok(home) = std::env::var("HOME") {
+            roots.push(std::path::PathBuf::from(home).join("Applications"));
+        }
+        roots.push(std::path::PathBuf::from("/System/Applications"));
+
+        let mut push_bundle = |bundle_path: &std::path::Path| {
+            if let Ok(info) = resolve_app_from_path(bundle_path) {
+                if seen_proc_names.insert(info.process_name.clone()) {
+                    apps.push(info);
+                }
+            }
+        };
+
+        for root in roots {
+            let Ok(entries) = std::fs::read_dir(&root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let is_app = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("app"));
+                if is_app {
+                    push_bundle(&path);
+                } else if let Ok(sub_entries) = std::fs::read_dir(&path) {
+                    // 仅再向下探测 1 层目录（如 /Applications/Utilities）
+                    for sub in sub_entries.flatten() {
+                        let sub_path = sub.path();
+                        if sub_path.is_dir()
+                            && sub_path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+                        {
+                            push_bundle(&sub_path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut roots: Vec<std::path::PathBuf> = Vec::new();
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Ok(val) = std::env::var(env_key) {
+                roots.push(std::path::PathBuf::from(val));
+            }
+        }
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            roots.push(std::path::PathBuf::from(local_app).join("Programs"));
+        }
+
+        let is_noisy_exe = |file_lower: &str| {
+            ["unins", "setup", "update", "crash", "helper", "elevat"]
+                .iter()
+                .any(|kw| file_lower.contains(kw))
+        };
+
+        let mut collect_dir = |dir: &std::path::Path, depth: u8| {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return Vec::new();
+            };
+            let mut sub_dirs = Vec::new();
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    if depth < 2 {
+                        sub_dirs.push(p);
+                    }
+                    continue;
+                }
+                let is_exe = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+                if !is_exe {
+                    continue;
+                }
+                let lower = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if is_noisy_exe(&lower) {
+                    continue;
+                }
+                if let Ok(info) = resolve_app_from_path(&p) {
+                    if seen_proc_names.insert(info.process_name.to_ascii_lowercase()) {
+                        apps.push(info);
+                    }
+                }
+            }
+            sub_dirs
+        };
+
+        for root in roots {
+            let level1 = collect_dir(&root, 1);
+            for sub in level1 {
+                let _ = collect_dir(&sub, 2);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut dirs = vec![std::path::PathBuf::from("/usr/share/applications")];
+        if let Ok(home) = std::env::var("HOME") {
+            dirs.push(std::path::PathBuf::from(home).join(".local/share/applications"));
+        }
+        for dir in dirs {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                    continue;
+                }
+                let Ok(content) = std::fs::read_to_string(&p) else {
+                    continue;
+                };
+                let mut in_entry = false;
+                let mut no_display = false;
+                let mut name: Option<String> = None;
+                let mut exec_raw: Option<String> = None;
+                for line in content.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with('[') {
+                        in_entry = trimmed == "[Desktop Entry]";
+                        continue;
+                    }
+                    if !in_entry || trimmed.starts_with('#') {
+                        continue;
+                    }
+                    if let Some(v) = trimmed.strip_prefix("NoDisplay=") {
+                        if v.trim().eq_ignore_ascii_case("true") {
+                            no_display = true;
+                        }
+                    } else if name.is_none() {
+                        if let Some(v) = trimmed.strip_prefix("Name=") {
+                            let val = v.trim();
+                            if !val.is_empty() {
+                                name = Some(val.to_string());
+                            }
+                        }
+                    } else if exec_raw.is_none() {
+                        if let Some(v) = trimmed.strip_prefix("Exec=") {
+                            let val = v.trim();
+                            if !val.is_empty() {
+                                exec_raw = Some(val.to_string());
+                            }
+                        }
+                    }
+                }
+                if no_display {
+                    continue;
+                }
+                if let (Some(disp), Some(exec_cmd)) = (name, exec_raw) {
+                    let first_token = exec_cmd
+                        .trim_start_matches('"')
+                        .split(['"', ' '])
+                        .find(|s| !s.is_empty())
+                        .unwrap_or("");
+                    let proc_name = std::path::Path::new(first_token)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if !proc_name.is_empty() && seen_proc_names.insert(proc_name.clone()) {
+                        apps.push(InstalledAppInfo {
+                            name: disp,
+                            process_name: proc_name,
+                            exe_path: first_token.to_string(),
+                            icon_base64: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    apps
 }
 
 /// 提取指定进程的原生系统图标 (PNG Base64)
@@ -302,5 +766,116 @@ pub fn get_active_processes() -> Vec<SystemProcess> {
     list.dedup_by(|a, b| a.name.eq_ignore_ascii_case(&b.name));
 
     list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_xml_plist_string_value, resolve_app_from_path};
+
+    fn unique_temp_dir(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "auroweave_process_test_{}_{}_{}",
+            label,
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).expect("创建临时测试目录失败");
+        dir
+    }
+
+    #[test]
+    fn parse_xml_plist_string_value_handles_standard_and_entities() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>studio</string>
+    <key>CFBundleDisplayName</key>
+    <string>Foo &amp; Bar &lt;Dev&gt;</string>
+    <key>EmptyKey</key>
+    <string>   </string>
+</dict>
+</plist>"#;
+        assert_eq!(
+            parse_xml_plist_string_value(xml, "CFBundleExecutable").as_deref(),
+            Some("studio")
+        );
+        assert_eq!(
+            parse_xml_plist_string_value(xml, "CFBundleDisplayName").as_deref(),
+            Some("Foo & Bar <Dev>")
+        );
+        assert_eq!(parse_xml_plist_string_value(xml, "EmptyKey"), None);
+        assert_eq!(parse_xml_plist_string_value(xml, "MissingKey"), None);
+    }
+
+    #[test]
+    fn resolve_app_from_path_reads_bundle_executable_and_display_name() {
+        let root = unique_temp_dir("bundle_plist");
+        let app_dir = root.join("Android Studio.app");
+        let contents = app_dir.join("Contents");
+        let macos_dir = contents.join("MacOS");
+        std::fs::create_dir_all(&macos_dir).unwrap();
+
+        let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDisplayName</key>
+    <string>Android Studio</string>
+    <key>CFBundleExecutable</key>
+    <string>studio</string>
+</dict>
+</plist>"#;
+        std::fs::write(contents.join("Info.plist"), plist).unwrap();
+        let bin_path = macos_dir.join("studio");
+        std::fs::write(&bin_path, b"#!/bin/sh\n").unwrap();
+
+        let resolved = resolve_app_from_path(&app_dir).expect("应成功解析 .app bundle");
+        assert_eq!(resolved.process_name, "studio");
+        assert_eq!(resolved.name, "Android Studio");
+        assert_eq!(resolved.exe_path, bin_path.to_string_lossy());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_app_from_path_falls_back_to_macos_binary_when_plist_missing() {
+        let root = unique_temp_dir("bundle_fallback");
+        let app_dir = root.join("MyTool.app");
+        let macos_dir = app_dir.join("Contents").join("MacOS");
+        std::fs::create_dir_all(&macos_dir).unwrap();
+        std::fs::write(macos_dir.join(".DS_Store"), b"").unwrap();
+        let bin_path = macos_dir.join("custom-bin");
+        std::fs::write(&bin_path, b"").unwrap();
+
+        let resolved = resolve_app_from_path(&app_dir).expect("应回退读取 Contents/MacOS 文件");
+        assert_eq!(resolved.process_name, "custom-bin");
+        assert_eq!(resolved.name, "MyTool");
+        assert_eq!(resolved.exe_path, bin_path.to_string_lossy());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_app_from_path_handles_exe_file_and_rejects_plain_dir() {
+        let root = unique_temp_dir("exe_and_dir");
+        let exe_file = root.join("Telegram.exe");
+        std::fs::write(&exe_file, b"").unwrap();
+
+        let resolved = resolve_app_from_path(&exe_file).expect("应解析 .exe 可执行文件");
+        assert_eq!(resolved.process_name, "Telegram.exe");
+        assert_eq!(resolved.name, "Telegram");
+        assert_eq!(resolved.exe_path, exe_file.to_string_lossy());
+
+        let plain_dir = root.join("NotAnApp");
+        std::fs::create_dir_all(&plain_dir).unwrap();
+        assert!(resolve_app_from_path(&plain_dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 

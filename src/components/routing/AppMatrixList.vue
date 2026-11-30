@@ -6,86 +6,99 @@
       <span>当前为系统代理模式：进程分流规则仅在 <strong>TUN 接管模式</strong> 下生效（系统代理下流量源进程是 sing-box 自身，无法按应用区分）。域名/IP 自定义规则不受影响。</span>
     </div>
 
-    <!-- 头部工具栏 -->
+    <!-- 头部工具栏：上行搜索与操作，下行分类筛选与系统进程开关 -->
     <div class="matrix-toolbar">
-      <!-- 搜索框 -->
-      <div class="search-box">
-        <BaseIcon name="Search" :size="14" class="search-icon" />
-        <input
-          v-model="searchQuery"
-          type="text"
-          placeholder="搜索应用名称、进程名或 PID..."
-        />
-        <button v-if="searchQuery" class="btn-clear" @click="searchQuery = ''"><BaseIcon name="X" :size="12" /></button>
+      <div class="toolbar-primary">
+        <!-- 搜索框 -->
+        <div class="search-box">
+          <BaseIcon name="Search" :size="14" class="search-icon" />
+          <input
+            v-model="searchQuery"
+            type="text"
+            placeholder="搜索应用名称、进程名或 PID..."
+          />
+          <button v-if="searchQuery" class="btn-clear" @click="searchQuery = ''"><BaseIcon name="X" :size="12" /></button>
+        </div>
+
+        <div class="toolbar-actions">
+          <button class="btn-refresh" @click="fetchData" :disabled="loading" title="刷新系统活跃进程">
+            <BaseIcon name="RefreshCw" :size="13" :class="{ spinning: loading }" />
+            <span>{{ loading ? '扫描中' : '刷新' }}</span>
+          </button>
+
+          <button class="btn-add-app" @click="openAddModal" title="从本地应用、已安装列表或进程名手动添加分流规则">
+            <BaseIcon name="Plus" :size="14" />
+            <span>添加应用</span>
+          </button>
+        </div>
       </div>
 
-      <!-- 分类胶囊过滤 -->
-      <div class="category-capsules">
-        <button
-          class="capsule"
-          :class="{ active: selectedCategory === 'all' && !filterCustomOnly }"
-          @click="selectCategory('all')"
-        >
-          <BaseIcon name="Layers" :size="13" /> 全量应用 ({{ filteredProcesses.length }})
-        </button>
+      <div class="toolbar-filters">
+        <!-- 分类胶囊过滤 -->
+        <div class="category-capsules">
+          <button
+            class="capsule"
+            :class="{ active: selectedCategory === 'all' && !filterCustomOnly }"
+            @click="selectCategory('all')"
+          >
+            <BaseIcon name="Layers" :size="12" /> 全部 ({{ filteredProcesses.length }})
+          </button>
 
-        <button
-          class="capsule active-rules"
-          :class="{ active: filterCustomOnly }"
-          @click="toggleCustomFilter"
-        >
-           <BaseIcon name="Star" :size="13" /> 独立绑定 ({{ customCount }})
-        </button>
+          <button
+            class="capsule active-rules"
+            :class="{ active: filterCustomOnly }"
+            @click="toggleCustomFilter"
+          >
+            <BaseIcon name="Star" :size="12" /> 已绑定 ({{ customCount }})
+          </button>
 
-        <button
-          class="capsule"
-          :class="{ active: selectedCategory === 'developer' }"
-          @click="selectCategory('developer')"
-        >
-           <BaseIcon name="Cpu" :size="13" /> 开发者
-        </button>
+          <span class="capsule-divider"></span>
 
-        <button
-          class="capsule"
-          :class="{ active: selectedCategory === 'browser' }"
-          @click="selectCategory('browser')"
-        >
-           <BaseIcon name="Globe" :size="13" /> 浏览器
-        </button>
+          <button
+            class="capsule"
+            :class="{ active: selectedCategory === 'developer' }"
+            @click="selectCategory('developer')"
+          >
+            <BaseIcon name="Cpu" :size="12" /> 开发者
+          </button>
 
-        <button
-          class="capsule"
-          :class="{ active: selectedCategory === 'social' }"
-          @click="selectCategory('social')"
-        >
-           <BaseIcon name="MessageSquare" :size="13" /> 社交
-        </button>
+          <button
+            class="capsule"
+            :class="{ active: selectedCategory === 'browser' }"
+            @click="selectCategory('browser')"
+          >
+            <BaseIcon name="Globe" :size="12" /> 浏览器
+          </button>
 
-        <button
-          class="capsule"
-          :class="{ active: selectedCategory === 'media' }"
-          @click="selectCategory('media')"
-        >
-           <BaseIcon name="Film" :size="13" /> 影音
-        </button>
+          <button
+            class="capsule"
+            :class="{ active: selectedCategory === 'social' }"
+            @click="selectCategory('social')"
+          >
+            <BaseIcon name="MessageSquare" :size="12" /> 社交
+          </button>
+
+          <button
+            class="capsule"
+            :class="{ active: selectedCategory === 'media' }"
+            @click="selectCategory('media')"
+          >
+            <BaseIcon name="Film" :size="12" /> 影音
+          </button>
+        </div>
+
+        <!-- 排除系统底层应用开关 -->
+        <label class="hide-system-toggle" title="勾选后将自动过滤排除 launchd、WindowServer 等海量系统后台守护进程，聚焦用户前台应用">
+          <input type="checkbox" v-model="hideSystemProcesses" />
+          <span>排除系统底层</span>
+        </label>
       </div>
-
-      <!-- 排除系统底层应用开关 -->
-      <label class="hide-system-toggle" title="勾选后将自动过滤排除 launchd、WindowServer 等海量系统后台守护进程，聚焦用户前台应用">
-        <input type="checkbox" v-model="hideSystemProcesses" />
-        <span>排除系统底层</span>
-      </label>
-
-      <button class="btn-refresh" @click="fetchData" :disabled="loading">
-        <span :class="{ spinning: loading }"></span>
-        <span>{{ loading ? '扫描中...' : '刷新进程' }}</span>
-      </button>
     </div>
 
     <!-- 规则语义说明 -->
     <div class="semantic-hint-banner">
       <BaseIcon name="Info" :size="13" />
-      <span>应用分流规则按进程名（process_name）生效，保存后将自动应用至该程序的所有前后台实例。</span>
+      <span>应用分流规则按进程名（process_name）生效，支持配置当前运行中进程或点击「添加应用」手动选择本地程序；保存后将自动应用至该程序的所有前后台实例。</span>
     </div>
 
     <!-- 进程列表区 -->
@@ -131,7 +144,14 @@
                   ({{ item.processName }})
                 </span>
                 <span
-                  v-if="item.instanceCount > 1"
+                  v-if="!item.running"
+                  class="pid-badge offline-badge"
+                  title="当前未启动，规则已配置并将在该应用启动后生效"
+                >
+                  未运行
+                </span>
+                <span
+                  v-else-if="item.instanceCount > 1"
                   class="pid-badge instance-badge"
                   :title="`共 ${item.instanceCount} 个运行实例 (PIDs: ${item.pids.slice(0, 10).join(', ')}${item.pids.length > 10 ? '...' : ''})`"
                 >
@@ -140,7 +160,7 @@
                 <span v-else class="pid-badge">PID {{ item.pids[0] }}</span>
               </div>
               <div class="path-row" :title="item.proc.exe_path">
-                {{ item.proc.exe_path || '系统常驻后台进程' }}
+                {{ item.proc.exe_path || (item.running ? '系统常驻后台进程' : '手动配置（当前未运行）') }}
               </div>
             </div>
           </div>
@@ -161,6 +181,17 @@
         </div>
       </div>
     </div>
+
+    <!-- 手动添加应用分流弹窗 -->
+    <AddAppRuleModal
+      :visible="showAddModal"
+      :installed-apps="installedApps"
+      :loading-installed="loadingInstalled"
+      :app-rules="appRules"
+      @close="showAddModal = false"
+      @submit="handleAddAppSubmit"
+      @refresh-installed="fetchInstalledApps(true)"
+    />
   </div>
 </template>
 
@@ -169,14 +200,17 @@ import BaseIcon from "@/components/common/BaseIcon.vue";
 import { ref, computed, onMounted, onActivated } from "vue";
 import {
   getSystemProcesses,
+  getInstalledApps,
   getAppRules,
   saveAppRule,
   type SystemProcessItem,
+  type InstalledAppItem,
 } from "@/api/ipc/routing";
 import { parseProcessInfo, type ParsedAppInfo } from "@/utils/process-helper";
 import { useToast } from "@/composables/useToast";
 import { useSettingsStore } from "@/stores/settings.store";
 import OutboundSelector from "./OutboundSelector.vue";
+import AddAppRuleModal from "./AddAppRuleModal.vue";
 import { groupDisplayName } from "@/utils/region";
 
 interface GroupedAppProcess {
@@ -185,16 +219,26 @@ interface GroupedAppProcess {
   appInfo: ParsedAppInfo;
   pids: number[];
   instanceCount: number;
+  running: boolean;
 }
 
+const emit = defineEmits<{
+  (e: "rules-changed"): void;
+}>();
+
 const processes = ref<SystemProcessItem[]>([]);
+const installedApps = ref<InstalledAppItem[]>([]);
 const appRules = ref<Record<string, string>>({});
+const manualAppMetaMap = ref<Record<string, InstalledAppItem>>({});
 const searchQuery = ref("");
 const filterCustomOnly = ref(false);
 const selectedCategory = ref<string>("all");
 // 排除系统底层应用选项（默认开启，提升体验）
 const hideSystemProcesses = ref(true);
 const loading = ref(false);
+const loadingInstalled = ref(false);
+const installedLoadedOnce = ref(false);
+const showAddModal = ref(false);
 const toast = useToast();
 const settingsStore = useSettingsStore();
 
@@ -203,7 +247,7 @@ const tunEnabled = computed(() => settingsStore.settings.tun_enabled);
 
 const customCount = computed(() => Object.keys(appRules.value).length);
 
-/** 按应用进程名聚合进程，合并多实例避免界面刷屏，保持与 sing-box process_name 规则语义统一 */
+/** 按应用进程名聚合运行进程，并补充已绑定规则但当前未运行的手动应用 */
 const enhancedList = computed<GroupedAppProcess[]>(() => {
   const map = new Map<string, GroupedAppProcess>();
 
@@ -225,11 +269,57 @@ const enhancedList = computed<GroupedAppProcess[]>(() => {
         appInfo: parseProcessInfo(proc.name, proc.exe_path),
         pids: [proc.pid],
         instanceCount: 1,
+        running: true,
       });
     }
   }
 
-  return Array.from(map.values());
+  // 建立进程名 -> 本地应用元数据索引（弹窗手动挑选的非标准目录应用优先级最高）
+  const metaIndex = new Map<string, InstalledAppItem>();
+  for (const app of installedApps.value) {
+    if (!metaIndex.has(app.process_name)) {
+      metaIndex.set(app.process_name, app);
+    }
+  }
+  for (const [procName, app] of Object.entries(manualAppMetaMap.value)) {
+    metaIndex.set(procName, app);
+  }
+
+  // 合并已绑定分流规则但当前未启动的应用，防止退出后从列表和「独立绑定」视图中消失
+  for (const procName of Object.keys(appRules.value)) {
+    if (map.has(procName)) {
+      continue;
+    }
+    const meta = metaIndex.get(procName);
+    const exePath = meta?.exe_path || "";
+    const parsed = parseProcessInfo(procName, exePath);
+    if (!parsed.isKnownApp && meta?.name) {
+      parsed.displayName = meta.name;
+    }
+    map.set(procName, {
+      processName: procName,
+      proc: {
+        pid: 0,
+        name: procName,
+        exe_path: exePath,
+        icon_base64: meta?.icon_base64,
+      },
+      appInfo: parsed,
+      pids: [],
+      instanceCount: 0,
+      running: false,
+    });
+  }
+
+  const list = Array.from(map.values());
+  list.sort((a, b) => {
+    const aHasRule = Boolean(appRules.value[a.processName]);
+    const bHasRule = Boolean(appRules.value[b.processName]);
+    if (aHasRule !== bHasRule) return aHasRule ? -1 : 1;
+    if (a.running !== b.running) return a.running ? -1 : 1;
+    return a.appInfo.displayName.toLowerCase().localeCompare(b.appInfo.displayName.toLowerCase());
+  });
+  return list;
 });
 
 function isSystemDaemon(item: GroupedAppProcess): boolean {
@@ -312,6 +402,23 @@ function toggleCustomFilter() {
   }
 }
 
+async function fetchInstalledApps(force = false) {
+  if (loadingInstalled.value) return;
+  if (!force && installedLoadedOnce.value) return;
+  loadingInstalled.value = true;
+  try {
+    const res = await getInstalledApps();
+    if (res.success && res.data) {
+      installedApps.value = res.data;
+      installedLoadedOnce.value = true;
+    }
+  } catch {
+    // 扫描已安装应用失败时静默降级，用户仍可通过本地文件选择器或手动输入进程名添加
+  } finally {
+    loadingInstalled.value = false;
+  }
+}
+
 async function fetchData() {
   loading.value = true;
   const [procRes, ruleRes] = await Promise.all([
@@ -326,19 +433,67 @@ async function fetchData() {
     appRules.value = ruleRes.data;
   }
   loading.value = false;
+  if (!installedLoadedOnce.value) {
+    void fetchInstalledApps(false);
+  }
 }
 
-async function handleRuleChange(processName: string, outboundTag: string) {
+function openAddModal() {
+  showAddModal.value = true;
+  if (!installedLoadedOnce.value && !loadingInstalled.value) {
+    void fetchInstalledApps(false);
+  }
+}
+
+async function handleRuleChange(processName: string, outboundTag: string): Promise<boolean> {
+  const prevVal = appRules.value[processName];
   if (!outboundTag || outboundTag === "default") {
     delete appRules.value[processName];
   } else {
     appRules.value[processName] = outboundTag;
   }
-  await saveAppRule(processName, outboundTag);
+
+  try {
+    const res = await saveAppRule(processName, outboundTag);
+    if (!res.success) {
+      if (prevVal === undefined) {
+        delete appRules.value[processName];
+      } else {
+        appRules.value[processName] = prevVal;
+      }
+      toast.error("保存失败", res.error || "应用分流规则更新失败");
+      return false;
+    }
+  } catch (err: any) {
+    if (prevVal === undefined) {
+      delete appRules.value[processName];
+    } else {
+      appRules.value[processName] = prevVal;
+    }
+    toast.error("保存失败", err?.message || "应用分流规则更新失败");
+    return false;
+  }
+
+  emit("rules-changed");
   toast.success(
     "应用分流已更新",
-    `[${processName}] → ${outboundTag ? groupDisplayName(outboundTag) : '默认策略'}`
+    `[${processName}] → ${outboundTag && outboundTag !== "default" ? groupDisplayName(outboundTag) : "默认策略"}`
   );
+  return true;
+}
+
+async function handleAddAppSubmit(payload: {
+  processName: string;
+  outboundTag: string;
+  resolvedApp?: InstalledAppItem | null;
+}) {
+  if (payload.resolvedApp) {
+    manualAppMetaMap.value[payload.processName] = payload.resolvedApp;
+  }
+  const ok = await handleRuleChange(payload.processName, payload.outboundTag);
+  if (ok) {
+    showAddModal.value = false;
+  }
 }
 
 onMounted(() => {
@@ -354,17 +509,38 @@ onActivated(() => {
 .app-matrix-container {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
   height: 100%;
   overflow: hidden;
 }
 
 .matrix-toolbar {
   display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: 8px;
   flex-shrink: 0;
+}
+
+.toolbar-primary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+
+.toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.toolbar-filters {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 /* 系统代理模式下的进程分流提示横幅 */
@@ -404,7 +580,7 @@ onActivated(() => {
 
 .search-box {
   flex: 1;
-  min-width: 200px;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -454,7 +630,18 @@ onActivated(() => {
   flex-wrap: wrap;
 }
 
+.capsule-divider {
+  width: 1px;
+  height: 14px;
+  background: var(--border-normal);
+  margin: 0 2px;
+}
+
 .capsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
   padding: 4px 10px;
   border-radius: 14px;
   background: var(--surface-raised);
@@ -484,7 +671,7 @@ onActivated(() => {
 }
 
 .hide-system-toggle {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 5px;
   font-size: 11px;
@@ -495,6 +682,8 @@ onActivated(() => {
   background: var(--surface-raised);
   border: 1px solid var(--border-normal);
   border-radius: 7px;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .hide-system-toggle input {
@@ -507,7 +696,7 @@ onActivated(() => {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 5px 10px;
+  padding: 6px 11px;
   background: var(--surface-raised);
   border: 1px solid var(--border-normal);
   border-radius: 8px;
@@ -515,11 +704,33 @@ onActivated(() => {
   font-size: 11.5px;
   cursor: pointer;
   transition: all 0.15s;
+  white-space: nowrap;
 }
 
 .btn-refresh:hover:not(:disabled) {
   background: var(--surface-hover);
   color: var(--text-primary);
+}
+
+.btn-add-app {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 12px;
+  background: var(--accent-cyan-vivid);
+  border: 1px solid var(--accent-cyan-vivid);
+  border-radius: 8px;
+  color: var(--text-on-cyan-grad);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s;
+  white-space: nowrap;
+}
+
+.btn-add-app:hover {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
 }
 
 .spinning {
@@ -560,7 +771,6 @@ onActivated(() => {
   border-radius: 12px;
   gap: 14px;
   transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
-  flex-shrink: 0;
 }
 
 .process-card:hover {
@@ -643,6 +853,13 @@ onActivated(() => {
 .pid-badge.instance-badge {
   background: color-mix(in srgb, var(--accent-cyan-vivid) 14%, transparent);
   color: var(--accent-cyan-vivid);
+  font-weight: 500;
+  cursor: help;
+}
+
+.pid-badge.offline-badge {
+  background: color-mix(in srgb, var(--accent-orange) 12%, transparent);
+  color: var(--accent-orange);
   font-weight: 500;
   cursor: help;
 }
