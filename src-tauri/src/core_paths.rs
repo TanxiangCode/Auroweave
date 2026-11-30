@@ -16,7 +16,10 @@
 /// 重要：GUI 与服务端（AuroDaemon）共用同一份数据根目录，因此两边
 /// 看到的是同一个 bin/，这是"GUI 写 staging + manifest、服务重启时自更新"
 /// 能够成立的前提。
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 /// 内核二进制所在目录（各平台统一）
 ///
@@ -35,6 +38,70 @@ pub fn is_valid_version(v: &str) -> bool {
         && v.starts_with(|c: char| c.is_ascii_digit())
 }
 
+/// 解析语义化版本三元组 `(major, minor, patch)`（忽略前导 `v`/`V` 与预发布后缀）
+pub(crate) fn parse_semver_tuple(ver: &str) -> Option<(u32, u32, u32)> {
+    let s = ver.trim().trim_start_matches(['v', 'V']);
+    let mut parts = s
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|p| !p.is_empty());
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = parts.next()?.parse::<u32>().ok()?;
+    Some((major, minor, patch))
+}
+
+/// 从内核文件名提取版本号（兼容 `sing-box-1.14.0` 等历史带版本号命名；无后缀的 `sing-box` 返回 `None`）
+fn extract_version_from_filename(path: &Path) -> Option<(u32, u32, u32)> {
+    let name = path.file_name()?.to_string_lossy();
+    let lower = name.to_ascii_lowercase();
+    let rest = lower.strip_prefix("sing-box-")?;
+    parse_semver_tuple(rest)
+}
+
+/// 按 `(路径, 文件大小, 修改时间)` 缓存内核实测版本号，避免每次调用都 fork 子进程
+fn probe_binary_version_cached(path: &Path) -> Option<(u32, u32, u32)> {
+    static VERSION_CACHE: OnceLock<
+        Mutex<HashMap<(PathBuf, u64, SystemTime), Option<(u32, u32, u32)>>>,
+    > = OnceLock::new();
+
+    let meta = std::fs::metadata(path).ok()?;
+    let len = meta.len();
+    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    let key = (path.to_path_buf(), len, mtime);
+
+    let cache = VERSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied() {
+        return cached;
+    }
+
+    let mut cmd = std::process::Command::new(path);
+    cmd.arg("version");
+    crate::system::process::hide_window(&mut cmd);
+
+    let probed = cmd.output().ok().and_then(|out| {
+        if !out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("sing-box version ") {
+                if let Some(ver) = rest.split_whitespace().next().and_then(parse_semver_tuple) {
+                    return Some(ver);
+                }
+            }
+        }
+        None
+    });
+
+    let resolved = probed.or_else(|| extract_version_from_filename(path));
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, resolved);
+    resolved
+}
+
 /// 统一的内核可执行文件名（跨平台与各生命周期统一移除版本号后缀）
 /// Windows 为 `sing-box.exe`，Unix/macOS/Linux 为 `sing-box`
 pub fn core_file_name(_version: &str) -> String {
@@ -45,57 +112,57 @@ pub fn core_file_name(_version: &str) -> String {
     }
 }
 
-
-/// 读取侧唯一入口：解析当前应当使用的内核二进制
-///
-/// 策略：在候选目录中收集所有内核本体，按修改时间取最新。
-/// "取最新"而非"精确匹配某个版本"是为了兼容历史遗留的各种命名。
-///
-/// 候选目录顺序即优先级，命中高优先级目录后不再下探，
-/// 保证开发环境 sidecar-bin 的覆盖语义生效：
-///   1. 开发环境 sidecar-bin
-///   2. 可执行文件同目录（安装后的标准位置）
-///   3. 数据根 bin/（服务模式与 macOS 数据目录）
-pub fn resolve_core_binary() -> Option<PathBuf> {
-    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
-
-    #[cfg(target_os = "windows")]
-    {
-        candidate_dirs.push(PathBuf::from("src-tauri/sidecar-bin/windows-x64"));
-        candidate_dirs.push(PathBuf::from("sidecar-bin/windows-x64"));
-    }
+/// 根据当前可执行文件路径推导应用包内随附的资源目录（如 macOS `.app/Contents/Resources/sidecar-bin/<arch>`）
+fn bundled_resources_core_dirs(exe_path: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
     #[cfg(target_os = "macos")]
     {
-        candidate_dirs.push(PathBuf::from("src-tauri/sidecar-bin/macos-arm64"));
-        candidate_dirs.push(PathBuf::from("src-tauri/sidecar-bin/macos-amd64"));
-        candidate_dirs.push(PathBuf::from("sidecar-bin/macos-arm64"));
-        candidate_dirs.push(PathBuf::from("sidecar-bin/macos-amd64"));
+        if let Some(contents_dir) = exe_path.parent().and_then(|p| p.parent()) {
+            if contents_dir.file_name().and_then(|n| n.to_str()) == Some("Contents") {
+                let base = contents_dir.join("Resources").join("sidecar-bin");
+                #[cfg(target_arch = "aarch64")]
+                let arches = ["macos-arm64", "macos-amd64"];
+                #[cfg(not(target_arch = "aarch64"))]
+                let arches = ["macos-amd64", "macos-arm64"];
+                for arch in arches {
+                    dirs.push(base.join(arch));
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(exe_dir) = exe_path.parent() {
+            dirs.push(exe_dir.join("sidecar-bin").join("windows-x64"));
+        }
     }
     #[cfg(target_os = "linux")]
     {
-        candidate_dirs.push(PathBuf::from("src-tauri/sidecar-bin/linux-x86_64"));
-        candidate_dirs.push(PathBuf::from("src-tauri/sidecar-bin/linux-aarch64"));
-        candidate_dirs.push(PathBuf::from("sidecar-bin/linux-x86_64"));
-        candidate_dirs.push(PathBuf::from("sidecar-bin/linux-aarch64"));
-    }
-
-    if let Ok(exe_path) = std::env::current_exe() {
         if let Some(exe_dir) = exe_path.parent() {
-            candidate_dirs.push(exe_dir.to_path_buf());
+            let base = exe_dir.join("sidecar-bin");
+            #[cfg(target_arch = "aarch64")]
+            let arches = ["linux-aarch64", "linux-x86_64"];
+            #[cfg(not(target_arch = "aarch64"))]
+            let arches = ["linux-x86_64", "linux-aarch64"];
+            for arch in arches {
+                dirs.push(base.join(arch));
+            }
         }
     }
-    candidate_dirs.push(bin_dir());
+    dirs
+}
 
-    let mut latest_path: Option<PathBuf> = None;
-    let mut latest_time = std::time::SystemTime::UNIX_EPOCH;
-
-    for dir in candidate_dirs {
+/// 在给定目录列表中按顺序定位最新的内核本体（命中首个非空目录后即返回）
+fn latest_core_in_dirs(dirs: &[PathBuf]) -> Option<(PathBuf, SystemTime)> {
+    for dir in dirs {
         if !dir.is_dir() {
             continue;
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
+        let mut latest_path: Option<PathBuf> = None;
+        let mut latest_time = SystemTime::UNIX_EPOCH;
         for entry in entries.flatten() {
             let path = entry.path();
             if !path.is_file() {
@@ -106,26 +173,109 @@ pub fn resolve_core_binary() -> Option<PathBuf> {
                 continue;
             }
             if let Ok(meta) = std::fs::metadata(&path) {
-                if let Ok(modified) = meta.modified() {
-                    if modified > latest_time {
-                        latest_time = modified;
-                        latest_path = Some(path);
-                    }
+                let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                if latest_path.is_none() || modified > latest_time {
+                    latest_time = modified;
+                    latest_path = Some(path);
                 }
             }
         }
-        if latest_path.is_some() {
-            break;
+        if let Some(path) = latest_path {
+            return Some((path, latest_time));
         }
     }
+    None
+}
 
-    let path = latest_path?;
-    let abs = if path.is_absolute() {
-        path
+/// 在应用包随附内核与数据目录已安装内核之间择优：
+/// - 两者均有版本号时，仅当打包版本严格更新（`bundled > installed`）才升级，
+///   同版本或在线升级过更高版本时优先保留已赋权的 `bin/` 内核，避免重复拷文件与重弹密码框；
+/// - 任一方缺失版本号时按修改时间比对（仅当 `bundled > installed` 才替换）。
+fn select_preferred_by_version_and_mtime(
+    bundled: (PathBuf, Option<(u32, u32, u32)>, SystemTime),
+    installed: (PathBuf, Option<(u32, u32, u32)>, SystemTime),
+) -> PathBuf {
+    let (bundled_path, bundled_ver, bundled_mtime) = bundled;
+    let (installed_path, installed_ver, installed_mtime) = installed;
+    match (bundled_ver, installed_ver) {
+        (Some(bv), Some(iv)) => {
+            if bv > iv {
+                bundled_path
+            } else {
+                installed_path
+            }
+        }
+        _ => {
+            if bundled_mtime > installed_mtime {
+                bundled_path
+            } else {
+                installed_path
+            }
+        }
+    }
+}
+
+/// 读取侧唯一入口：解析当前应当使用的内核二进制
+///
+/// 优先级：
+///   1. 开发环境 `src-tauri/sidecar-bin/` 或 `sidecar-bin/`（命中即返回，确保本地开发与测试覆盖生效）
+///   2. 生产环境比较「应用包随附内核（exe 同目录 / `.app/Contents/Resources/sidecar-bin/`）」
+///      与「数据根 `bin/` 已安装内核」，按版本（次选 mtime）择优，兼顾 App 升级同步与在线更新不降级。
+pub fn resolve_core_binary() -> Option<PathBuf> {
+    let mut dev_dirs: Vec<PathBuf> = Vec::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        dev_dirs.push(PathBuf::from("src-tauri/sidecar-bin/windows-x64"));
+        dev_dirs.push(PathBuf::from("sidecar-bin/windows-x64"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        dev_dirs.push(PathBuf::from("src-tauri/sidecar-bin/macos-arm64"));
+        dev_dirs.push(PathBuf::from("src-tauri/sidecar-bin/macos-amd64"));
+        dev_dirs.push(PathBuf::from("sidecar-bin/macos-arm64"));
+        dev_dirs.push(PathBuf::from("sidecar-bin/macos-amd64"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        dev_dirs.push(PathBuf::from("src-tauri/sidecar-bin/linux-x86_64"));
+        dev_dirs.push(PathBuf::from("src-tauri/sidecar-bin/linux-aarch64"));
+        dev_dirs.push(PathBuf::from("sidecar-bin/linux-x86_64"));
+        dev_dirs.push(PathBuf::from("sidecar-bin/linux-aarch64"));
+    }
+
+    let selected = if let Some((dev_path, _)) = latest_core_in_dirs(&dev_dirs) {
+        dev_path
+    } else {
+        let mut bundled_dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(exe_dir) = exe_path.parent() {
+                bundled_dirs.push(exe_dir.to_path_buf());
+            }
+            bundled_dirs.extend(bundled_resources_core_dirs(&exe_path));
+        }
+
+        let bundled = latest_core_in_dirs(&bundled_dirs);
+        let installed = latest_core_in_dirs(&[bin_dir()]);
+
+        match (bundled, installed) {
+            (Some((bp, bm)), Some((ip, im))) => {
+                let bv = probe_binary_version_cached(&bp);
+                let iv = probe_binary_version_cached(&ip);
+                select_preferred_by_version_and_mtime((bp, bv, bm), (ip, iv, im))
+            }
+            (Some((bp, _)), None) => bp,
+            (None, Some((ip, _))) => ip,
+            (None, None) => return None,
+        }
+    };
+
+    let abs = if selected.is_absolute() {
+        selected
     } else {
         std::env::current_dir()
-            .map(|cwd| cwd.join(&path))
-            .unwrap_or(path)
+            .map(|cwd| cwd.join(&selected))
+            .unwrap_or(selected)
     };
     Some(std::fs::canonicalize(&abs).unwrap_or(abs))
 }
@@ -302,5 +452,100 @@ mod tests {
         };
         assert_eq!(core_file_name("1.14.2"), expected_stable);
         assert!(is_core_file_name(expected_stable));
+    }
+
+    #[test]
+    fn parse_semver_tuple_and_filename_extraction() {
+        assert_eq!(parse_semver_tuple("1.14.2"), Some((1, 14, 2)));
+        assert_eq!(parse_semver_tuple("v1.14.0-beta.1"), Some((1, 14, 0)));
+        assert_eq!(parse_semver_tuple("invalid"), None);
+
+        assert_eq!(
+            extract_version_from_filename(Path::new("/tmp/sing-box-1.14.0")),
+            Some((1, 14, 0))
+        );
+        assert_eq!(
+            extract_version_from_filename(Path::new("sing-box-1.14.2.exe")),
+            Some((1, 14, 2))
+        );
+        assert_eq!(
+            extract_version_from_filename(Path::new("/tmp/sing-box")),
+            None
+        );
+    }
+
+    #[test]
+    fn bundled_resources_core_dirs_resolves_macos_app_bundle() {
+        #[cfg(target_os = "macos")]
+        {
+            let dirs = bundled_resources_core_dirs(Path::new(
+                "/Applications/Auroweave.app/Contents/MacOS/auroweave",
+            ));
+            assert!(
+                dirs.contains(&PathBuf::from(
+                    "/Applications/Auroweave.app/Contents/Resources/sidecar-bin/macos-arm64"
+                )),
+                "实际目录: {:?}",
+                dirs
+            );
+            assert!(dirs.contains(&PathBuf::from(
+                "/Applications/Auroweave.app/Contents/Resources/sidecar-bin/macos-amd64"
+            )));
+            // 非 .app 目录不应推导伪 Resources 路径
+            assert!(
+                bundled_resources_core_dirs(Path::new("/tmp/target/debug/auroweave")).is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn preferred_core_selection_upgrades_old_and_keeps_equal_or_newer_installed() {
+        let older_t = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        let newer_t = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(200);
+        let bundled = PathBuf::from("/Applications/Auroweave.app/Contents/Resources/sidecar-bin/macos-arm64/sing-box");
+        let installed = PathBuf::from("/Users/tester/Library/Application Support/Auroweave/bin/sing-box-1.14.0");
+
+        // 1. 应用包内核 (1.14.2) > bin/ 已安装旧核 (1.14.0) → 升级选择应用包内核
+        assert_eq!(
+            select_preferred_by_version_and_mtime(
+                (bundled.clone(), Some((1, 14, 2)), older_t),
+                (installed.clone(), Some((1, 14, 0)), newer_t),
+            ),
+            bundled
+        );
+
+        // 2. 同版本 (1.14.2 == 1.14.2) → 保留已赋权的 bin/ 内核，避免重复复制与重弹密码
+        assert_eq!(
+            select_preferred_by_version_and_mtime(
+                (bundled.clone(), Some((1, 14, 2)), newer_t),
+                (installed.clone(), Some((1, 14, 2)), older_t),
+            ),
+            installed
+        );
+
+        // 3. 在线升级过更新内核 (1.14.4 > 1.14.2) → 绝不降级
+        assert_eq!(
+            select_preferred_by_version_and_mtime(
+                (bundled.clone(), Some((1, 14, 2)), newer_t),
+                (installed.clone(), Some((1, 14, 4)), older_t),
+            ),
+            installed
+        );
+
+        // 4. 任一方无版本号时按修改时间兜底（仅当随附更新时升级）
+        assert_eq!(
+            select_preferred_by_version_and_mtime(
+                (bundled.clone(), None, newer_t),
+                (installed.clone(), Some((1, 14, 0)), older_t),
+            ),
+            bundled
+        );
+        assert_eq!(
+            select_preferred_by_version_and_mtime(
+                (bundled, None, older_t),
+                (installed.clone(), Some((1, 14, 0)), newer_t),
+            ),
+            installed
+        );
     }
 }

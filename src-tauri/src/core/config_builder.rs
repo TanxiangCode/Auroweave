@@ -39,6 +39,10 @@ pub const DEFAULT_NODE_CONNECT_TIMEOUT: &str = "4s";
 /// 节点出站域名解析单次超时（限制 bootstrap 偶发卡顿导致的拨号停滞）
 pub const DEFAULT_NODE_RESOLVER_TIMEOUT: &str = "3s";
 
+/// 节点出站域名解析短 TTL（秒）：突发建连命中本地缓存避免每次拨号都发远程 DoH，
+/// 同时将瞬时 NXDOMAIN 负缓存与机场动态 IP 轮换窗口限制在 20 秒内
+pub const DEFAULT_NODE_RESOLVER_REWRITE_TTL: u32 = 20;
+
 /// 生成最小默认配置（无代理节点时使用）
 ///
 /// 当用户尚未导入订阅时，生成一个仅包含 direct/block 出站的基础配置，
@@ -329,9 +333,9 @@ impl ConfigBuilder {
 
             let mut raw_json = out.raw_json.clone();
             raw_json["tag"] = json!(tag);
-            // P0 修复（2026-09-27）+ DNS 防负缓存加固：
-            // 显式绑定 domain_resolver={server: "bootstrap", disable_cache: true, timeout: "3s"} 并补齐 connect_timeout="4s"。
-            // 不直接绑字符串 "bootstrap"，避免短 TTL 节点域名的瞬时 NXDOMAIN 被 sing-box 缓存为长期 0ms 失败。
+            // P0 修复（2026-09-27）+ DNS 短 TTL 缓存加固：
+            // 显式绑定 domain_resolver={server: "bootstrap", rewrite_ttl: 20, disable_optimistic_cache: true, timeout: "3s"} 并补齐 connect_timeout="4s"。
+            // 既让突发并发拨号命中本地缓存减少 DoH 拥堵，又将瞬时 NXDOMAIN 负缓存与 IP 轮换窗口控制在 20 秒内。
             apply_node_dial_defaults(&mut raw_json, Some(&out.r#type), false);
             // 防御性校验与规范化：确保 outbound server_ports 严格符合 sing-box 规范
             crate::core::parser::sanitize_outbound_server_ports(&mut raw_json, out.server_port);
@@ -736,11 +740,12 @@ pub fn patch_auto_selector_interrupt_setting(outbounds: &mut [Value]) -> bool {
     modified
 }
 
-/// 节点出站标准 `domain_resolver`：显式关闭负缓存并限制单次解析超时
+/// 节点出站标准 `domain_resolver`：单 server 约束下采用 20s 短 TTL 缓存 + 禁用乐观缓存 + 3s 单次解析超时
 pub fn canonical_node_domain_resolver() -> Value {
     json!({
         "server": "bootstrap",
-        "disable_cache": true,
+        "rewrite_ttl": DEFAULT_NODE_RESOLVER_REWRITE_TTL,
+        "disable_optimistic_cache": true,
         "timeout": DEFAULT_NODE_RESOLVER_TIMEOUT
     })
 }
@@ -757,7 +762,7 @@ pub fn is_proxy_node_outbound_type(otype: &str) -> bool {
 /// 为实体代理节点补齐或升级 `domain_resolver` 与 `connect_timeout` 默认值
 ///
 /// - `preserve_explicit_resolver == true` 时保留订阅自带的非 `bootstrap` 解析器；
-///   若缺失或仍为旧版纯字符串 `"bootstrap"`，升级为关闭负缓存的 `canonical_node_domain_resolver()`。
+///   若缺失、仍为旧版纯字符串 `"bootstrap"` 或旧版 `bootstrap` 配置对象，升级为 `canonical_node_domain_resolver()`。
 /// - 除 legacy `wireguard` 外，若缺失或为空 `connect_timeout`，统一写入 `"4s"`。
 pub fn apply_node_dial_defaults(
     raw: &mut Value,
@@ -3055,7 +3060,7 @@ mod tests {
         assert_eq!(
             node["domain_resolver"],
             canonical_node_domain_resolver(),
-            "节点出站必须显式绑定带 disable_cache 与 timeout 的 bootstrap（直连 DoH），否则 1.14 拒载或负缓存毒化"
+            "节点出站必须显式绑定带 20s 短 TTL、禁用乐观缓存与 3s timeout 的 bootstrap（直连 DoH）"
         );
         assert_eq!(
             node["connect_timeout"],
@@ -3406,6 +3411,20 @@ mod tests {
         assert!(apply_node_dial_defaults(&mut legacy, None, true));
         assert_eq!(legacy["domain_resolver"], canonical_node_domain_resolver());
         assert_eq!(legacy["connect_timeout"], DEFAULT_NODE_CONNECT_TIMEOUT);
+
+        // 旧版对象形态（disable_cache: true）也应平滑升级为带短 TTL 与禁用乐观缓存的新形态
+        let mut old_obj = json!({
+            "type": "anytls",
+            "tag": "n1_old",
+            "domain_resolver": {
+                "server": "bootstrap",
+                "disable_cache": true,
+                "timeout": "3s"
+            },
+            "connect_timeout": DEFAULT_NODE_CONNECT_TIMEOUT
+        });
+        assert!(apply_node_dial_defaults(&mut old_obj, None, true));
+        assert_eq!(old_obj["domain_resolver"], canonical_node_domain_resolver());
 
         let mut custom = json!({
             "type": "vless",

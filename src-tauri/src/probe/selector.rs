@@ -481,11 +481,24 @@ impl AutoSelector {
         );
     }
 
+    /// 获取切换互斥锁（供健康守卫在子组切换时与优选串行执行）
+    pub(crate) async fn acquire_switch_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.switch_lock.lock().await
+    }
+
+    /// 判断目标组当前是否处于自动选点器托管范围（`auto` / `*-auto` / `urltest` 型 `custom-*`）
+    pub async fn is_managed_group(&self, group: &str) -> bool {
+        let cfg = self.cfg.read().await;
+        is_managed_auto_group(group, &cfg)
+    }
+
     /// 记录一次外部故障转移（如健康守卫在子组内切换），刷新驻留计时避免兜底节点被过早切回
     pub async fn notify_external_failover(&self, group_tag: &str, to_node: &str, now: i64) {
         self.user_pins.write().await.remove(group_tag);
         *self.last_switch_at.write().await = Some(now);
-        if self.active_group.read().await.as_deref() == Some(group_tag) {
+        let is_active = self.active_group.read().await.as_deref() == Some(group_tag);
+        let is_managed = is_active || self.is_managed_group(group_tag).await;
+        if is_managed {
             *self.last_current.write().await = Some(to_node.to_string());
         }
     }
@@ -767,8 +780,14 @@ impl AutoSelector {
                     if *emergency {
                         // 仅在故障转移（当前节点已确认失效）时定向切断仍挂在旧节点上的连接；
                         // 常规优选与 fast 切换保留存量健康连接，避免长连接被无故打断。
+                        // 同步降级旧节点为 Cooling（作废延迟并刷新 last_failed_at）且将新节点置为 Active，
+                        // 防止健康守卫兜底轮换随后把刚判死的节点在数秒内弹回。
                         self.client.cleanup_failed_outbound_connections(from).await;
-                        self.table.write().await.record_failover(from, now);
+                        {
+                            let mut t = self.table.write().await;
+                            t.demote_failed_active(from, super::table::FailureClass::Unknown, now);
+                            t.pin_active_deferred(to, now);
+                        }
                         if *rtt_ms == 0 {
                             log::warn!(
                                 "[selector] 紧急回退：{} 已失效且无新鲜健康候选，{} -> {}（陈旧/未探测节点，试通）",
@@ -1810,6 +1829,79 @@ mod tests {
         sel.notify_user_selection("custom-Gemini可用", "NodeA").await;
         let d4 = sel.run_once().await;
         assert_eq!(d4, Decision::Hold, "驻留期内组内手选 pin 必须保护不被优选覆盖");
+
+        server.abort();
+        client.invalidate_proxies_snapshot();
+    }
+
+    #[tokio::test]
+    async fn emergency_failover_demotes_failed_node_and_prevents_immediate_bounce_back() {
+        let now = now_ms();
+        let root_now = Arc::new(std::sync::Mutex::new("auto".to_string()));
+        let mut init_groups = HashMap::new();
+        init_groups.insert(
+            "auto".to_string(),
+            (
+                "NodeA".to_string(),
+                vec!["NodeA".to_string(), "NodeB".to_string(), "NodeC".to_string()],
+            ),
+        );
+        let group_state = Arc::new(std::sync::Mutex::new(init_groups));
+        let put_calls = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let (addr, server) = spawn_multi_group_mock_clash_server(
+            root_now,
+            group_state,
+            put_calls,
+        )
+        .await;
+
+        let mut t = ProbeTable::new();
+        let members = vec![
+            "NodeA".to_string(),
+            "NodeB".to_string(),
+            "NodeC".to_string(),
+        ];
+        t.reset_to(&members, now - 60_000);
+        // NodeA 刚失败，NodeB 更早以前失败（但均在陈旧冷却期），NodeC 也健康可用
+        t.get_mut("NodeA")
+            .unwrap()
+            .record_failure(FailureClass::Timeout, now - 1000);
+        t.get_mut("NodeB")
+            .unwrap()
+            .record_failure(FailureClass::Timeout, now - 30_000);
+        t.get_mut("NodeC").unwrap().record_success(120, now);
+        let table = Arc::new(RwLock::new(t));
+
+        let client = Arc::new(ClashApiClient::new(Some(format!("http://{}", addr))));
+        client.invalidate_proxies_snapshot();
+        let sel = AutoSelector::new(cfg(), table.clone()).with_client(client.clone());
+        sel.set_members(members.clone()).await;
+
+        let d = sel.run_once().await;
+        assert!(
+            matches!(d, Decision::Switch { ref from, ref to, emergency: true, .. } if from == "NodeA" && to == "NodeC"),
+            "预期 emergency 故障转移 NodeA -> NodeC，实际 {:?}",
+            d
+        );
+
+        {
+            let tbl = table.read().await;
+            let node_a = tbl.get("NodeA").unwrap();
+            assert_eq!(node_a.tier, crate::probe::table::ProbeTier::Cooling);
+            assert!(node_a.rtt_ms.is_none(), "被淘汰节点延迟必须作废");
+            assert!(node_a.last_failed_at.is_some(), "必须刷新 last_failed_at");
+            assert_eq!(
+                tbl.get("NodeC").unwrap().tier,
+                crate::probe::table::ProbeTier::Active,
+                "新选中节点应同步置为 Active"
+            );
+            // 若 NodeC 随后在守卫端也失效，兜底轮换应优先尝试更久未失败的 NodeB，而不是刚被淘汰的 NodeA
+            assert_eq!(
+                tbl.fallback_rotation_candidate(&members, "NodeC").as_deref(),
+                Some("NodeB"),
+                "兜底轮换不得立即把刚淘汰的 NodeA 弹回"
+            );
+        }
 
         server.abort();
         client.invalidate_proxies_snapshot();

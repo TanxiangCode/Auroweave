@@ -55,9 +55,13 @@ pub struct ClashApiClient {
     base_override: Option<String>,
 }
 
-/// /proxies 全量快照（1s TTL；select_node 写后清除保证读到最新 now）
-static PROXIES_SNAPSHOT: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, Value)>>> =
-    std::sync::OnceLock::new();
+/// /proxies 全量快照（按 base_url 隔离的 1s TTL 缓存；select_node 写后清除对应实例快照保证读到最新 now）
+///
+/// 按 base_url 分桶：生产环境所有客户端共享同一 `127.0.0.1:<port>` 条目，
+/// 测试环境各自绑定随机端口的 mock server，并行测试时绝不互相串台。
+static PROXIES_SNAPSHOT: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Value)>>,
+> = std::sync::OnceLock::new();
 
 /// 延迟测试失败的分类（健康守卫据此区分「内核不可达」与「节点失败」）
 ///
@@ -184,17 +188,18 @@ impl ClashApiClient {
     /// 查找会在同一秒内重复拉取——1s 内直接复用同一份快照。
     /// （切换节点 select_node 后的读取不受影响：写后清缓存）
     pub async fn get_proxies(&self) -> Result<Value, AppError> {
-        let cache = PROXIES_SNAPSHOT.get_or_init(|| std::sync::Mutex::new(None));
+        let base = self.base_url();
+        let cache = PROXIES_SNAPSHOT.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
         {
             let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((ts, cached)) = guard.as_ref() {
+            if let Some((ts, cached)) = guard.get(&base) {
                 if ts.elapsed() < Duration::from_secs(1) {
                     return Ok(cached.clone());
                 }
             }
         }
 
-        let url = format!("{}/proxies", self.base_url());
+        let url = format!("{}/proxies", base);
         let resp = self.client.get(&url)
             .send().await
             .map_err(|e| AppError::Network(format!("ClashAPI 请求失败: {}", e)))?;
@@ -208,15 +213,16 @@ impl ClashApiClient {
         let val: Value = serde_json::from_str(&body)
             .map_err(|e| AppError::Network(format!("ClashAPI 解析 JSON 失败: {}", e)))?;
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some((std::time::Instant::now(), val.clone()));
+        guard.insert(base, (std::time::Instant::now(), val.clone()));
         Ok(val)
     }
 
-    /// 使 /proxies 快照失效（select_node 等写操作后调用，保证下次读到最新 now）
+    /// 使当前 base_url 对应的 /proxies 快照失效（select_node 等写操作后调用，保证下次读到最新 now）
     pub(crate) fn invalidate_proxies_snapshot(&self) {
-        let cache = PROXIES_SNAPSHOT.get_or_init(|| std::sync::Mutex::new(None));
+        let base = self.base_url();
+        let cache = PROXIES_SNAPSHOT.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
+        guard.remove(&base);
     }
 
     /// 获取单节点延迟（分型错误版）。
@@ -358,6 +364,18 @@ impl ClashApiClient {
                 .filter_map(|v| v.as_str().map(|s| s.to_string()))
                 .collect(),
         )
+    }
+
+    /// 读取策略组当前选中的出站名（`proxies[group_tag].now`）
+    ///
+    /// 复用 `/proxies` 快照读取；在 `select_node` 写操作之后因快照已失效，可拿到最新值。
+    pub async fn get_group_now(&self, group_tag: &str) -> Option<String> {
+        let json = self.get_proxies().await.ok()?;
+        json.get("proxies")?
+            .get(group_tag)?
+            .get("now")?
+            .as_str()
+            .map(str::to_string)
     }
 
     // 注意：不存在"配置热重载"能力——sing-box 的 PUT /configs 在全部版本（含 1.14）

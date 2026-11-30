@@ -324,7 +324,7 @@ pub fn build_test_config(
         let mut raw = node.raw_json.clone();
         raw["tag"] = json!(format!("t-node-{i}"));
         // 与主实例对齐：调用共享 apply_node_dial_defaults（保留 raw_json 自带非 bootstrap 解析器，
-        // 缺失或旧 bootstrap 升级为 disable_cache + 3s timeout，同时补齐 4s connect_timeout）。
+        // 缺失或旧 bootstrap 升级为 20s 短 TTL + 禁用乐观缓存 + 3s timeout，同时补齐 4s connect_timeout）。
         crate::core::config_builder::apply_node_dial_defaults(&mut raw, Some(&node.r#type), true);
         // 防御性校验与规范化：确保测试内核 outbound server_ports 严格符合 sing-box 规范
         crate::core::parser::sanitize_outbound_server_ports(&mut raw, node.server_port);
@@ -379,7 +379,8 @@ pub fn build_test_config(
                 crate::core::config_builder::canonical_local_dns_server(cfg!(target_os = "macos"))
             ],
             "rules": dns_rules,
-            "final": "local"
+            "final": "local",
+            "strategy": "ipv4_only"
         },
         "inbounds": inbounds,
         "outbounds": outbounds,
@@ -1048,6 +1049,11 @@ mod tests {
         assert_eq!(dns_servers[0]["tag"], json!("bootstrap"));
         assert_eq!(dns_servers[1]["tag"], json!("bootstrap-backup"));
         assert_eq!(dns_servers[2]["tag"], json!("local"));
+        assert_eq!(
+            cfg["dns"]["strategy"],
+            json!("ipv4_only"),
+            "探测面应与主实例默认策略一致，避免无谓的 AAAA 并发解析拖累 DoH"
+        );
         // 测试配置不启控制面/缓存（与主实例隔离）
         assert!(cfg.get("experimental").is_none());
     }

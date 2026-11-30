@@ -430,8 +430,19 @@ impl ActiveHealthGuard {
             // 直连 / 阻断：没有代理节点需要测量
             return GuardOutcome::Skipped;
         }
-        *self.last_path.write().await = Some(path.clone());
+        let prev_leaf = self
+            .last_path
+            .read()
+            .await
+            .as_ref()
+            .map(|p| p.leaf.clone());
         let current = path.leaf.clone();
+        // 真实出口节点已发生变化（例如外部优选或用户切到了新节点）：立即清空旧节点的连续失败与滑动窗口，
+        // 避免前一个失效节点的历史失败计数污染新节点的首轮判定。
+        if prev_leaf.as_deref().is_some_and(|p| p != current) {
+            self.reset_observation();
+        }
+        *self.last_path.write().await = Some(path.clone());
 
         // 2. 测「主实例内该节点出站」——与用户流量同路径。
         //    超时按该节点自身历史 RTT 推导：高速节点不必等满上界（检测更快），
@@ -449,18 +460,11 @@ impl ActiveHealthGuard {
             .adaptive
             .timeout_ms_for_with(node_snapshot.as_ref(), samples.as_deref());
         let now = now_ms();
-        // 墙钟余量：分级自适应偏置
-        // 主实例 ClashAPI /delay 属于新建冷连接（含节点域名实时 DoH 解析 + 代理握手 + 目标 TLS 握手）。
-        // 探测面样本主要是轻量复用热连接，因此必须加上建连与握手余量，防止跨洲冷连接误判。
-        // 稳态首探（fails == 0）：保底 2800~4000ms，留足 2000ms 冷建连补偿，减少偶发 2s+ 抖动虚警；
-        // 疑似失效复探（fails >= 1）：二次确认不比首探更宽松，限定 2500~3800ms（避免首探必败复探偶通死循环），
-        // 2 次累计检测窗口 ≤ 7.8s（仍低于 Go 客户端 10s TLSHandshakeTimeout）。
+        // 墙钟余量：主实例 ClashAPI /delay 属于新建冷连接（含节点域名实时解析 + 代理握手 + 目标 TLS 握手）。
+        // 高丢包晚高峰一次 TCP/TLS 重传即可达 3.3s~5.5s，因此放宽预算避免误杀可用节点；
+        // 彻底坏死的节点会由 outbound connect_timeout=4s 在 ~4.1s 提前返回 503，不会拖慢真死检测。
         let consecutive = self.fails.load(Ordering::Relaxed);
-        let kernel_cut = if consecutive == 0 {
-            timeout.saturating_add(2000).clamp(2800, 4000)
-        } else {
-            timeout.saturating_add(1800).clamp(2500, 3800)
-        };
+        let kernel_cut = compute_guard_kernel_cut(timeout, consecutive);
         match self
             .client
             .get_node_delay_typed(&current, &self.cfg.url, kernel_cut)
@@ -630,6 +634,27 @@ impl ActiveHealthGuard {
                 );
                 return GuardOutcome::UserPinned { node: from };
             }
+            // 获取与 AutoSelector 共用的切换互斥锁，并在锁内刷新内核状态做 TOCTOU 二次核验，
+            // 防止探测/等锁期间 selector 或用户已切走而对同一子组并发下发二次 PUT。
+            let _switch_guard = self.selector.acquire_switch_lock().await;
+            self.client.invalidate_proxies_snapshot();
+            if let Some(actual_now) = self.client.get_group_now(&host).await {
+                if actual_now != from {
+                    {
+                        let mut t = self.table.write().await;
+                        t.demote_failed_active(&from, class, now_ms());
+                    }
+                    self.client.cleanup_failed_outbound_connections(&from).await;
+                    log::info!(
+                        "[guard] 子组 {} 当前已由其他路径切换为 {}，跳过对旧节点 {} 的重复故障转移",
+                        host, actual_now, from
+                    );
+                    return GuardOutcome::Failover {
+                        from,
+                        to: actual_now,
+                    };
+                }
+            }
             if let Some(members) = self.client.get_group_members(&host).await {
                 let best = {
                     let t = self.table.read().await;
@@ -790,6 +815,19 @@ impl ActiveHealthGuard {
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+/// 计算健康守卫在主实例发起 ClashAPI `/delay` 冷建连探测的超时预算（毫秒）
+///
+/// - 稳态首探（`consecutive_fails == 0`）：留足 3000ms 冷建连补偿并钳位于 `[4500, 6000]`，
+///   容忍高丢包晚高峰下的单次 TCP/TLS 重传抖动；
+/// - 疑似失效复探（`consecutive_fails >= 1`）：二次确认不比首探更宽松，钳位于 `[4000, 5500]`。
+pub(crate) fn compute_guard_kernel_cut(adaptive_timeout_ms: u64, consecutive_fails: u32) -> u64 {
+    if consecutive_fails == 0 {
+        adaptive_timeout_ms.saturating_add(3000).clamp(4500, 6000)
+    } else {
+        adaptive_timeout_ms.saturating_add(2500).clamp(4000, 5500)
+    }
 }
 
 /// 顶层（root）组当前的选择 tag
@@ -1359,5 +1397,260 @@ mod tests {
         assert!(selected.lock().unwrap().iter().any(|b| b.contains("node-2")));
 
         server.abort();
+    }
+
+    #[test]
+    fn guard_kernel_cut_clamps_cold_connect_budget_and_never_loosens_retry() {
+        // 极小输入：首探不低于 4500ms，复探不低于 4000ms
+        assert_eq!(compute_guard_kernel_cut(100, 0), 4500);
+        assert_eq!(compute_guard_kernel_cut(100, 1), 4000);
+        // 典型输入：1800ms + 3000ms = 4800ms；复探 1800ms + 2500ms = 4300ms
+        assert_eq!(compute_guard_kernel_cut(1800, 0), 4800);
+        assert_eq!(compute_guard_kernel_cut(1800, 1), 4300);
+        // 极大输入：首探不超过 6000ms，复探不超过 5500ms
+        assert_eq!(compute_guard_kernel_cut(5000, 0), 6000);
+        assert_eq!(compute_guard_kernel_cut(5000, 1), 5500);
+        assert_eq!(compute_guard_kernel_cut(u64::MAX, 0), 6000);
+        assert_eq!(compute_guard_kernel_cut(u64::MAX, 2), 5500);
+        // 不变式：对任意输入，复探预算均 <= 首探预算
+        for t in [0, 500, 1500, 2200, 3000, 4000, 8000] {
+            assert!(
+                compute_guard_kernel_cut(t, 1) <= compute_guard_kernel_cut(t, 0),
+                "复探预算不得宽松于首探 (adaptive={})",
+                t
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn subgroup_failover_skips_duplicate_put_when_group_already_switched() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let put_count = Arc::new(AtomicUsize::new(0));
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let put_srv = put_count.clone();
+        let deleted_srv = deleted.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let put_srv = put_srv.clone();
+                let deleted_srv = deleted_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+
+                    let resp = if method == "GET" && path == "/proxies" {
+                        // 模拟在等锁/探测期间，AutoSelector 已先一步把子组从 node-old 切成了 node-new
+                        let body = serde_json::json!({
+                            "proxies": {
+                                "proxy": { "type": "Selector", "now": "custom-Gemini可用", "all": ["auto", "custom-Gemini可用"] },
+                                "custom-Gemini可用": { "type": "Selector", "now": "node-new", "all": ["node-old", "node-new", "node-other"] }
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if method == "PUT" && path.starts_with("/proxies/") {
+                        put_srv.fetch_add(1, AtomicOrdering::SeqCst);
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if method == "GET" && path == "/connections" {
+                        let body = serde_json::json!({
+                            "connections": [
+                                { "id": "conn-old", "chains": ["proxy", "custom-Gemini可用", "node-old"], "rule": "Match" }
+                            ]
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if method == "DELETE" && path.starts_with("/connections/") {
+                        let id = path.trim_start_matches("/connections/").to_string();
+                        deleted_srv.lock().unwrap().push(id);
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let now = now_ms();
+        let mut t = ProbeTable::new();
+        t.reset_to(
+            &["node-old".to_string(), "node-new".to_string(), "node-other".to_string()],
+            now,
+        );
+        t.get_mut("node-new").unwrap().record_success(150, now);
+        t.get_mut("node-other").unwrap().record_success(120, now);
+        let table = Arc::new(RwLock::new(t));
+
+        let sel = Arc::new(AutoSelector::new(
+            super::super::selector::SelectorConfig::default(),
+            table.clone(),
+        ));
+        let client = Arc::new(ClashApiClient::new(Some(format!("http://{}", addr))));
+        client.invalidate_proxies_snapshot();
+        let g = ActiveHealthGuard::new(HealthGuardConfig::default(), table.clone(), sel)
+            .with_client(client.clone());
+
+        // path 仍持有探测时刻的旧叶子 node-old
+        let path = EffectivePath {
+            groups: vec!["proxy".to_string(), "custom-Gemini可用".to_string()],
+            leaf: "node-old".to_string(),
+        };
+        let outcome = g
+            .failover(&path, "连续 2 次探测失败", true, FailureClass::Timeout)
+            .await;
+
+        assert_eq!(
+            outcome,
+            GuardOutcome::Failover {
+                from: "node-old".to_string(),
+                to: "node-new".to_string(),
+            }
+        );
+        assert_eq!(
+            put_count.load(AtomicOrdering::SeqCst),
+            0,
+            "子组已被其他路径切换时绝不能再次下发 PUT"
+        );
+        assert_eq!(
+            *deleted.lock().unwrap(),
+            vec!["conn-old".to_string()],
+            "仍应清理失效旧节点 node-old 的存量连接"
+        );
+        assert_eq!(
+            table.read().await.get("node-old").unwrap().tier,
+            crate::probe::table::ProbeTier::Cooling
+        );
+
+        server.abort();
+        client.invalidate_proxies_snapshot();
+    }
+
+    #[tokio::test]
+    async fn leaf_change_resets_failure_counter_and_window() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let active_leaf = Arc::new(std::sync::Mutex::new("node-1".to_string()));
+        let active_srv = active_leaf.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let active_srv = active_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+
+                    let resp = if method == "GET" && path == "/proxies" {
+                        let cur = active_srv.lock().unwrap().clone();
+                        let body = serde_json::json!({
+                            "proxies": {
+                                "proxy": { "type": "Selector", "now": "custom-Gemini可用", "all": ["auto", "custom-Gemini可用"] },
+                                "custom-Gemini可用": { "type": "Selector", "now": cur, "all": ["node-1", "node-2"] },
+                                "node-1": { "type": "AnyTLS" },
+                                "node-2": { "type": "AnyTLS" }
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if method == "GET" && path.contains("/delay") {
+                        let body = serde_json::json!({ "message": "connect failed" }).to_string();
+                        format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let now = now_ms();
+        let mut t = ProbeTable::new();
+        t.reset_to(&["node-1".to_string(), "node-2".to_string()], now);
+        let table = Arc::new(RwLock::new(t));
+        let sel = Arc::new(AutoSelector::new(
+            super::super::selector::SelectorConfig::default(),
+            table.clone(),
+        ));
+        let client = Arc::new(ClashApiClient::new(Some(format!("http://{}", addr))));
+        client.invalidate_proxies_snapshot();
+        let g = ActiveHealthGuard::new(HealthGuardConfig::default(), table, sel)
+            .with_client(client.clone());
+
+        // 第 1 轮在 node-1 上失败 1 次 → Suspect(fails=1)
+        let out1 = g.run_once().await;
+        assert_eq!(
+            out1,
+            GuardOutcome::Suspect {
+                node: "node-1".to_string(),
+                fails: 1,
+            }
+        );
+        assert_eq!(g.status().window_len, 1);
+
+        // 外部切换当前出口为 node-2（并清理快照模拟已生效）
+        *active_leaf.lock().unwrap() = "node-2".to_string();
+        client.invalidate_proxies_snapshot();
+
+        // 第 2 轮发现出口变为 node-2，先复位观测计数再记本轮 503 → 必须为 Suspect(fails=1) 而非直接故障转移
+        let out2 = g.run_once().await;
+        assert_eq!(
+            out2,
+            GuardOutcome::Suspect {
+                node: "node-2".to_string(),
+                fails: 1,
+            },
+            "切换到新节点后不得继承上一个节点的失败计数"
+        );
+        assert_eq!(g.status().window_len, 1, "滑动窗口必须在节点切换时重置");
+
+        server.abort();
+        client.invalidate_proxies_snapshot();
     }
 }

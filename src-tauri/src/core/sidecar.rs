@@ -401,26 +401,44 @@ impl SidecarManager {
             .any(|comp| path.starts_with(home.join(comp)))
     }
 
+    /// 判断路径是否位于 macOS `.app` 应用包（`*.app/Contents/...`）内部
+    ///
+    /// `.app` 安装在 `/Applications` 下，随版本升级会被整包替换（旧的 SUID 权限会丢失或受代码签名约束）；
+    /// 将内核暂存到用户数据根目录 `bin/` 再赋权，既避免改写应用包签名，也能统一交由 `core_paths` 管理升级与回收。
     #[cfg(target_os = "macos")]
-    fn is_tcc_protected_path(path: &std::path::Path) -> bool {
+    fn is_inside_app_bundle(path: &std::path::Path) -> bool {
+        let comps: Vec<String> = path
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+                _ => None,
+            })
+            .collect();
+        comps
+            .windows(2)
+            .any(|w| w[0].ends_with(".app") && w[1] == "contents")
+    }
+
+    /// 判断路径在赋 SUID 特权前是否必须先暂存复制到数据目录 `bin/`（TCC 受保护目录或 `.app` 应用包内）
+    #[cfg(target_os = "macos")]
+    fn needs_staging_for_privilege_in(path: &std::path::Path, home: &std::path::Path) -> bool {
+        Self::is_tcc_protected_path_in(path, home) || Self::is_inside_app_bundle(path)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn needs_staging_for_privilege(path: &std::path::Path) -> bool {
         match std::env::var_os("HOME") {
-            Some(home) => Self::is_tcc_protected_path_in(path, std::path::Path::new(&home)),
-            None => false,
+            Some(home) => Self::needs_staging_for_privilege_in(path, std::path::Path::new(&home)),
+            None => Self::is_inside_app_bundle(path),
         }
     }
 
-    /// 将二进制复制到 TCC 不受保护的暂存目录并返回新路径
-    ///
-    /// 开发环境下 sing-box 位于 `~/Documents/...` 内（TCC 受保护），直接对其
-    /// chown/chmod 会因 TCC 拦截而失败。此函数将二进制复制到数据根目录的
-    /// `bin/` 子目录（该目录本就是内核升级的安装目标与二进制搜索候选目录），
-    /// 后续 SUID 赋权与进程拉起均针对副本进行。
+    /// 将二进制复制到不受 TCC 与应用包只读约束的暂存目录 `bin/` 并返回新路径
     ///
     /// 复制策略：
-    /// - 目标已存在且内容一致（大小一致且不早于源文件）时跳过复制，避免每次
-    ///   启动都重写 80MB 文件
-    /// - 复制采用"写临时文件 + rename"原子替换，目标正被运行中的 SUID 进程
-    ///   占用时也能安全换 inode，失败时清理半成品
+    /// - 目标文件名统一采用 `core_paths::core_file_name("")`（即 `sing-box`），与在线升级保持一致；
+    /// - 目标已存在且内容一致（大小一致且不早于源文件）时跳过复制，避免每次启动都重写 80MB 文件；
+    /// - 复制采用"写临时文件 + rename"原子替换，并在落盘成功后清理 `sing-box-1.14.0` 等历史旧版本。
     #[cfg(target_os = "macos")]
     fn stage_binary_outside_tcc(path: &std::path::Path) -> Result<std::path::PathBuf, AppError> {
         Self::stage_binary_outside_tcc_in(path, &crate::get_data_root())
@@ -432,10 +450,7 @@ impl SidecarManager {
         path: &std::path::Path,
         data_root: &std::path::Path,
     ) -> Result<std::path::PathBuf, AppError> {
-        let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "sing-box".to_string());
+        let file_name = crate::core_paths::core_file_name("");
         let bin_dir = data_root.join("bin");
         std::fs::create_dir_all(&bin_dir).map_err(|e| {
             AppError::Io(format!("创建内核暂存目录失败: {} ({})", bin_dir.display(), e))
@@ -464,7 +479,7 @@ impl SidecarManager {
         }
 
         info!(
-            "[sidecar] sing-box 位于 TCC 受保护目录，复制到数据目录以允许提权: {:?} -> {:?}",
+            "[sidecar] 将内核暂存复制到数据目录以允许提权与版本收敛: {:?} -> {:?}",
             path, target
         );
         let tmp_target = bin_dir.join(format!(".{}.tmp", file_name));
@@ -493,6 +508,7 @@ impl SidecarManager {
                 let _ = std::fs::set_permissions(&target, perms);
             }
         }
+        crate::core_paths::cleanup_stale_core_binaries(&bin_dir, &target);
         Ok(target)
     }
 
@@ -724,7 +740,7 @@ impl SidecarManager {
                 .map(|c| c.contains("\"type\": \"tun\"") || c.contains("\"type\":\"tun\""))
                 .unwrap_or(false);
             if is_tun {
-                if Self::is_tcc_protected_path(&binary_path) {
+                if Self::needs_staging_for_privilege(&binary_path) {
                     binary_path = Self::stage_binary_outside_tcc(&binary_path)?;
                 }
                 if let Err(e) = Self::ensure_privileged_binary(&binary_path).await {
@@ -1023,7 +1039,7 @@ impl SidecarManager {
                 .map(|c| c.contains("\"type\": \"tun\"") || c.contains("\"type\":\"tun\""))
                 .unwrap_or(false);
             if is_tun {
-                if Self::is_tcc_protected_path(&binary_path) {
+                if Self::needs_staging_for_privilege(&binary_path) {
                     binary_path = Self::stage_binary_outside_tcc(&binary_path)?;
                 }
                 // 重启路径静默尝试 SUID：已赋权则免密通过，未赋权则失败放弃
@@ -1207,8 +1223,8 @@ mod tests {
         ));
     }
 
-    /// 暂存复制：目标位于数据目录 bin/ 下、内容一致时跳过复制、
-    /// 源更新后重新复制
+    /// 暂存复制：目标统一命名为 `bin/sing-box`、自动回收历史旧版本内核、内容一致时跳过复制、
+    /// 源更新后重新复制，并正确识别 `.app` 应用包路径需要暂存
     #[cfg(target_os = "macos")]
     #[test]
     fn test_stage_binary_outside_tcc() {
@@ -1220,18 +1236,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).expect("创建测试目录失败");
 
+        // .app 应用包内的内核必须被识别为需要暂存复制到 bin/，避免直接修改应用包权限破坏签名
+        let home = std::path::Path::new("/Users/tester");
+        assert!(SidecarManager::needs_staging_for_privilege_in(
+            std::path::Path::new(
+                "/Applications/Auroweave.app/Contents/Resources/sidecar-bin/macos-arm64/sing-box"
+            ),
+            home
+        ));
+        assert!(!SidecarManager::needs_staging_for_privilege_in(
+            std::path::Path::new("/Users/tester/Library/Application Support/Auroweave/bin/sing-box"),
+            home
+        ));
+
         // 数据根目录注入为临时目录，避免污染真实 ~/Library 数据目录
         let data_root = tmp.join("data-root");
+        let bin_dir = bin_dir_of(&data_root);
+        std::fs::create_dir_all(&bin_dir).expect("创建 bin 目录失败");
+        // 预先放置历史带版本号残留，验证暂存新版后自动清理
+        let legacy_bin = bin_dir.join("sing-box-1.14.0");
+        std::fs::write(&legacy_bin, b"old-1.14.0").expect("写历史旧核失败");
 
-        let src = tmp.join("fake-sing-box");
+        let src = tmp.join("sing-box-bundled");
         std::fs::write(&src, b"v1").expect("写源文件失败");
 
         let staged = SidecarManager::stage_binary_outside_tcc_in(&src, &data_root)
             .expect("暂存失败");
-        assert_eq!(staged, data_root.join("bin").join("fake-sing-box"));
+        assert_eq!(staged, bin_dir.join("sing-box"));
         assert_eq!(std::fs::read(&staged).unwrap(), b"v1");
-        // 半成品临时文件不残留
-        assert!(!bin_dir_of(&data_root).join(".fake-sing-box.tmp").exists());
+        // 历史版本应被自动回收，半成品临时文件不残留
+        assert!(!legacy_bin.exists(), "历史旧内核 sing-box-1.14.0 应被自动回收");
+        assert!(!bin_dir.join(".sing-box.tmp").exists());
 
         // 副本 mtime 必然 >= 源（fs::copy 不保留源 mtime）→ 跳过复制复用副本
         let staged2 = SidecarManager::stage_binary_outside_tcc_in(&src, &data_root)
@@ -1245,7 +1280,7 @@ mod tests {
             .expect("第三次暂存失败");
         assert_eq!(staged3, staged);
         assert_eq!(std::fs::read(&staged3).unwrap(), b"v2-longer");
-        assert!(!bin_dir_of(&data_root).join(".fake-sing-box.tmp").exists());
+        assert!(!bin_dir.join(".sing-box.tmp").exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
