@@ -302,6 +302,12 @@ impl FailoverStormBreaker {
 /// 风暴熔断告警节流（30s 一条，避免熔断期间每轮探测都刷 WARN）
 static LAST_STORM_WARN: std::sync::Mutex<i64> = std::sync::Mutex::new(0);
 
+/// 交叉校验告警节流（30s 一条）
+static LAST_CROSS_WARN: std::sync::Mutex<i64> = std::sync::Mutex::new(0);
+
+/// 交叉校验时的连续确认阈值倍率：近期仍有成功样本时 3 → 6 次才允许切换
+const CROSS_CONFIRM_THRESHOLD_MULT: u32 = 2;
+
 /// 守卫观测状态快照（供前端「为什么优选不动」诊断）
 #[derive(Debug, Clone)]
 pub struct GuardStatus {
@@ -587,7 +593,30 @@ impl ActiveHealthGuard {
                     let w = self.window.lock().unwrap_or_else(|e| e.into_inner());
                     w.exceeded(self.cfg.window_fail_ratio, self.cfg.window_min_samples)
                 };
-                if n < self.cfg.fail_threshold.max(1) && !window_hit {
+                // 交叉校验：该节点在新鲜窗口内仍有成功样本（轻平面热连接探测 /
+                // 存活记录），说明「节点本身可用」与「主实例连续失败」相互矛盾。
+                // 此时不免判死（主实例承载真实用户流量，可能是真死），而是把连续
+                // 确认阈值翻倍、并暂停窗口失败率判据，给主实例探测链路一次自证机会；
+                // 若延长确认后仍连续失败，照常切换，避免困守死节点。
+                let fresh_ms = self.selector.config().await.fresh_ms;
+                let cross_ok = cross_validation_fresh(self.table.read().await.get(&current), now, fresh_ms);
+                let base_threshold = self.cfg.fail_threshold.max(1);
+                let threshold = if cross_ok {
+                    base_threshold.saturating_mul(CROSS_CONFIRM_THRESHOLD_MULT)
+                } else {
+                    base_threshold
+                };
+                if n < threshold && !(window_hit && !cross_ok) {
+                    if cross_ok && n >= base_threshold {
+                        let mut last = LAST_CROSS_WARN.lock().unwrap_or_else(|e| e.into_inner());
+                        if now - *last >= 30_000 {
+                            *last = now;
+                            log::warn!(
+                                "[guard] 节点 {} 主实例连续失败 {} 次，但 {}s 内仍有成功探测样本，延长确认至 {} 次（不豁免切换）",
+                                current, n, fresh_ms / 1000, threshold
+                            );
+                        }
+                    }
                     return GuardOutcome::Suspect {
                         node: current,
                         fails: n,
@@ -596,7 +625,7 @@ impl ActiveHealthGuard {
                 // 确认死亡 vs 间歇性坏死：连续失败判据 = 节点大概率真死
                 // （emergency 语义，可越手选 pin）；仅窗口失败率 = 节点还在
                 // 断续可用（不得覆盖用户手选，否则手选节点被抖动反复判死）。
-                let confirmed_dead = n >= self.cfg.fail_threshold.max(1);
+                let confirmed_dead = n >= threshold;
                 // 3. 确认失效：标记后按生效链路做故障转移。
                 //    失败分类按 HTTP 状态映射（504=超时 / 503=不可达），
                 //    退避权重随之区分「慢」与「下线」
@@ -930,6 +959,26 @@ impl ActiveHealthGuard {
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+/// 交叉校验：节点在 `fresh_ms` 内仍有成功探测记录，且已有轻平面热连接样本基线
+///
+/// `last_ok_at` 由轻平面 `record_success` 与主实例 `record_observed` 共同维护，
+/// 主实例连续失败期间不会刷新它，因此「新鲜的成功记录」与「主实例连续失败」
+/// 构成矛盾信号，需要更长确认；`rtt_samples` 非空用于排除「只有主实例存活记录、
+/// 轻平面从未测通过」的节点，避免无依据地延长确认。
+fn cross_validation_fresh(
+    node: Option<&crate::probe::table::NodeProbe>,
+    now: i64,
+    fresh_ms: i64,
+) -> bool {
+    let Some(n) = node else {
+        return false;
+    };
+    if n.rtt_samples.is_empty() {
+        return false;
+    }
+    n.last_ok_at.is_some_and(|ok| now - ok <= fresh_ms)
 }
 
 /// 计算健康守卫在主实例发起 ClashAPI `/delay` 冷建连探测的超时预算（毫秒）
@@ -1908,6 +1957,180 @@ mod tests {
                 node: "hk-dead".to_string()
             }
         );
+
+        server.abort();
+        client.invalidate_proxies_snapshot();
+    }
+
+    // ---- 轻平面/主实例交叉校验（延长确认，不豁免切换）----
+
+    #[test]
+    fn cross_validation_requires_fresh_success_record() {
+        let now = now_ms();
+        let fresh = 120_000i64;
+        let mut t = ProbeTable::new();
+        t.reset_to(&["A".to_string()], now);
+        // 从未成功：无交叉校验依据
+        assert!(!cross_validation_fresh(t.get("A"), now, fresh));
+        // 新鲜成功：成立
+        t.get_mut("A").unwrap().record_success(120, now);
+        assert!(cross_validation_fresh(t.get("A"), now, fresh));
+        // 成功记录已陈旧：不成立
+        assert!(!cross_validation_fresh(
+            t.get("A"),
+            now + fresh + 1,
+            fresh
+        ));
+        // 已判失败作废 last_ok_at：不成立
+        t.get_mut("A")
+            .unwrap()
+            .record_failure(FailureClass::Timeout, now);
+        assert!(!cross_validation_fresh(t.get("A"), now, fresh));
+        // 节点不在表：不成立
+        assert!(!cross_validation_fresh(None, now, fresh));
+    }
+
+    #[tokio::test]
+    async fn cross_validation_extends_confirm_only_with_fresh_success() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let put_count = Arc::new(AtomicUsize::new(0));
+        let put_srv = put_count.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let put_srv = put_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut parts = req.lines().next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+
+                    let resp = if method == "GET" && path == "/proxies" {
+                        let body = serde_json::json!({
+                            "proxies": {
+                                "proxy": { "type": "Selector", "now": "custom-Gemini可用", "all": ["auto", "custom-Gemini可用"] },
+                                "custom-Gemini可用": { "type": "Selector", "now": "node-1", "all": ["node-1", "node-2"] },
+                                "node-1": { "type": "AnyTLS" },
+                                "node-2": { "type": "AnyTLS" }
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if method == "GET" && path.contains("/delay") {
+                        // 主实例对当前节点的冷建连探测始终失败
+                        let body = serde_json::json!({ "message": "connect failed" }).to_string();
+                        format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if method == "PUT" && path.starts_with("/proxies/") {
+                        put_srv.fetch_add(1, AtomicOrdering::SeqCst);
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if method == "GET" && path == "/connections" {
+                        let body = serde_json::json!({ "connections": [] }).to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let client = Arc::new(ClashApiClient::new(Some(format!("http://{}", addr))));
+        let build_guard = || {
+            let now = now_ms();
+            let mut t = ProbeTable::new();
+            t.reset_to(&["node-1".to_string(), "node-2".to_string()], now);
+            // 候选节点始终健康，保证达到阈值后能完成切换
+            t.get_mut("node-2").unwrap().record_success(80, now);
+            let table = Arc::new(RwLock::new(t));
+            let sel = Arc::new(AutoSelector::new(
+                super::super::selector::SelectorConfig::default(),
+                table.clone(),
+            ));
+            let g = ActiveHealthGuard::new(HealthGuardConfig::default(), table.clone(), sel)
+                .with_client(client.clone());
+            (g, table)
+        };
+
+        // 场景 A：当前节点无任何新鲜成功记录 → 基础阈值（3 次）即切换
+        let (ga, _ta) = build_guard();
+        client.invalidate_proxies_snapshot();
+        for expect in 1..=2 {
+            let out = ga.run_once().await;
+            assert_eq!(
+                out,
+                GuardOutcome::Suspect {
+                    node: "node-1".to_string(),
+                    fails: expect
+                }
+            );
+        }
+        let out3 = ga.run_once().await;
+        assert!(
+            matches!(out3, GuardOutcome::Failover { .. }),
+            "无新鲜成功记录时第 3 次失败必须切换，实际 {:?}",
+            out3
+        );
+        assert_eq!(put_count.load(AtomicOrdering::SeqCst), 1);
+
+        // 场景 B：当前节点有新鲜轻平面成功样本 → 延长到 6 次，且窗口判据不得提前触发切换
+        let (gb, tb) = build_guard();
+        let now = now_ms();
+        tb.write()
+            .await
+            .get_mut("node-1")
+            .unwrap()
+            .record_success(120, now);
+        client.invalidate_proxies_snapshot();
+        for expect in 1..=5 {
+            let out = gb.run_once().await;
+            assert_eq!(
+                out,
+                GuardOutcome::Suspect {
+                    node: "node-1".to_string(),
+                    fails: expect
+                },
+                "交叉校验期间第 {} 次失败不得切换",
+                expect
+            );
+        }
+        assert_eq!(
+            put_count.load(AtomicOrdering::SeqCst),
+            1,
+            "延长确认期间不得新增 PUT"
+        );
+        let out6 = gb.run_once().await;
+        assert!(
+            matches!(out6, GuardOutcome::Failover { .. }),
+            "延长确认后仍连续失败必须照常切换（不豁免），实际 {:?}",
+            out6
+        );
+        assert_eq!(put_count.load(AtomicOrdering::SeqCst), 2);
 
         server.abort();
         client.invalidate_proxies_snapshot();
