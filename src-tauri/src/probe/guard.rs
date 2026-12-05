@@ -90,9 +90,17 @@ pub struct HealthGuardConfig {
     /// 3000ms 与实测延迟分布匹配（p50=803 / p90=1437 / max=2975ms）：
     /// 再小会误杀健康慢节点，这也是旧路径 3000ms 超时的教训。
     pub timeout_ms: u64,
-    /// 检查间隔（毫秒）
+    /// 检查间隔（毫秒）——稳态（当前节点健康）时的探测节奏
+    ///
+    /// 稳态 10s：主实例 `/delay` 是冷建连（节点域名解析 + 代理握手 + 目标 TLS），
+    /// 原 1Hz 会对当前节点产生约 40~60 次/分钟的短连接，既抬升运营商 QoS/断流风险，
+    /// 也让故障转移期间的建连风暴进一步放大。疑似失败后由 `SUSPECT_RECHECK_MS`
+    /// 接管 2s 复探，确认真死的速度不由稳态间隔决定。
     pub interval_ms: u64,
     /// 连续失败多少次判定失效
+    ///
+    /// 3 次：配合 2s 复探，确认真死约需 4~15s（含探测耗时），比 2 次更能容忍
+    /// 高丢包时段的单次 TCP/TLS 重传抖动。
     pub fail_threshold: u32,
     /// 滑动窗口时长（毫秒）
     ///
@@ -118,8 +126,8 @@ impl Default for HealthGuardConfig {
         Self {
             url: super::DEFAULT_PROBE_URL.to_string(),
             timeout_ms: 3000,
-            interval_ms: 1000,
-            fail_threshold: 2,
+            interval_ms: 10_000,
+            fail_threshold: 3,
             window_ms: 30_000,
             window_fail_ratio: 0.4,
             window_min_samples: 5,
@@ -144,6 +152,9 @@ pub enum GuardOutcome {
     Failover { from: String, to: String },
     /// 已确认失效，但没有任何健康候选可切（应告警）
     NoCandidate { node: String },
+    /// 故障转移风暴熔断中：失效判定与节点表记录照常，但暂停切换与存量连接清理，
+    /// 保持当前出口直到熔断冷却结束
+    StormSuppressed { node: String },
     /// 当前选择为用户手选且在驻留窗口内，按用户意图保持不动（不切换）
     ///
     /// 2026-10-19 实录：用户在 PROXY 组手选节点后，守卫两次探测失败即把
@@ -235,6 +246,62 @@ impl FailureCounter {
 
 
 
+/// 疑似失效后的复探间隔（毫秒）：固定 2s，不随稳态 `interval_ms` 放大，
+/// 确保真死节点的确认速度不被稳态降频拖累。
+const SUSPECT_RECHECK_MS: u64 = 2_000;
+
+/// 故障转移风暴熔断窗口（毫秒）
+const FAILOVER_STORM_WINDOW_MS: i64 = 60_000;
+/// 窗口内主动切换达到此次数即熔断
+const FAILOVER_STORM_THRESHOLD: usize = 4;
+/// 熔断时长（毫秒）：大于统计窗口，保证熔断结束时窗口样本已自然清空
+const FAILOVER_STORM_COOLDOWN_MS: i64 = 120_000;
+
+/// 故障转移风暴熔断器
+///
+/// 短时间内反复切换，说明整组都不健康（或主实例探测链路自身异常），而不是
+/// 「下一个节点会更好」。2026-12-01 实录：custom-Gemini可用 子组全天 2971 次
+/// 故障转移，每 7~11s 切换一次、每次切断 13~19 条用户活跃连接，切换本身
+/// 已经成为故障源。熔断期间保持当前出口，只保留探测与告警。
+#[derive(Debug, Default)]
+struct FailoverStormBreaker {
+    /// 最近窗口内的实际切换时间戳
+    recent: std::collections::VecDeque<i64>,
+    /// 熔断截止时间戳（毫秒）
+    open_until: i64,
+}
+
+impl FailoverStormBreaker {
+    /// 记录一次实际发生的切换；返回本次是否触发熔断
+    fn record(&mut self, now: i64) -> bool {
+        self.recent.push_back(now);
+        while self
+            .recent
+            .front()
+            .is_some_and(|ts| now - *ts > FAILOVER_STORM_WINDOW_MS)
+        {
+            self.recent.pop_front();
+        }
+        // 熔断期间不重复延长：冷却是否结束由 open_until 唯一决定
+        if self.recent.len() >= FAILOVER_STORM_THRESHOLD && now >= self.open_until {
+            self.open_until = now + FAILOVER_STORM_COOLDOWN_MS;
+            return true;
+        }
+        false
+    }
+
+    fn is_open(&self, now: i64) -> bool {
+        now < self.open_until
+    }
+
+    fn remaining_ms(&self, now: i64) -> i64 {
+        (self.open_until - now).max(0)
+    }
+}
+
+/// 风暴熔断告警节流（30s 一条，避免熔断期间每轮探测都刷 WARN）
+static LAST_STORM_WARN: std::sync::Mutex<i64> = std::sync::Mutex::new(0);
+
 /// 守卫观测状态快照（供前端「为什么优选不动」诊断）
 #[derive(Debug, Clone)]
 pub struct GuardStatus {
@@ -278,6 +345,8 @@ pub struct ActiveHealthGuard {
     latency_sync_listener: std::sync::Mutex<Option<super::LatencySyncListener>>,
     /// 上次同步当前节点延迟的时间戳（毫秒），用于稳态 15 秒节流
     last_latency_sync_at: AtomicI64,
+    /// 故障转移风暴熔断器：防止整组不健康时每几秒切换一次并切断用户连接
+    storm: std::sync::Mutex<FailoverStormBreaker>,
 }
 
 /// 健康守卫稳态同步最小间隔（毫秒）：避免 1Hz 检测高频向前端发 IPC 事件
@@ -307,6 +376,7 @@ impl ActiveHealthGuard {
             switch_listener: std::sync::RwLock::new(None),
             latency_sync_listener: std::sync::Mutex::new(None),
             last_latency_sync_at: AtomicI64::new(0),
+            storm: std::sync::Mutex::new(FailoverStormBreaker::default()),
         }
     }
 
@@ -570,6 +640,30 @@ impl ActiveHealthGuard {
     /// 顶层切回 auto，显式意图被静默覆盖。
     pub(crate) async fn failover(&self, path: &EffectivePath, reason: &str, confirmed_dead: bool, class: FailureClass) -> GuardOutcome {
         let from = path.leaf.clone();
+        // 组级熔断：短时间内反复切换说明整组都不健康（或主实例探测链路自身异常），
+        // 继续轮换只会反复切断用户连接。熔断期间保持当前出口，仅保留探测与告警；
+        // 失效判定与节点表退避记录在 run_once 中已完成，不受影响。
+        let storm_now = now_ms();
+        let storm_remaining = {
+            let storm = self.storm.lock().unwrap_or_else(|e| e.into_inner());
+            if storm.is_open(storm_now) {
+                Some(storm.remaining_ms(storm_now))
+            } else {
+                None
+            }
+        };
+        if let Some(remaining) = storm_remaining {
+            let mut last = LAST_STORM_WARN.lock().unwrap_or_else(|e| e.into_inner());
+            if storm_now - *last >= 30_000 {
+                *last = storm_now;
+                log::warn!(
+                    "[guard] 故障转移风暴熔断中（剩余 {}s），节点 {} 失效判定已记录，保持当前出口、不再切断存量连接",
+                    remaining / 1000,
+                    from
+                );
+            }
+            return GuardOutcome::StormSuppressed { node: from };
+        }
         let sel_cfg = self.selector.config().await;
         let selector_group = sel_cfg.group_tag.clone();
         let fresh_ms = sel_cfg.fresh_ms;
@@ -607,6 +701,7 @@ impl ActiveHealthGuard {
                     if !emergency {
                         self.client.cleanup_failed_outbound_connections(&from).await;
                     }
+                    self.note_failover_switch();
                     GuardOutcome::Failover { from, to }
                 }
                 _ => {
@@ -649,6 +744,7 @@ impl ActiveHealthGuard {
                         "[guard] 子组 {} 当前已由其他路径切换为 {}，跳过对旧节点 {} 的重复故障转移",
                         host, actual_now, from
                     );
+                    self.note_failover_switch();
                     return GuardOutcome::Failover {
                         from,
                         to: actual_now,
@@ -705,6 +801,7 @@ impl ActiveHealthGuard {
                                 if let Some(ref cb) = *self.switch_listener.read().unwrap_or_else(|e| e.into_inner()) {
                                     cb(&host, &to);
                                 }
+                                self.note_failover_switch();
                                 return GuardOutcome::Failover { from, to };
                             }
                             Err(e) => {
@@ -737,6 +834,7 @@ impl ActiveHealthGuard {
                 "[guard] 用户手选节点 [{}] 已在订阅池中下线删除，自愈切换回 [{}]",
                 root_now, selector_group
             );
+            self.note_failover_switch();
             return GuardOutcome::Failover {
                 from: root_now,
                 to: selector_group,
@@ -769,12 +867,29 @@ impl ActiveHealthGuard {
         }
     }
 
+    /// 记录一次实际发生的出口切换，必要时触发风暴熔断
+    ///
+    /// 只在切换真实生效后调用（含其他路径已先行切换的 TOCTOU 分支——那同样
+    /// 意味着出口正在高频抖动），探测失败但未切换不计入。
+    fn note_failover_switch(&self) {
+        let mut storm = self.storm.lock().unwrap_or_else(|e| e.into_inner());
+        if storm.record(now_ms()) {
+            log::error!(
+                "[guard] {}s 内故障转移已达 {} 次，判定为切换风暴：熔断 {}s，期间保持当前出口、不再切断存量连接",
+                FAILOVER_STORM_WINDOW_MS / 1000,
+                FAILOVER_STORM_THRESHOLD,
+                FAILOVER_STORM_COOLDOWN_MS / 1000
+            );
+        }
+    }
+
     /// 后台常驻循环
     pub fn spawn_loop(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let tick = Duration::from_millis(self.cfg.interval_ms);
-            // 首次疑似失败后放宽复探间隔至 >= 2s，给 QUIC 会话瞬时重建留出窗口，减少误切
-            let suspect_tick = Duration::from_millis(self.cfg.interval_ms.max(2000));
+            // 疑似失败后固定 2s 复探（不随稳态 10s 间隔放大）：给 QUIC 会话瞬时重建
+            // 留出窗口，同时保证真死节点的确认延迟不受稳态降频影响
+            let suspect_tick = Duration::from_millis(SUSPECT_RECHECK_MS);
             while !self.stopped.load(Ordering::Relaxed) {
                 let out = self.run_once().await;
                 let sleep_dur = match &out {
@@ -946,8 +1061,10 @@ mod tests {
             "超时 {}ms 低于实测 max(2975ms) 余量，会误杀健康节点",
             c.timeout_ms
         );
-        // 1s 间隔 + 2 次阈值 → 故障转移延迟约 2s（对比内核 urltest 的 180s）
-        assert!(c.interval_ms <= 2000);
+        // 稳态 10s 降频（原 1Hz 对当前节点产生 ~50 次/分钟冷建连短连接）+ 3 次阈值；
+        // 真死确认速度由固定 2s 复探承担，不随稳态间隔退化（对比内核 urltest 的 180s）
+        assert_eq!(c.interval_ms, 10_000);
+        assert_eq!(SUSPECT_RECHECK_MS, 2_000);
         assert!(c.fail_threshold >= 2, "单次失败即切会因抖动误切");
         // 窗口判据：30s / 40% / 5 样本——治间歇性坏死（连续计数斗不过的那种）
         assert_eq!(c.window_ms, 30_000);
@@ -1649,6 +1766,148 @@ mod tests {
             "切换到新节点后不得继承上一个节点的失败计数"
         );
         assert_eq!(g.status().window_len, 1, "滑动窗口必须在节点切换时重置");
+
+        server.abort();
+        client.invalidate_proxies_snapshot();
+    }
+
+    // ---- 故障转移风暴熔断（2026-12-01 实录：custom-Gemini可用 全天 2971 次切换）----
+
+    #[test]
+    fn storm_breaker_opens_after_threshold_and_recovers_after_cooldown() {
+        let mut b = FailoverStormBreaker::default();
+        let t0 = 1_000_000i64;
+        // 前 N-1 次切换不熔断
+        for i in 0..(FAILOVER_STORM_THRESHOLD - 1) {
+            let ts = t0 + i as i64 * 1000;
+            assert!(!b.record(ts));
+            assert!(!b.is_open(ts));
+        }
+        // 窗口内第 N 次切换触发熔断
+        let t_hit = t0 + (FAILOVER_STORM_THRESHOLD as i64 - 1) * 1000;
+        assert!(b.record(t_hit));
+        assert!(b.is_open(t_hit));
+        assert_eq!(b.remaining_ms(t_hit), FAILOVER_STORM_COOLDOWN_MS);
+        // 熔断期间的切换记录不延长冷却
+        assert!(!b.record(t_hit + 1000));
+        assert_eq!(
+            b.remaining_ms(t_hit + 1000),
+            FAILOVER_STORM_COOLDOWN_MS - 1000
+        );
+        // 冷却结束恢复；此时统计窗口样本已清空，单次切换不得立即再次熔断
+        let after = t_hit + FAILOVER_STORM_COOLDOWN_MS + 1;
+        assert!(!b.is_open(after));
+        assert!(!b.record(after));
+    }
+
+    #[test]
+    fn storm_breaker_ignores_sparse_switches() {
+        let mut b = FailoverStormBreaker::default();
+        let t0 = 1_000_000i64;
+        // 每 61s 一次（超出 60s 统计窗口）的稀疏切换永不熔断：真死节点逐个转移是正常行为
+        for i in 0..8 {
+            assert!(!b.record(t0 + i * 61_000));
+        }
+        assert!(!b.is_open(t0 + 8 * 61_000));
+    }
+
+    #[tokio::test]
+    async fn subgroup_failover_storm_is_circuit_broken_after_repeated_switches() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let put_count = Arc::new(AtomicUsize::new(0));
+        let put_srv = put_count.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let put_srv = put_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut parts = req.lines().next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+
+                    // 模拟「整组都不健康」：无论切多少次，内核侧 now 始终停在坏节点 hk-dead
+                    let resp = if method == "GET" && path == "/proxies" {
+                        let body = serde_json::json!({
+                            "proxies": {
+                                "proxy": { "type": "Selector", "now": "HK-auto", "all": ["auto", "HK-auto"] },
+                                "HK-auto": { "type": "Selector", "now": "hk-dead", "all": ["hk-dead", "hk-alive"] }
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else if method == "PUT" && path.starts_with("/proxies/") {
+                        put_srv.fetch_add(1, AtomicOrdering::SeqCst);
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if method == "GET" && path == "/connections" {
+                        let body = serde_json::json!({ "connections": [] }).to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let now = now_ms();
+        let mut t = ProbeTable::new();
+        t.reset_to(&["hk-dead".to_string(), "hk-alive".to_string()], now);
+        t.get_mut("hk-alive").unwrap().record_success(80, now);
+        let table = Arc::new(RwLock::new(t));
+        let sel = Arc::new(AutoSelector::new(
+            super::super::selector::SelectorConfig::default(),
+            table.clone(),
+        ));
+        let client = Arc::new(ClashApiClient::new(Some(format!("http://{}", addr))));
+        let g = ActiveHealthGuard::new(HealthGuardConfig::default(), table, sel)
+            .with_client(client.clone());
+
+        let path = EffectivePath {
+            groups: vec!["proxy".to_string(), "HK-auto".to_string()],
+            leaf: "hk-dead".to_string(),
+        };
+
+        // 连续判死：窗口内第 N 次切换后熔断，后续轮次不得再下发 PUT
+        let mut last = GuardOutcome::Skipped;
+        for _ in 0..(FAILOVER_STORM_THRESHOLD + 2) {
+            last = g
+                .failover(&path, "连续 3 次探测失败", true, FailureClass::Timeout)
+                .await;
+        }
+        assert_eq!(
+            put_count.load(AtomicOrdering::SeqCst),
+            FAILOVER_STORM_THRESHOLD,
+            "熔断后不得再下发切换 PUT"
+        );
+        assert_eq!(
+            last,
+            GuardOutcome::StormSuppressed {
+                node: "hk-dead".to_string()
+            }
+        );
 
         server.abort();
         client.invalidate_proxies_snapshot();
