@@ -434,11 +434,9 @@ async fn sync_after_unlock_update(app: &tauri::AppHandle, reason: &str) {
             .get("group_type")
             .and_then(|v| v.as_str())
             .unwrap_or("virtual");
-        let mtype = rule
-            .get("match_type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        enabled && gtype != "virtual" && mtype == "unlock"
+        enabled
+            && gtype != "virtual"
+            && crate::core::config_builder::rule_has_unlock_match(rule)
     });
 
     if has_unlock_real_group {

@@ -886,22 +886,61 @@ fn extract_lowercase_string_array(val: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn extract_unique_string_array(val: Option<&Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(arr) = val.and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let s = s.to_string();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn resolve_rule_match_types(rule: &Value) -> Vec<String> {
+    let multi = extract_unique_string_array(rule.get("match_types"));
+    if !multi.is_empty() {
+        return multi;
+    }
+    let single = rule
+        .get("match_type")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("keyword");
+    vec![single.to_string()]
+}
+
+/// 判断自定义分组规则是否包含 unlock 匹配方式（兼容单选 match_type 与多选 match_types）
+pub fn rule_has_unlock_match(rule: &Value) -> bool {
+    resolve_rule_match_types(rule)
+        .iter()
+        .any(|t| t == "unlock")
+}
+
 struct CompiledCustomMatcher<'a> {
-    match_type: &'a str,
+    match_types: Vec<String>,
+    match_logic: &'a str,
     keywords: Vec<String>,
     protocols: Vec<String>,
     compiled_regex: Option<regex::Regex>,
-    unlock_service: &'a str,
-    unlock_status: &'a str,
+    unlock_services: Vec<String>,
+    unlock_statuses: Vec<String>,
+    unlock_service_mode: &'a str,
 }
 
 impl<'a> CompiledCustomMatcher<'a> {
     fn from_rule(rule: &'a Value) -> Self {
-        let match_type = rule
-            .get("match_type")
+        let match_types = resolve_rule_match_types(rule);
+        let match_logic = rule
+            .get("match_logic")
             .and_then(|v| v.as_str())
-            .unwrap_or("keyword");
-        let compiled_regex = if match_type == "regex" {
+            .unwrap_or("all");
+        let compiled_regex = if match_types.iter().any(|t| t == "regex") {
             rule.get("pattern")
                 .and_then(|v| v.as_str())
                 .and_then(|p| regex::Regex::new(p).ok())
@@ -910,28 +949,57 @@ impl<'a> CompiledCustomMatcher<'a> {
         };
         let keywords = extract_lowercase_string_array(rule.get("keywords"));
         let protocols = extract_lowercase_string_array(rule.get("protocols"));
-        let unlock_service = rule
-            .get("unlock")
-            .and_then(|u| u.get("service"))
+
+        let unlock_obj = rule.get("unlock");
+        let mut unlock_services =
+            extract_unique_string_array(unlock_obj.and_then(|u| u.get("services")));
+        if unlock_services.is_empty() {
+            if let Some(s) = unlock_obj
+                .and_then(|u| u.get("service"))
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                unlock_services.push(s.to_string());
+            }
+        }
+        let mut unlock_statuses =
+            extract_unique_string_array(unlock_obj.and_then(|u| u.get("statuses")));
+        if unlock_statuses.is_empty() {
+            if let Some(s) = unlock_obj
+                .and_then(|u| u.get("status"))
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                unlock_statuses.push(s.to_string());
+            }
+        }
+        let unlock_service_mode = unlock_obj
+            .and_then(|u| u.get("service_mode"))
             .and_then(|s| s.as_str())
-            .unwrap_or("");
-        let unlock_status = rule
-            .get("unlock")
-            .and_then(|u| u.get("status"))
-            .and_then(|s| s.as_str())
-            .unwrap_or("");
+            .unwrap_or("all");
+
         Self {
-            match_type,
+            match_types,
+            match_logic,
             keywords,
             protocols,
             compiled_regex,
-            unlock_service,
-            unlock_status,
+            unlock_services,
+            unlock_statuses,
+            unlock_service_mode,
         }
     }
 
-    fn matches(&self, tag: &str, protocol_lower: &str, unlock_state: &HashMap<String, Value>) -> bool {
-        match self.match_type {
+    fn matches_single(
+        &self,
+        mtype: &str,
+        tag: &str,
+        protocol_lower: &str,
+        unlock_state: &HashMap<String, Value>,
+    ) -> bool {
+        match mtype {
             "keyword" => {
                 if self.keywords.is_empty() {
                     return false;
@@ -947,15 +1015,40 @@ impl<'a> CompiledCustomMatcher<'a> {
                 !self.protocols.is_empty() && self.protocols.iter().any(|p| p == protocol_lower)
             }
             "unlock" => {
-                !self.unlock_service.is_empty()
-                    && !self.unlock_status.is_empty()
-                    && unlock_state
-                        .get(tag)
-                        .and_then(|s| s.get(self.unlock_service))
+                if self.unlock_services.is_empty() || self.unlock_statuses.is_empty() {
+                    return false;
+                }
+                let Some(node_unlock) = unlock_state.get(tag) else {
+                    return false;
+                };
+                let check_svc = |svc: &String| {
+                    node_unlock
+                        .get(svc.as_str())
                         .and_then(|v| v.as_str())
-                        .is_some_and(|st| st == self.unlock_status)
+                        .is_some_and(|st| self.unlock_statuses.iter().any(|expect| expect == st))
+                };
+                if self.unlock_service_mode == "any" {
+                    self.unlock_services.iter().any(check_svc)
+                } else {
+                    self.unlock_services.iter().all(check_svc)
+                }
             }
             _ => false,
+        }
+    }
+
+    fn matches(&self, tag: &str, protocol_lower: &str, unlock_state: &HashMap<String, Value>) -> bool {
+        if self.match_types.is_empty() {
+            return false;
+        }
+        if self.match_logic == "any" {
+            self.match_types
+                .iter()
+                .any(|t| self.matches_single(t, tag, protocol_lower, unlock_state))
+        } else {
+            self.match_types
+                .iter()
+                .all(|t| self.matches_single(t, tag, protocol_lower, unlock_state))
         }
     }
 }
@@ -3470,5 +3563,92 @@ mod tests {
         assert!(hy2_brutal.get("bbr_profile").is_none());
         assert_eq!(hy2_brutal["keep_alive_period"], "10s");
         assert_eq!(hy2_brutal["disable_path_mtu_discovery"], true);
+    }
+
+    #[test]
+    fn test_custom_group_multi_select_match_types_and_unlock_logic() {
+        let mut outbounds = vec![
+            json!({ "type": "selector", "tag": "proxy", "outbounds": ["auto", "🇯🇵 日本-1", "🇺🇸 美国-1", "🇸🇬 新加坡-1"] }),
+            json!({ "type": "urltest", "tag": "auto", "outbounds": ["🇯🇵 日本-1", "🇺🇸 美国-1", "🇸🇬 新加坡-1"] }),
+            json!({ "type": "vless", "tag": "🇯🇵 日本-1" }),
+            json!({ "type": "trojan", "tag": "🇺🇸 美国-1" }),
+            json!({ "type": "vless", "tag": "🇸🇬 新加坡-1" }),
+        ];
+
+        let mut unlock_state = HashMap::new();
+        unlock_state.insert(
+            "🇯🇵 日本-1".to_string(),
+            json!({ "gemini": "yes", "netflix": "risky" }),
+        );
+        unlock_state.insert(
+            "🇺🇸 美国-1".to_string(),
+            json!({ "gemini": "yes", "netflix": "yes" }),
+        );
+        unlock_state.insert(
+            "🇸🇬 新加坡-1".to_string(),
+            json!({ "gemini": "no", "netflix": "yes" }),
+        );
+
+        let rules = vec![
+            // 多选 match_types (keyword + unlock) + AND + 多服务多状态
+            json!({
+                "id": "r1",
+                "name": "日本或美国Gemini可用",
+                "enabled": true,
+                "match_type": "keyword",
+                "match_types": ["keyword", "unlock"],
+                "match_logic": "all",
+                "group_type": "selector",
+                "keywords": ["日本", "美国"],
+                "pattern": "",
+                "protocols": [],
+                "unlock": {
+                    "service": "gemini",
+                    "status": "yes",
+                    "services": ["gemini", "netflix"],
+                    "statuses": ["yes", "risky"],
+                    "service_mode": "all"
+                }
+            }),
+            // 多选 match_types (protocol + unlock) + OR
+            json!({
+                "id": "r2",
+                "name": "VLESS或Netflix全解锁",
+                "enabled": true,
+                "match_type": "protocol",
+                "match_types": ["protocol", "unlock"],
+                "match_logic": "any",
+                "group_type": "selector",
+                "keywords": [],
+                "pattern": "",
+                "protocols": ["vless"],
+                "unlock": {
+                    "service": "netflix",
+                    "status": "yes",
+                    "services": ["netflix"],
+                    "statuses": ["yes"],
+                    "service_mode": "all"
+                }
+            }),
+        ];
+
+        assert!(rule_has_unlock_match(&rules[0]));
+        assert!(sync_custom_groups_in_outbounds(
+            &mut outbounds,
+            &rules,
+            &unlock_state
+        ));
+
+        let g1 = outbounds
+            .iter()
+            .find(|o| o["tag"] == "custom-日本或美国Gemini可用")
+            .unwrap();
+        assert_eq!(g1["outbounds"], json!(["🇯🇵 日本-1", "🇺🇸 美国-1"]));
+
+        let g2 = outbounds
+            .iter()
+            .find(|o| o["tag"] == "custom-VLESS或Netflix全解锁")
+            .unwrap();
+        assert_eq!(g2["outbounds"], json!(["🇯🇵 日本-1", "🇺🇸 美国-1", "🇸🇬 新加坡-1"]));
     }
 }

@@ -222,15 +222,24 @@ export interface NodeSortConfig {
 /** 自定义分组匹配规则类型（unlock = 按解锁检测结果匹配） */
 export type GroupMatchType = "keyword" | "regex" | "protocol" | "unlock";
 
+/** 多条件组合逻辑：all=同时满足(AND) / any=满足任一(OR) */
+export type MatchCombineLogic = "all" | "any";
+
 /** 自定义分组类型：virtual=仅前端本地匹配展示；其余生成内核真实策略组 */
 export type CustomGroupType = "virtual" | "selector" | "urltest" | "balance";
 
-/** 解锁匹配规则的字段（match_type=unlock 时生效） */
+/** 解锁匹配规则的字段（匹配方式包含 unlock 时生效） */
 export interface UnlockMatchConfig {
-  /** 目标服务 */
+  /** 兼容旧版：主目标服务（保存时同步写入 services[0]） */
   service: UnlockServiceId;
-  /** 期望状态（yes=可用 / no=封锁 / risky=风控疑似 / failed=不可达） */
+  /** 兼容旧版：主期望状态（保存时同步写入 statuses[0]） */
   status: UnlockStatus;
+  /** 多选目标服务列表（非空时优先于 service） */
+  services?: UnlockServiceId[];
+  /** 多选期望状态列表（非空时优先于 status） */
+  statuses?: UnlockStatus[];
+  /** 多服务组合逻辑：all=全部满足（默认）/ any=任一满足 */
+  service_mode?: MatchCombineLogic;
 }
 
 /** 自定义分组规则定义 */
@@ -238,16 +247,21 @@ export interface CustomGroupRule {
   id: string;
   name: string;
   enabled: boolean;
+  /** 兼容旧版：主匹配方式（保存时同步写入 match_types[0]） */
   match_type: GroupMatchType;
+  /** 多选匹配方式列表（非空时优先于 match_type） */
+  match_types?: GroupMatchType[];
+  /** 多匹配方式组合逻辑：all=同时满足（默认）/ any=满足任一 */
+  match_logic?: MatchCombineLogic;
   /** 分组类型：默认 virtual（不进内核）；selector/urltest/balance 生成真实策略组 */
   group_type?: CustomGroupType;
-  /** 关键词列表 (match_type=keyword 时生效) */
+  /** 关键词列表 (匹配方式含 keyword 时生效) */
   keywords: string[];
-  /** 正则表达式 (match_type=regex 时生效) */
+  /** 正则表达式 (匹配方式含 regex 时生效) */
   pattern: string;
-  /** 协议类型 (match_type=protocol 时生效, 如 vmess, trojan) */
+  /** 协议类型 (匹配方式含 protocol 时生效, 如 vmess, trojan) */
   protocols: string[];
-  /** 解锁匹配配置 (match_type=unlock 时生效) */
+  /** 解锁匹配配置 (匹配方式含 unlock 时生效) */
   unlock?: UnlockMatchConfig;
   /** 排序优先级，数字越小越靠前 */
   order: number;

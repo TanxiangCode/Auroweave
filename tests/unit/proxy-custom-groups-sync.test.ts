@@ -138,4 +138,120 @@ describe("proxy.store 自定义分组联动刷新", () => {
     const matchedV2 = store.applyCustomGroups(store.nodeMap.get("proxy") ?? []);
     expect(matchedV2.get("Gemini虚拟组")?.map((n) => n.tag)).toEqual(["n1", "n2"]);
   });
+
+  it("applyCustomGroups 支持多选匹配方式(AND/OR)与多选解锁服务/状态，并兼容旧单选", async () => {
+    const { useProxyStore } = await import("@/stores/proxy.store");
+    setActivePinia(createPinia());
+    const store = useProxyStore();
+
+    const pool: ProxyNode[] = [
+      { tag: "日本-VLESS", type: "VLESS", is_active: false },
+      { tag: "日本-Trojan", type: "Trojan", is_active: false },
+      { tag: "香港-VLESS", type: "VLESS", is_active: false },
+    ];
+    mockState.unlockMap["日本-VLESS"] = {
+      node_tag: "日本-VLESS",
+      services: { gemini: "yes", netflix: "risky" },
+    };
+    mockState.unlockMap["日本-Trojan"] = {
+      node_tag: "日本-Trojan",
+      services: { gemini: "yes", netflix: "yes" },
+    };
+    mockState.unlockMap["香港-VLESS"] = {
+      node_tag: "香港-VLESS",
+      services: { gemini: "no", netflix: "yes" },
+    };
+
+    store.customGroupRules = [
+      {
+        id: "multi-and",
+        name: "日区双解锁",
+        enabled: true,
+        match_type: "keyword",
+        match_types: ["keyword", "unlock"],
+        match_logic: "all",
+        group_type: "virtual",
+        keywords: ["日本"],
+        pattern: "",
+        protocols: [],
+        unlock: {
+          service: "gemini",
+          status: "yes",
+          services: ["gemini", "netflix"],
+          statuses: ["yes", "risky"],
+          service_mode: "all",
+        },
+        order: 0,
+      },
+      {
+        id: "multi-or",
+        name: "VLESS或奈飞全解锁",
+        enabled: true,
+        match_type: "protocol",
+        match_types: ["protocol", "unlock"],
+        match_logic: "any",
+        group_type: "virtual",
+        keywords: [],
+        pattern: "",
+        protocols: ["vless"],
+        unlock: {
+          service: "netflix",
+          status: "yes",
+          services: ["netflix"],
+          statuses: ["yes"],
+          service_mode: "all",
+        },
+        order: 1,
+      },
+    ];
+
+    const grouped = store.applyCustomGroups(pool);
+    expect(grouped.get("日区双解锁")?.map((n) => n.tag)).toEqual([
+      "日本-VLESS",
+      "日本-Trojan",
+    ]);
+    expect(grouped.get("VLESS或奈飞全解锁")?.map((n) => n.tag)).toEqual([
+      "香港-VLESS",
+    ]);
+  });
+
+  it("支持批量新增、批量启停与批量删除自定义分组规则", async () => {
+    const { useProxyStore } = await import("@/stores/proxy.store");
+    setActivePinia(createPinia());
+    const store = useProxyStore();
+
+    await store.addCustomGroupRulesBatch([
+      {
+        name: "香港",
+        enabled: true,
+        match_type: "keyword",
+        match_types: ["keyword"],
+        keywords: ["HK"],
+        pattern: "",
+        protocols: [],
+        order: 0,
+      },
+      {
+        name: "日本",
+        enabled: true,
+        match_type: "keyword",
+        match_types: ["keyword"],
+        keywords: ["JP"],
+        pattern: "",
+        protocols: [],
+        order: 1,
+      },
+    ]);
+    expect(store.customGroupRules.map((r) => r.name)).toEqual(["香港", "日本"]);
+
+    const ids = store.customGroupRules.map((r) => r.id);
+    expect(new Set(ids).size).toBe(2);
+
+    await store.setCustomGroupRulesEnabledBatch([ids[0]], false);
+    expect(store.customGroupRules[0].enabled).toBe(false);
+    expect(store.customGroupRules[1].enabled).toBe(true);
+
+    await store.deleteCustomGroupRulesBatch(ids);
+    expect(store.customGroupRules).toHaveLength(0);
+  });
 });

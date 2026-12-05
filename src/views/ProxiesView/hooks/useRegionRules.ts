@@ -10,6 +10,12 @@ import { useProxyStore } from "@/stores/proxy.store";
 import { useToast } from "@/composables/useToast";
 import type { CustomGroupRule } from "@/types";
 import { builtinRegions } from "../utils/builtin-regions";
+import {
+  getEffectiveMatchTypes,
+  getEffectiveUnlockServices,
+  getEffectiveUnlockStatuses,
+  normalizeCustomGroupRule,
+} from "@/utils/custom-group-rule";
 
 /**
  * 弹窗状态提升为模块级单例：ProxiesView 与 RegionManageModal 各自调用本 Hook，
@@ -45,22 +51,32 @@ export function useRegionRules() {
       name: "",
       enabled: true,
       match_type: "keyword",
+      match_types: ["keyword"],
+      match_logic: "all",
       // 默认使用 selector 真实策略组，使其自动挂入主选择器（proxy）并支持直接切换
       group_type: "selector",
       keywords: [],
       pattern: "",
       protocols: [],
-      // 解锁匹配默认找 Gemini 可用节点（用户可改服务与期望状态）
-      unlock: { service: "gemini", status: "yes" },
+      // 解锁匹配默认找 Gemini 可用节点（用户可多选服务与期望状态）
+      unlock: {
+        service: "gemini",
+        status: "yes",
+        services: ["gemini"],
+        statuses: ["yes"],
+        service_mode: "all",
+      },
       order: proxyStore.customGroupRules.length,
     };
     isNewRule.value = true;
   }
 
-  /** 开始编辑已有规则 */
+  /** 开始编辑已有规则（深拷贝并补齐多选兼容字段，避免取消时污染原状态） */
   function editRule(rule: CustomGroupRule) {
-    // 旧规则（迁移自 localStorage）可能无 group_type，默认 virtual 保证类型下拉正确回显
-    editingRule.value = { group_type: "virtual", ...rule };
+    editingRule.value = normalizeCustomGroupRule({
+      group_type: "virtual",
+      ...rule,
+    });
     isNewRule.value = false;
   }
 
@@ -69,6 +85,11 @@ export function useRegionRules() {
     if (!editingRule.value) return;
     editingRule.value.name = region.name;
     editingRule.value.match_type = "keyword";
+    const curTypes = getEffectiveMatchTypes(editingRule.value);
+    if (!curTypes.includes("keyword")) {
+      editingRule.value.match_types = ["keyword", ...curTypes];
+      editingRule.value.match_type = editingRule.value.match_types[0];
+    }
     editingRule.value.keywords = [...region.keywords];
   }
 
@@ -79,19 +100,28 @@ export function useRegionRules() {
       toast.warning("请填写区域名称");
       return;
     }
+    const normalized = normalizeCustomGroupRule({
+      ...editingRule.value,
+      name: editingRule.value.name.trim(),
+    });
+    const matchTypes = getEffectiveMatchTypes(normalized);
     // unlock 匹配的完整性校验：缺服务/状态时规则永远匹配不到节点
-    if (editingRule.value.match_type === "unlock") {
-      if (!editingRule.value.unlock?.service || !editingRule.value.unlock?.status) {
-        toast.warning("请选择检测服务与期望状态");
+    if (matchTypes.includes("unlock")) {
+      if (
+        getEffectiveUnlockServices(normalized.unlock).length === 0 ||
+        getEffectiveUnlockStatuses(normalized.unlock).length === 0
+      ) {
+        toast.warning("请至少选择一个检测服务与一个期望状态");
         return;
       }
     }
     if (isNewRule.value) {
-      const { id, ...ruleData } = editingRule.value;
+      const { id, ...ruleData } = normalized;
       await proxyStore.addCustomGroupRule(ruleData);
     } else {
-      await proxyStore.updateCustomGroupRule(editingRule.value);
+      await proxyStore.updateCustomGroupRule(normalized);
     }
+    const isRealGroup = (normalized.group_type ?? "virtual") !== "virtual";
     const directClose = isDirectCardEdit.value;
     editingRule.value = null;
     if (directClose) {
@@ -99,7 +129,65 @@ export function useRegionRules() {
       isDirectCardEdit.value = false;
     }
     toast.success("区域规则已保存");
-    await rebuildIfRealGroups();
+    await rebuildIfRealGroups(isRealGroup);
+  }
+
+  /** 批量从内置区域创建独立自定义分组（单次落盘 + 单次重建） */
+  async function batchCreateBuiltinRegions(
+    regions: { name: string; keywords: string[] }[]
+  ): Promise<boolean> {
+    if (regions.length === 0) return false;
+    const existingNames = new Set(
+      proxyStore.customGroupRules.map((r) => r.name.trim())
+    );
+    const groupType = editingRule.value?.group_type ?? "selector";
+    const baseOrder = proxyStore.customGroupRules.length;
+    const toCreate: Omit<CustomGroupRule, "id">[] = [];
+    let skipped = 0;
+
+    for (const region of regions) {
+      const name = region.name.trim();
+      if (!name || existingNames.has(name)) {
+        skipped++;
+        continue;
+      }
+      existingNames.add(name);
+      toCreate.push({
+        name,
+        enabled: true,
+        match_type: "keyword",
+        match_types: ["keyword"],
+        match_logic: "all",
+        group_type: groupType,
+        keywords: [...region.keywords],
+        pattern: "",
+        protocols: [],
+        unlock: {
+          service: "gemini",
+          status: "yes",
+          services: ["gemini"],
+          statuses: ["yes"],
+          service_mode: "all",
+        },
+        order: baseOrder + toCreate.length,
+      });
+    }
+
+    if (toCreate.length === 0) {
+      toast.warning("所选区域已全部存在同名分组");
+      return false;
+    }
+
+    await proxyStore.addCustomGroupRulesBatch(toCreate);
+    editingRule.value = null;
+    toast.success(
+      `已批量创建 ${toCreate.length} 个分组`,
+      skipped > 0 ? `已跳过 ${skipped} 个同名分组` : undefined
+    );
+    if (groupType !== "virtual") {
+      await rebuildIfRealGroups(true);
+    }
+    return true;
   }
 
   /** 删除规则（若删除的是真实组规则，同样带规则重建内核以移除对应组） */
@@ -116,13 +204,42 @@ export function useRegionRules() {
     }
   }
 
+  /** 批量删除规则（单次落盘 + 单次重建） */
+  async function batchDeleteRules(ids: string[]) {
+    if (ids.length === 0) return;
+    const idSet = new Set(ids);
+    const hasReal = proxyStore.customGroupRules.some(
+      (r) => idSet.has(r.id) && (r.group_type ?? "virtual") !== "virtual"
+    );
+    await proxyStore.deleteCustomGroupRulesBatch(ids);
+    toast.success(`已删除 ${ids.length} 条规则`);
+    if (hasReal && (await rebuildIfRealGroups(true))) {
+      toast.info("内核已重启", "对应自定义分组已从节点列表移除");
+    }
+  }
+
+  /** 批量启用/禁用规则（单次落盘 + 单次重建） */
+  async function batchSetRulesEnabled(ids: string[], enabled: boolean) {
+    if (ids.length === 0) return;
+    const idSet = new Set(ids);
+    const hasReal = proxyStore.customGroupRules.some(
+      (r) => idSet.has(r.id) && (r.group_type ?? "virtual") !== "virtual"
+    );
+    await proxyStore.setCustomGroupRulesEnabledBatch(ids, enabled);
+    toast.success(
+      enabled ? `已启用 ${ids.length} 条规则` : `已禁用 ${ids.length} 条规则`
+    );
+    if (hasReal) {
+      await rebuildIfRealGroups(true);
+    }
+  }
+
   /**
    * 期望的真实组与内核现状不一致时：invoke custom_groups_apply 并显式传规则
    * （后端先落盘再重建），确保自定义策略组进/出内核且 settings.json 与前端同步。
-   * 按"期望 vs 现状"而非"是否存在真实规则"判定——删除唯一的真实组时期望为空、
-   * 内核里却还挂着旧组，同样必须重启才能摘掉。返回是否实际重启过。
+   * force=true 时（如修改了匹配条件或批量启停真实组）强制重建配置。
    */
-  async function rebuildIfRealGroups(): Promise<boolean> {
+  async function rebuildIfRealGroups(force = false): Promise<boolean> {
     const rules = proxyStore.customGroupRules;
     const desired = new Set(
       rules
@@ -130,10 +247,10 @@ export function useRegionRules() {
         .map((r) => `custom-${r.name}`)
     );
     const current = new Set(kernelRealGroupTags());
-    if (
+    const sameTags =
       desired.size === current.size &&
-      [...desired].every((t) => current.has(t))
-    ) {
+      [...desired].every((t) => current.has(t));
+    if (sameTags && !(force && (desired.size > 0 || current.size > 0))) {
       return false;
     }
     try {
@@ -244,8 +361,11 @@ export function useRegionRules() {
     editRuleByTag,
     cancelEdit,
     applyBuiltinRegion,
+    batchCreateBuiltinRegions,
     saveRule,
     deleteRule,
+    batchDeleteRules,
+    batchSetRulesEnabled,
     closeRegionModal,
     rebuildIfRealGroups,
   };

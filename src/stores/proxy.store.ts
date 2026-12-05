@@ -4,7 +4,7 @@
  */
 import { defineStore } from "pinia";
 import { ref, computed } from "vue";
-import type { ApiResponse, ProxyGroup, ProxyNode, CustomGroupRule } from "@/types";
+import type { ApiResponse, GroupMatchType, ProxyGroup, ProxyNode, CustomGroupRule } from "@/types";
 import { getProxyGroups, getGroupNodes, selectGroupNode, setProxyMode, getProxyMode, updateGroupConfig as updateGroupConfigApi, getPipelineStatus, closeProxiedConnections } from "@/api/ipc/proxy";
 import type { PipelineStatus } from "@/api/ipc/proxy";
 import { RECENT_GROUPS_MAX } from "@/constants";
@@ -12,6 +12,13 @@ import { useToast } from "@/composables/useToast";
 import { useUnlockStore } from "@/stores/unlock.store";
 import { useSettingsStore } from "@/stores/settings.store";
 import { groupDisplayName } from "@/utils/region";
+import {
+  getEffectiveMatchLogic,
+  getEffectiveMatchTypes,
+  getEffectiveUnlockServiceMode,
+  getEffectiveUnlockServices,
+  getEffectiveUnlockStatuses,
+} from "@/utils/custom-group-rule";
 
 export const useProxyStore = defineStore("proxy", () => {
   const toast = useToast();
@@ -88,6 +95,20 @@ export const useProxyStore = defineStore("proxy", () => {
     return saveCustomGroupRules();
   }
 
+  /** 批量新增自定义分组规则（单次落盘，确保生成的 id 唯一） */
+  function addCustomGroupRulesBatch(rules: Omit<CustomGroupRule, "id">[]): Promise<void> {
+    if (rules.length === 0) return Promise.resolve();
+    const baseTs = Date.now();
+    rules.forEach((rule, idx) => {
+      customGroupRules.value.push({
+        ...rule,
+        id: `${baseTs}_${idx}`,
+      });
+    });
+    customGroupRules.value.sort((a, b) => a.order - b.order);
+    return saveCustomGroupRules();
+  }
+
   function updateCustomGroupRule(rule: CustomGroupRule): Promise<void> {
     const idx = customGroupRules.value.findIndex((r) => r.id === rule.id);
     if (idx !== -1) {
@@ -103,6 +124,29 @@ export const useProxyStore = defineStore("proxy", () => {
     return saveCustomGroupRules();
   }
 
+  /** 批量删除自定义分组规则（单次落盘） */
+  function deleteCustomGroupRulesBatch(ids: string[]): Promise<void> {
+    if (ids.length === 0) return Promise.resolve();
+    const idSet = new Set(ids);
+    customGroupRules.value = customGroupRules.value.filter((r) => !idSet.has(r.id));
+    return saveCustomGroupRules();
+  }
+
+  /** 批量设置自定义分组规则启用状态（单次落盘） */
+  function setCustomGroupRulesEnabledBatch(ids: string[], enabled: boolean): Promise<void> {
+    if (ids.length === 0) return Promise.resolve();
+    const idSet = new Set(ids);
+    let changed = false;
+    customGroupRules.value = customGroupRules.value.map((r) => {
+      if (idSet.has(r.id) && r.enabled !== enabled) {
+        changed = true;
+        return { ...r, enabled };
+      }
+      return r;
+    });
+    return changed ? saveCustomGroupRules() : Promise.resolve();
+  }
+
   /** 根据自定义规则对所有节点进行分组返回 */
   function applyCustomGroups(allNodes: ProxyNode[]): Map<string, ProxyNode[]> {
     if (customGroupRules.value.length === 0) {
@@ -116,49 +160,80 @@ export const useProxyStore = defineStore("proxy", () => {
     for (const rule of customGroupRules.value) {
       if (!rule.enabled) continue;
 
+      const matchTypes = getEffectiveMatchTypes(rule);
+      const matchLogic = getEffectiveMatchLogic(rule);
+      const hasKeyword = matchTypes.includes("keyword");
+      const hasRegex = matchTypes.includes("regex");
+      const hasProtocol = matchTypes.includes("protocol");
+      const hasUnlock = matchTypes.includes("unlock");
+
       // 匹配参数预提取：RegExp/小写关键词每条规则只编译一次。
       // 旧实现在节点循环体内逐节点 new RegExp + toLowerCase——refreshGroups
       // 每 15s 触发一次 customGroups 重算时，300 节点 × N 规则会产生可感知
       // 的 CPU 尖峰。
-      const compiledRegex =
-        rule.match_type === "regex"
-          ? (() => {
-              try {
-                return new RegExp(rule.pattern, "i");
-              } catch (e) {
-                console.warn("无效的正则表达式:", rule.pattern, e);
-                return null;
-              }
-            })()
-          : null;
-      const loweredKeywords =
-        rule.match_type === "keyword"
-          ? rule.keywords.map((kw) => kw.toLowerCase())
-          : [];
-      const loweredProtocols =
-        rule.match_type === "protocol"
-          ? rule.protocols.map((p) => p.toLowerCase())
-          : [];
+      const compiledRegex = hasRegex
+        ? (() => {
+            try {
+              return new RegExp(rule.pattern, "i");
+            } catch (e) {
+              console.warn("无效的正则表达式:", rule.pattern, e);
+              return null;
+            }
+          })()
+        : null;
+      const loweredKeywords = hasKeyword
+        ? rule.keywords.map((kw) => kw.toLowerCase()).filter(Boolean)
+        : [];
+      const loweredProtocols = hasProtocol
+        ? rule.protocols.map((p) => p.toLowerCase()).filter(Boolean)
+        : [];
+      const unlockServices = hasUnlock ? getEffectiveUnlockServices(rule.unlock) : [];
+      const unlockStatuses = hasUnlock ? getEffectiveUnlockStatuses(rule.unlock) : [];
+      const unlockServiceMode = getEffectiveUnlockServiceMode(rule.unlock);
+
+      /** 单个匹配方式对节点的判定 */
+      const matchSingle = (mtype: GroupMatchType, node: ProxyNode): boolean => {
+        if (mtype === "keyword") {
+          return (
+            loweredKeywords.length > 0 &&
+            loweredKeywords.some((kw) => node.tag.toLowerCase().includes(kw))
+          );
+        }
+        if (mtype === "regex") {
+          return compiledRegex?.test(node.tag) ?? false;
+        }
+        if (mtype === "protocol") {
+          return (
+            loweredProtocols.length > 0 &&
+            loweredProtocols.includes(node.type.toLowerCase())
+          );
+        }
+        if (mtype === "unlock") {
+          if (unlockServices.length === 0 || unlockStatuses.length === 0) {
+            return false;
+          }
+          const nodeServices = unlockStore.unlockMap[node.tag]?.services;
+          if (!nodeServices) return false;
+          const checkService = (svc: typeof unlockServices[number]) => {
+            const st = nodeServices[svc];
+            return Boolean(st && unlockStatuses.includes(st));
+          };
+          return unlockServiceMode === "any"
+            ? unlockServices.some(checkService)
+            : unlockServices.every(checkService);
+        }
+        return false;
+      };
 
       const matchedNodes: ProxyNode[] = [];
       for (const node of allNodes) {
         if (matched.has(node.tag)) continue;
 
-        let is_match = false;
-        if (rule.match_type === "keyword") {
-          is_match = loweredKeywords.some((kw) => node.tag.toLowerCase().includes(kw));
-        } else if (rule.match_type === "regex") {
-          is_match = compiledRegex?.test(node.tag) ?? false;
-        } else if (rule.match_type === "protocol") {
-          is_match = loweredProtocols.includes(node.type.toLowerCase());
-        } else if (rule.match_type === "unlock") {
-          // 解锁匹配：按 unlockMap 中该节点最近一次检测的指定服务状态判定
-          const cfg = rule.unlock;
-          if (cfg?.service && cfg.status) {
-            const status = unlockStore.unlockMap[node.tag]?.services?.[cfg.service];
-            is_match = status === cfg.status;
-          }
-        }
+        const is_match =
+          matchTypes.length > 0 &&
+          (matchLogic === "any"
+            ? matchTypes.some((t) => matchSingle(t, node))
+            : matchTypes.every((t) => matchSingle(t, node)));
 
         if (is_match) {
           matchedNodes.push(node);
@@ -702,8 +777,11 @@ export const useProxyStore = defineStore("proxy", () => {
     loadCustomGroupRules,
     syncRulesToSettings,
     addCustomGroupRule,
+    addCustomGroupRulesBatch,
     updateCustomGroupRule,
     deleteCustomGroupRule,
+    deleteCustomGroupRulesBatch,
+    setCustomGroupRulesEnabledBatch,
     applyCustomGroups,
     // 分组配置持久化（P0 修复新增）
     updateGroupConfig,

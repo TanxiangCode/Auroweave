@@ -33,6 +33,7 @@ import { useSpeedtestActions } from "./hooks/useSpeedtestActions";
 import { useUnlockActions } from "./hooks/useUnlockActions";
 import { useRegionRules } from "./hooks/useRegionRules";
 import { groupDisplayName } from "@/utils/region";
+import { ruleHasUnlockMatch } from "@/utils/custom-group-rule";
 
 // Store 实例（用于模板直接读取批量测速进度等全局状态）
 const proxyStore = useProxyStore();
@@ -113,24 +114,34 @@ async function requestRegionDelete(tag: string) {
   }
 }
 
-/** 恢复被删除的地区分组（自定义区域管理弹窗内触发） */
-async function restoreRegionGroup(tag: string) {
+/** 批量恢复被删除的地区分组（自定义区域管理弹窗内触发） */
+async function restoreRegionGroups(tags: string[]) {
+  if (tags.length === 0) return;
+  const tagSet = new Set(tags);
   const cur = settingsStore.settings.region_group_exclusions ?? [];
-  const next = cur.filter((t) => t !== tag);
+  const next = cur.filter((t) => !tagSet.has(t));
   const res = await applyRegionExclusions(next);
   if (res.success) {
     settingsStore.settings.region_group_exclusions = next;
-    toast.success("地区分组已恢复", "配置已重建");
+    toast.success(
+      tags.length > 1 ? `已恢复 ${tags.length} 个地区分组` : "地区分组已恢复",
+      "配置已重建"
+    );
     await proxyStore.fetchGroups();
   } else {
     toast.error("恢复失败", res.error || "未知异常");
   }
 }
 
+/** 恢复单个被删除的地区分组 */
+async function restoreRegionGroup(tag: string) {
+  await restoreRegionGroups([tag]);
+}
+
 /** 含 unlock 匹配的规则名集合（GroupSidebar 时效提示用） */
 const unlockRuleNames = computed(() =>
   proxyStore.customGroupRules
-    .filter((r) => r.enabled && r.match_type === "unlock")
+    .filter((r) => r.enabled && ruleHasUnlockMatch(r))
     .map((r) => r.name)
 );
 
@@ -465,6 +476,7 @@ onDeactivated(() => {
       :excluded-groups="settingsStore.settings.region_group_exclusions ?? []"
       @close="closeRegionModal"
       @restore-region="restoreRegionGroup"
+      @restore-regions="restoreRegionGroups"
     />
   </div>
 </template>
