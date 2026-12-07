@@ -3,12 +3,16 @@
  * 作者: TanXiang
  */
 import { parseProcessInfo, type ParsedAppInfo } from "./process-helper";
+import { isLanClientIp, normalizeIp } from "./connection-route";
 
 export interface SemanticAuditRecord {
   id: string;
   timestamp: string;
   process: string;
   processPath?: string;
+  sourceIP?: string;
+  sourcePort?: number;
+  isLanClient: boolean;
   appIcon: string;
   appDisplayName: string;
   appCategory: ParsedAppInfo["category"];
@@ -155,6 +159,8 @@ export function translateConnection(
     rulePayload?: string;
     process?: string;
     processPath?: string;
+    sourceIP?: string;
+    sourcePort?: number;
     network?: string;
     type?: string;
     chains?: string[];
@@ -171,8 +177,18 @@ export function translateConnection(
   const isDirect = outbound.toLowerCase() === "direct";
   const isBlock = outbound.toLowerCase() === "block" || outbound.toLowerCase() === "reject";
 
-  // 1. 进程识别与友好名解析
-  const appInfo = parseProcessInfo(conn.process, conn.processPath, domain);
+  // 1. 进程识别与友好名解析（局域网外部设备接入时无本地进程名，按来源 IP 归类）
+  const cleanSourceIp = normalizeIp(conn.sourceIP);
+  const isLanClient = isLanClientIp(cleanSourceIp, conn.type);
+  const parsedAppInfo = parseProcessInfo(conn.process, conn.processPath, domain);
+  const appInfo: ParsedAppInfo =
+    isLanClient && !conn.process
+      ? {
+          ...parsedAppInfo,
+          displayName: `局域网设备 (${cleanSourceIp})`,
+          icon: "Network",
+        }
+      : parsedAppInfo;
 
   // 2. 默认分类与描述初始化
   let category = isDirect ? "大陆直连" : isBlock ? "安全阻断" : "境外加速";
@@ -183,6 +199,9 @@ export function translateConnection(
     ? "已拦截恶意或未知风险请求"
     : `由 ${appInfo.displayName} 发起，经 [${outbound}] 节点加密转发`;
   let securityBadges: string[] = isDirect ? ["国内直连"] : isBlock ? ["安全拦截"] : ["加密隧道"];
+  if (isLanClient) {
+    securityBadges = ["局域网接入", ...securityBadges];
+  }
   let riskLevel: SemanticAuditRecord["riskLevel"] = isBlock ? "notice" : "safe";
 
   // 3. 匹配语义规则库
@@ -191,7 +210,7 @@ export function translateConnection(
       category = rule.categoryName;
       semanticTitle = rule.titleTemplate(appInfo.displayName, domain);
       semanticDesc = rule.descTemplate(appInfo.displayName, outbound, isDirect, isBlock);
-      securityBadges = [...rule.badges];
+      securityBadges = isLanClient ? ["局域网接入", ...rule.badges] : [...rule.badges];
       riskLevel = isBlock ? "notice" : rule.risk;
       break;
     }
@@ -212,6 +231,9 @@ export function translateConnection(
     timestamp: new Date(conn.start || Date.now()).toLocaleTimeString("zh-CN", { hour12: false }),
     process: conn.process || "",
     processPath: conn.processPath || "",
+    sourceIP: cleanSourceIp || undefined,
+    sourcePort: conn.sourcePort || 0,
+    isLanClient,
     appIcon: appInfo.icon,
     appDisplayName: appInfo.displayName,
     appCategory: appInfo.category,

@@ -75,7 +75,7 @@
           :value="searchQuery"
           @input="$emit('update:searchQuery', ($event.target as HTMLInputElement).value)"
           type="text"
-          placeholder="搜索进程名、目标域名、IP 地址、分流规则或节点..."
+          placeholder="搜索进程名、来源IP、目标域名、规则或节点..."
         />
         <button
           v-if="searchQuery"
@@ -153,6 +153,14 @@
         >
            安全拦截
         </button>
+        <button
+          class="capsule lan"
+          :class="{ active: statusFilter === 'lan' }"
+          @click="$emit('update:statusFilter', 'lan')"
+          title="筛选局域网设备接入连接及内网目标连接"
+        >
+          <BaseIcon name="Network" :size="12" /> 局域网<template v-if="lanCount"> ({{ lanCount }})</template>
+        </button>
       </div>
 
       <!-- 协议筛选 -->
@@ -222,7 +230,7 @@ const SORT_OPTION_LIST = Object.entries(SORT_OPTIONS).map(([value, { label }]) =
 
 defineProps<{
   searchQuery: string;
-  statusFilter: "all" | "proxied" | "direct" | "blocked";
+  statusFilter: "all" | "proxied" | "direct" | "blocked" | "lan";
   protocolFilter: "all" | "tcp" | "udp";
   viewMode: "semantic" | "table" | "raw" | "connectivity";
   autoPauseOnHover: boolean;
@@ -231,12 +239,13 @@ defineProps<{
   showHistory: boolean;
   totalCount: number;
   matchCount: number;
+  lanCount?: number;
   isPaused: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: "update:searchQuery", val: string): void;
-  (e: "update:statusFilter", val: "all" | "proxied" | "direct" | "blocked"): void;
+  (e: "update:statusFilter", val: "all" | "proxied" | "direct" | "blocked" | "lan"): void;
   (e: "update:protocolFilter", val: "all" | "tcp" | "udp"): void;
   (e: "update:viewMode", val: "semantic" | "table" | "raw" | "connectivity"): void;
   (e: "update:autoPauseOnHover", val: boolean): void;
@@ -673,6 +682,18 @@ onUnmounted(() => {
   background: color-mix(in srgb, var(--status-danger) 15%, transparent);
   border-color: var(--status-danger);
   color: var(--status-danger);
+}
+
+.capsule.lan {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.capsule.lan.active {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: #f59e0b;
+  color: #f59e0b;
 }
 
 .proto-selector {

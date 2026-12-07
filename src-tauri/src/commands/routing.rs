@@ -73,7 +73,46 @@ fn validate_outbound_tag(tag: &str) -> Result<(), AppError> {
     }
 }
 
-/// 校验单条自定义规则：类型白名单 + 出站集合 + 正则可编译
+/// 解析单条自定义规则中的多个匹配项（支持换行、中英文逗号、分号、空格分隔及 # 行内注释）
+///
+/// `domain_regex` 仅按换行拆分，避免误拆正则量词 `{1,3}` 中的逗号；
+/// 返回值保持原有录入顺序并去重。
+pub fn parse_custom_rule_payloads(rule_type: &str, payload: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for raw_line in payload.lines() {
+        let trimmed_line = raw_line.trim();
+        if trimmed_line.is_empty() {
+            continue;
+        }
+        if rule_type == "domain_regex" {
+            if seen.insert(trimmed_line.to_string()) {
+                result.push(trimmed_line.to_string());
+            }
+            continue;
+        }
+
+        // 非正则类型支持在行内使用 # 添加注释
+        let clean_line = trimmed_line.split('#').next().unwrap_or("").trim();
+        if clean_line.is_empty() {
+            continue;
+        }
+
+        for token in clean_line.split(|c: char| {
+            c == ',' || c == '，' || c == '、' || c == ';' || c == '；' || c.is_whitespace()
+        }) {
+            let item = token.trim();
+            if !item.is_empty() && seen.insert(item.to_string()) {
+                result.push(item.to_string());
+            }
+        }
+    }
+
+    result
+}
+
+/// 校验单条自定义规则：类型白名单 + 出站集合 + 多条目非空 + 正则逐条可编译
 fn validate_custom_rule(rule: &CustomRuleItem) -> Result<(), AppError> {
     if !VALID_RULE_TYPES.contains(&rule.rule_type.as_str()) {
         return Err(AppError::Validation(format!(
@@ -82,17 +121,20 @@ fn validate_custom_rule(rule: &CustomRuleItem) -> Result<(), AppError> {
             VALID_RULE_TYPES.join(" / ")
         )));
     }
-    if rule.payload.trim().is_empty() {
+    let payloads = parse_custom_rule_payloads(&rule.rule_type, &rule.payload);
+    if payloads.is_empty() {
         return Err(AppError::Validation("规则匹配内容不能为空".to_string()));
     }
     validate_outbound_tag(&rule.outbound_tag)?;
-    // domain_regex 类型在保存前用 regex 编译校验，防止坏正则进入 config.json 导致内核启动失败
+    // domain_regex 类型在保存前逐条用 regex 编译校验，防止坏正则进入 config.json 导致内核启动失败
     if rule.rule_type == "domain_regex" {
-        if let Err(e) = regex::Regex::new(rule.payload.trim()) {
-            return Err(AppError::Validation(format!(
-                "domain_regex 正则表达式无效: {}",
-                e
-            )));
+        for item in &payloads {
+            if let Err(e) = regex::Regex::new(item) {
+                return Err(AppError::Validation(format!(
+                    "domain_regex 正则表达式 [{}] 无效: {}",
+                    item, e
+                )));
+            }
         }
     }
     Ok(())
@@ -228,8 +270,10 @@ pub async fn routing_save_app_rule(
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct CustomRuleItem {
     pub id: String,
-    pub rule_type: String, // "domain" | "domain_suffix" | "domain_keyword" | "domain_regex" | "ip_cidr"
-    pub payload: String,   // 匹配内容
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>, // 规则/域名组名称（选填，多条目规则时用于展示组名）
+    pub rule_type: String,    // "domain" | "domain_suffix" | "domain_keyword" | "domain_regex" | "ip_cidr"
+    pub payload: String,      // 匹配内容（支持多行/逗号分隔录入多个表达式）
     pub outbound_tag: String, // "proxy" | "direct" | "block" | 节点名称
     pub enabled: bool,
     pub description: Option<String>,

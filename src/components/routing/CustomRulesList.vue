@@ -1,67 +1,100 @@
 <template>
   <div class="custom-rules-container">
-    <!-- 头部操作与检索栏 -->
+    <!-- 头部操作与检索栏（双行清晰布局：第一行搜索+动作按钮组，第二行类型胶囊+计数） -->
     <div class="rules-toolbar">
-      <!-- 搜索框 -->
-      <div class="search-box">
-        <span class="search-icon"></span>
-        <input
-          v-model="searchQuery"
-          type="text"
-          placeholder="搜索域名、后缀、关键字、IP 或备注..."
-        />
-        <button v-if="searchQuery" class="btn-clear" @click="searchQuery = ''"><BaseIcon name="X" :size="14" /></button>
+      <div class="toolbar-row-primary">
+        <!-- 搜索框 -->
+        <div class="search-box">
+          <BaseIcon name="Search" :size="14" class="search-icon" />
+          <input
+            v-model="searchQuery"
+            type="text"
+            placeholder="搜索组名、域名、后缀、关键字、IP 或备注..."
+          />
+          <button v-if="searchQuery" class="btn-clear" @click="searchQuery = ''">
+            <BaseIcon name="X" :size="14" />
+          </button>
+        </div>
+
+        <!-- 预设库 / 导入 / 导出 / 新增规则按钮组 -->
+        <div class="toolbar-actions">
+          <button
+            class="btn-toolbar-preset"
+            title="从常用规则组预设库一键添加（GitHub、Gemini、流媒体等）"
+            @click="showPresetModal = true"
+          >
+            <BaseIcon name="Layers" :size="14" /> 预设库
+          </button>
+          <button
+            class="btn-toolbar-secondary"
+            title="从 JSON 文件导入分流规则（与现有规则合并去重）"
+            @click="handleImport"
+          >
+            <BaseIcon name="Download" :size="14" /> 导入
+          </button>
+          <button
+            class="btn-toolbar-secondary"
+            title="导出全部分流规则为 JSON 文件"
+            @click="handleExport"
+          >
+            <BaseIcon name="Share2" :size="14" /> 导出
+          </button>
+          <button class="btn-add-rule primary" @click="openAddModal">
+            <span class="btn-add-content"><BaseIcon name="Plus" :size="15" /> 添加分流规则</span>
+          </button>
+        </div>
       </div>
 
-      <!-- 类型胶囊筛选 -->
-      <div class="type-capsules">
-        <button
-          class="capsule"
-          :class="{ active: typeFilter === 'all' }"
-          @click="typeFilter = 'all'"
-        >
-          全部 ({{ rules.length }})
-        </button>
-        <button
-          class="capsule domain_suffix"
-          :class="{ active: typeFilter === 'domain_suffix' }"
-          @click="typeFilter = 'domain_suffix'"
-        >
-          后缀通配 ({{ countByType('domain_suffix') }})
-        </button>
-        <button
-          class="capsule domain"
-          :class="{ active: typeFilter === 'domain' }"
-          @click="typeFilter = 'domain'"
-        >
-          精准域名 ({{ countByType('domain') }})
-        </button>
-        <button
-          class="capsule domain_keyword"
-          :class="{ active: typeFilter === 'domain_keyword' }"
-          @click="typeFilter = 'domain_keyword'"
-        >
-          关键字 ({{ countByType('domain_keyword') }})
-        </button>
-        <button
-          class="capsule ip_cidr"
-          :class="{ active: typeFilter === 'ip_cidr' }"
-          @click="typeFilter = 'ip_cidr'"
-        >
-          IP 网段 ({{ countByType('ip_cidr') }})
-        </button>
-      </div>
+      <div class="toolbar-row-filters">
+        <!-- 类型胶囊筛选 -->
+        <div class="type-capsules">
+          <button
+            class="capsule"
+            :class="{ active: typeFilter === 'all' }"
+            @click="typeFilter = 'all'"
+          >
+            全部 ({{ rules.length }})
+          </button>
+          <button
+            class="capsule group_rule"
+            :class="{ active: typeFilter === 'group' }"
+            @click="typeFilter = 'group'"
+            title="筛选包含多个匹配项的规则组"
+          >
+            规则组 ({{ groupRuleCount }})
+          </button>
+          <button
+            class="capsule domain_suffix"
+            :class="{ active: typeFilter === 'domain_suffix' }"
+            @click="typeFilter = 'domain_suffix'"
+          >
+            后缀通配 ({{ countByType('domain_suffix') }})
+          </button>
+          <button
+            class="capsule domain"
+            :class="{ active: typeFilter === 'domain' }"
+            @click="typeFilter = 'domain'"
+          >
+            精准域名 ({{ countByType('domain') }})
+          </button>
+          <button
+            class="capsule domain_keyword"
+            :class="{ active: typeFilter === 'domain_keyword' }"
+            @click="typeFilter = 'domain_keyword'"
+          >
+            关键字 ({{ countByType('domain_keyword') }})
+          </button>
+          <button
+            class="capsule ip_cidr"
+            :class="{ active: typeFilter === 'ip_cidr' }"
+            @click="typeFilter = 'ip_cidr'"
+          >
+            IP 网段 ({{ countByType('ip_cidr') }})
+          </button>
+        </div>
 
-      <!-- 导入 / 导出 / 新增规则按钮 -->
-      <button class="btn-add-rule" title="从 JSON 文件导入分流规则（与现有规则合并去重）" @click="handleImport">
-        <span class="btn-add-content"><BaseIcon name="Download" :size="15" /> 导入</span>
-      </button>
-      <button class="btn-add-rule" title="导出全部分流规则为 JSON 文件" @click="handleExport">
-        <span class="btn-add-content"><BaseIcon name="Share2" :size="15" /> 导出</span>
-      </button>
-      <button class="btn-add-rule primary" @click="openAddModal">
-        <span class="btn-add-content"><BaseIcon name="Plus" :size="15" /> 添加分流规则</span>
-      </button>
+        <span class="filter-count-hint">共 {{ filteredRules.length }} 条</span>
+      </div>
     </div>
 
     <!-- 导入文件选择（隐藏 input） -->
@@ -92,13 +125,40 @@
           class="rule-card glass-effect"
           :class="{ disabled: !rule.enabled }"
         >
-          <!-- 左侧：类型标识与匹配表达式 -->
+          <!-- 左侧：类型标识与匹配表达式（兼容单条与多条目规则组） -->
           <div class="rule-left">
             <span class="type-badge" :class="rule.rule_type">
               {{ getTypeLabel(rule.rule_type) }}
             </span>
             <div class="rule-details">
-              <span class="payload-text" :title="rule.payload">{{ rule.payload }}</span>
+              <div class="rule-title-row">
+                <span class="payload-text" :title="getRuleItems(rule).join(', ')">
+                  {{ getCustomRuleDisplayTitle(rule) }}
+                </span>
+                <span v-if="getRuleItems(rule).length > 1" class="group-count-badge">
+                  {{ getRuleItems(rule).length }} 项
+                </span>
+              </div>
+              <!-- 多条目规则组展示标签预览与展开开关；单条且有组名时补充展示表达式 -->
+              <div v-if="getRuleItems(rule).length > 1" class="group-items-preview">
+                <span
+                  v-for="item in getVisibleItems(rule)"
+                  :key="item"
+                  class="payload-chip"
+                >
+                  {{ item }}
+                </span>
+                <button
+                  v-if="getRuleItems(rule).length > 3"
+                  class="btn-expand-items"
+                  @click.stop="toggleExpandRule(rule.id)"
+                >
+                  {{ expandedRuleIds.has(rule.id) ? '收起' : `+${getRuleItems(rule).length - 3} 展开` }}
+                </button>
+              </div>
+              <span v-else-if="rule.name && rule.name.trim()" class="single-sub-payload">
+                {{ getRuleItems(rule)[0] || rule.payload }}
+              </span>
               <span v-if="rule.description" class="desc-text">{{ rule.description }}</span>
             </div>
           </div>
@@ -157,6 +217,17 @@
         </div>
 
         <div class="modal-body">
+          <!-- 规则/域名组名称 -->
+          <div class="form-group">
+            <label class="form-label">规则名称 / 域名组名 (选填)</label>
+            <input
+              v-model="formRule.name"
+              type="text"
+              class="form-input"
+              placeholder="例如：GitHub 域名组、Gemini 全家桶（多域名时建议填写）"
+            />
+          </div>
+
           <!-- 规则类型选择 -->
           <div class="form-group">
             <label class="form-label">匹配模式类型</label>
@@ -199,15 +270,20 @@
             </div>
           </div>
 
-          <!-- 匹配表达式输入 -->
+          <!-- 匹配表达式输入（支持单条或多行/逗号分隔批量录入） -->
           <div class="form-group">
-            <label class="form-label">匹配内容 (Payload)</label>
-            <input
+            <div class="label-with-counter">
+              <label class="form-label">匹配内容 (Payload，支持每行一个或逗号分隔多个)</label>
+              <span v-if="parsedFormCount > 0" class="payload-counter">
+                已识别 {{ parsedFormCount }} 项
+              </span>
+            </div>
+            <textarea
               v-model="formRule.payload"
-              type="text"
-              class="form-input mono"
-              :placeholder="getPlaceholder(formRule.rule_type)"
-            />
+              rows="5"
+              class="form-input form-textarea mono"
+              :placeholder="getMultiPlaceholder(formRule.rule_type)"
+            ></textarea>
           </div>
 
           <!-- 目标出站选择 -->
@@ -233,12 +309,21 @@
 
         <div class="modal-footer">
           <button class="btn-modal-cancel" @click="showModal = false">取消</button>
-          <button class="btn-modal-submit" :disabled="!formRule.payload.trim()" @click="submitRule">
+          <button class="btn-modal-submit" :disabled="parsedFormCount === 0" @click="submitRule">
             保存并热重载
           </button>
         </div>
       </div>
     </div>
+
+    <!-- 独立常用规则组预设库弹窗 -->
+    <RulePresetLibraryModal
+      :visible="showPresetModal"
+      :existing-rule-names="existingRuleNames"
+      @close="showPresetModal = false"
+      @quick-add="handlePresetQuickAdd"
+      @load-to-editor="handlePresetLoadToEditor"
+    />
   </div>
 </template>
 
@@ -255,16 +340,34 @@ import {
 } from "@/api/ipc/routing";
 import { useToast } from "@/composables/useToast";
 import OutboundSelector from "./OutboundSelector.vue";
+import RulePresetLibraryModal from "./RulePresetLibraryModal.vue";
 import { groupDisplayName } from "@/utils/region";
+import {
+  type CustomRulePreset,
+  parseCustomRulePayloads,
+  normalizeCustomRulePayload,
+  getCustomRuleDisplayTitle,
+} from "@/utils/custom-rule-payload";
 
 const rules = ref<CustomRuleItem[]>([]);
 const searchQuery = ref("");
 const typeFilter = ref<string>("all");
 const loading = ref(false);
 const showModal = ref(false);
+const showPresetModal = ref(false);
 const isEditing = ref(false);
 const toast = useToast();
 const importFileInput = ref<HTMLInputElement | null>(null);
+
+/** 已添加到列表中的规则组名称集合（用于预设库标记“已添加”） */
+const existingRuleNames = computed(
+  () =>
+    new Set(
+      rules.value
+        .map((r) => (r.name || "").trim())
+        .filter(Boolean)
+    )
+);
 
 /** 导出全部规则：落盘到用户选择的文件（应用内拼 JSON，经 Blob 下载） */
 async function handleExport() {
@@ -315,12 +418,40 @@ async function onImportFileSelected(e: Event) {
 
 const formRule = ref<CustomRuleItem>({
   id: "",
+  name: "",
   rule_type: "domain_suffix",
   payload: "",
   outbound_tag: "proxy",
   enabled: true,
   description: "",
 });
+
+const expandedRuleIds = ref<Set<string>>(new Set());
+
+function getRuleItems(rule: CustomRuleItem): string[] {
+  return parseCustomRulePayloads(rule.rule_type, rule.payload);
+}
+
+function getVisibleItems(rule: CustomRuleItem): string[] {
+  const items = getRuleItems(rule);
+  if (expandedRuleIds.value.has(rule.id) || items.length <= 3) return items;
+  return items.slice(0, 3);
+}
+
+function toggleExpandRule(id: string) {
+  const next = new Set(expandedRuleIds.value);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  expandedRuleIds.value = next;
+}
+
+const parsedFormCount = computed(
+  () => parseCustomRulePayloads(formRule.value.rule_type, formRule.value.payload).length
+);
+
+const groupRuleCount = computed(
+  () => rules.value.filter((r) => getRuleItems(r).length > 1).length
+);
 
 function countByType(type: string): number {
   return rules.value.filter((r) => r.rule_type === type).length;
@@ -329,7 +460,9 @@ function countByType(type: string): number {
 const filteredRules = computed(() => {
   let list = rules.value;
 
-  if (typeFilter.value !== "all") {
+  if (typeFilter.value === "group") {
+    list = list.filter((r) => getRuleItems(r).length > 1);
+  } else if (typeFilter.value !== "all") {
     list = list.filter((r) => r.rule_type === typeFilter.value);
   }
 
@@ -337,6 +470,7 @@ const filteredRules = computed(() => {
   if (q) {
     list = list.filter(
       (r) =>
+        (r.name && r.name.toLowerCase().includes(q)) ||
         r.payload.toLowerCase().includes(q) ||
         (r.description && r.description.toLowerCase().includes(q)) ||
         r.outbound_tag.toLowerCase().includes(q)
@@ -357,14 +491,62 @@ function getTypeLabel(type: string): string {
   }
 }
 
-function getPlaceholder(type: string): string {
+function getMultiPlaceholder(type: string): string {
   switch (type) {
-    case "domain": return "例如 chatgpt.com 或 api.github.com";
-    case "domain_suffix": return "例如 .github.com 或 .openai.com 或 cn";
-    case "domain_keyword": return "例如 google 或 steam";
-    case "domain_regex": return "例如 ^api\..+";
-    case "ip_cidr": return "例如 192.168.1.0/24 或 1.1.1.1/32";
-    default: return "请输入匹配表达式";
+    case "domain":
+      return "每行一个或逗号分隔，例如：\napi.github.com\nraw.githubusercontent.com";
+    case "domain_suffix":
+      return "每行一个或逗号分隔，例如：\ngithub.com\ngithubusercontent.com\nghcr.io";
+    case "domain_keyword":
+      return "每行一个或逗号分隔，例如：\ngithub\nopenai";
+    case "domain_regex":
+      return "每行一条正则表达式，例如：\n^api\\..+";
+    case "ip_cidr":
+      return "每行一个 CIDR 网段，例如：\n192.168.1.0/24\n10.0.0.0/8";
+    default:
+      return "每行一个匹配表达式";
+  }
+}
+
+function handlePresetLoadToEditor(payload: {
+  preset: CustomRulePreset;
+  outboundTag: string;
+}) {
+  const { preset, outboundTag } = payload;
+  showPresetModal.value = false;
+  isEditing.value = false;
+  formRule.value = {
+    id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+    name: preset.name,
+    rule_type: preset.rule_type,
+    payload: preset.payloads.join("\n"),
+    outbound_tag: outboundTag,
+    enabled: true,
+    description: preset.description,
+  };
+  showModal.value = true;
+}
+
+async function handlePresetQuickAdd(payload: {
+  preset: CustomRulePreset;
+  outboundTag: string;
+}) {
+  const { preset, outboundTag } = payload;
+  const item: CustomRuleItem = {
+    id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+    name: preset.name,
+    rule_type: preset.rule_type,
+    payload: preset.payloads.join("\n"),
+    outbound_tag: outboundTag,
+    enabled: true,
+    description: preset.description,
+  };
+  const res = await addCustomRule(item);
+  if (res.success) {
+    toast.success("预设规则组已添加", `[${preset.name}] → ${groupDisplayName(outboundTag)}`);
+    await fetchData();
+  } else {
+    toast.error("添加预设失败", res.error || "未知异常");
   }
 }
 
@@ -381,6 +563,7 @@ function openAddModal() {
   isEditing.value = false;
   formRule.value = {
     id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+    name: "",
     rule_type: "domain_suffix",
     payload: "",
     outbound_tag: "proxy",
@@ -394,6 +577,7 @@ function openEditModal(rule: CustomRuleItem) {
   isEditing.value = true;
   formRule.value = {
     id: rule.id,
+    name: rule.name || "",
     rule_type: rule.rule_type,
     payload: rule.payload,
     outbound_tag: rule.outbound_tag,
@@ -404,14 +588,25 @@ function openEditModal(rule: CustomRuleItem) {
 }
 
 async function submitRule() {
-  if (!formRule.value.payload.trim()) return;
+  const normalizedPayload = normalizeCustomRulePayload(
+    formRule.value.rule_type,
+    formRule.value.payload
+  );
+  if (!normalizedPayload) return;
+
+  const trimmedName = (formRule.value.name || "").trim();
+  const payloadToSave: CustomRuleItem = {
+    ...formRule.value,
+    name: trimmedName || undefined,
+    payload: normalizedPayload,
+  };
 
   const editing = isEditing.value;
-  const res = await addCustomRule({ ...formRule.value });
+  const res = await addCustomRule(payloadToSave);
   if (res.success) {
     toast.success(
       editing ? "规则已更新" : "规则已保存",
-      `[${formRule.value.payload}] → ${groupDisplayName(formRule.value.outbound_tag)}`
+      `[${getCustomRuleDisplayTitle(payloadToSave)}] → ${groupDisplayName(payloadToSave.outbound_tag)}`
     );
     showModal.value = false;
     await fetchData();
@@ -423,13 +618,13 @@ async function submitRule() {
 async function toggleRuleEnabled(rule: CustomRuleItem) {
   rule.enabled = !rule.enabled;
   await addCustomRule(rule);
-  toast.info(rule.enabled ? "规则已启用" : "规则已禁用", rule.payload);
+  toast.info(rule.enabled ? "规则已启用" : "规则已禁用", getCustomRuleDisplayTitle(rule));
 }
 
 async function handleOutboundChange(rule: CustomRuleItem, outbound: string) {
   rule.outbound_tag = outbound;
   await addCustomRule(rule);
-  toast.success("分流策略已更新", `[${rule.payload}] → ${groupDisplayName(outbound)}`);
+  toast.success("分流策略已更新", `[${getCustomRuleDisplayTitle(rule)}] → ${groupDisplayName(outbound)}`);
 }
 
 async function handleDeleteRule(id: string) {
@@ -462,18 +657,45 @@ onActivated(() => {
 
 .rules-toolbar {
   display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.toolbar-row-primary {
+  display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.toolbar-row-filters {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
-  flex-shrink: 0;
+}
+
+.filter-count-hint {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
 }
 
 .search-box {
   flex: 1;
-  min-width: 220px;
+  min-width: 180px;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   padding: 6px 12px;
   background: var(--surface-raised);
   border: 1px solid var(--border-normal);
@@ -541,6 +763,41 @@ onActivated(() => {
   color: var(--text-primary);
 }
 
+.btn-toolbar-secondary,
+.btn-toolbar-preset {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 11px;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: 8px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border-normal);
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.15s;
+}
+
+.btn-toolbar-secondary:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.btn-toolbar-preset {
+  color: var(--accent-cyan-vivid);
+  border-color: color-mix(in srgb, var(--accent-cyan-vivid) 30%, transparent);
+  background: color-mix(in srgb, var(--accent-cyan-vivid) 8%, transparent);
+  font-weight: 600;
+}
+
+.btn-toolbar-preset:hover {
+  background: color-mix(in srgb, var(--accent-cyan-vivid) 16%, transparent);
+  border-color: var(--accent-cyan-vivid);
+}
+
 .btn-add-rule {
   display: inline-flex;
   align-items: center;
@@ -551,6 +808,7 @@ onActivated(() => {
   border-radius: 8px;
   border: none;
   cursor: pointer;
+  white-space: nowrap;
   background: color-mix(in srgb, var(--accent-cyan-vivid) 18%, transparent);
   color: var(--accent-cyan-vivid);
   border: 1px solid color-mix(in srgb, var(--accent-cyan-vivid) 35%, transparent);
@@ -629,9 +887,73 @@ onActivated(() => {
 .rule-details {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
   min-width: 0;
   flex: 1;
+}
+
+.rule-title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.group-count-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: var(--accent-cyan-vivid);
+  background: color-mix(in srgb, var(--accent-cyan-vivid) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent-cyan-vivid) 28%, transparent);
+  flex-shrink: 0;
+}
+
+.group-items-preview {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.payload-chip {
+  font-size: 11px;
+  font-family: monospace;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.btn-expand-items {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: transparent;
+  border: 1px dashed var(--border-normal);
+  color: var(--accent-cyan-vivid);
+  cursor: pointer;
+}
+
+.btn-expand-items:hover {
+  background: var(--surface-hover);
+}
+
+.single-sub-payload {
+  font-size: 11.5px;
+  font-family: monospace;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.capsule.group_rule.active {
+  background: color-mix(in srgb, var(--accent-cyan-vivid) 15%, transparent);
+  border-color: var(--accent-cyan-vivid);
+  color: var(--accent-cyan-vivid);
 }
 
 .payload-text {
@@ -732,7 +1054,11 @@ onActivated(() => {
 }
 
 .modal-card {
-  width: 480px;
+  width: 520px;
+  max-width: 92vw;
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
   background: var(--surface-deep);
   border: 1px solid var(--border-normal);
   border-radius: 14px;
@@ -777,7 +1103,27 @@ onActivated(() => {
   padding: 20px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
+  overflow-y: auto;
+}
+
+.label-with-counter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.payload-counter {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-cyan-vivid);
+}
+
+.form-textarea {
+  resize: vertical;
+  min-height: 92px;
+  line-height: 1.5;
 }
 
 .form-group {

@@ -21,6 +21,9 @@
       <div class="main-info">
         <div class="title-row">
           <span class="app-name">{{ record.appDisplayName }}</span>
+          <span v-if="record.isLanClient && record.sourceIP" class="lan-source-tag" title="局域网设备来源 IP">
+            LAN · {{ record.sourceIP }}
+          </span>
           <span class="domain-name" :title="record.domain">{{ record.domain }}</span>
           <span class="port-tag" v-if="record.port">:{{ record.port }}</span>
         </div>
@@ -31,6 +34,18 @@
 
         <!-- 标签徽章流 -->
         <div class="badges-row">
+          <!-- 左下角：实际出口节点名称标签 -->
+          <span
+            class="node-badge"
+            :class="record.type"
+            :title="outboundTooltip"
+          >
+            <BaseIcon
+              :name="record.type === 'direct' ? 'Zap' : record.type === 'blocked' ? 'ShieldAlert' : 'Server'"
+              :size="10"
+            />
+            <span class="node-badge-text">{{ actualNodeName }}</span>
+          </span>
           <span
             v-for="(b, idx) in record.securityBadges"
             :key="idx"
@@ -79,11 +94,19 @@ import { formatBytes, formatSpeed } from "@/utils/format";
 import type { SemanticAuditRecord } from "@/utils/semantic-translator";
 import { isEmojiIcon } from "@/utils/process-helper";
 import { getNativeAppIcon } from "@/utils/app-icon-cache";
+import { useProxyStore } from "@/stores/proxy.store";
+import {
+  resolveConnectionNodeName,
+  resolveOutboundStrategyName,
+  formatForwardChain,
+} from "@/utils/connection-route";
 import { groupDisplayName } from "@/utils/region";
 
 const props = defineProps<{
   record: SemanticAuditRecord;
 }>();
+
+const proxyStore = useProxyStore();
 
 defineEmits<{
   (e: "select", record: SemanticAuditRecord): void;
@@ -92,27 +115,26 @@ defineEmits<{
 /** 是否具备瞬时速率 */
 const hasSpeed = computed(() => (props.record.download_speed || 0) > 0 || (props.record.upload_speed || 0) > 0);
 
-/** 计算出站节点友好显示名称 */
-const outboundDisplayName = computed(() => {
-  const rec = props.record;
-  if (rec.type === "direct") return "直连 (Direct)";
-  if (rec.type === "blocked") return "已阻断 (Block)";
-  if (rec.chains && rec.chains.length > 0) {
-    // 若 chains 有多层（如 proxy -> 香港 01），优先显示最终承载流量的末端物理节点
-    return groupDisplayName(rec.chains[rec.chains.length - 1]);
-  }
-  return rec.outbound ? groupDisplayName(rec.outbound) : "代理";
-});
+/** 实际物理出口节点名称（展示在左下角节点标签） */
+const actualNodeName = computed(() =>
+  resolveConnectionNodeName(props.record, proxyStore.groups)
+);
+
+/** 出站策略显示名称（展示在右上角策略胶囊） */
+const outboundDisplayName = computed(() =>
+  resolveOutboundStrategyName(props.record, proxyStore.groups)
+);
 
 /** 完整转发链 Tooltip 提示 */
 const outboundTooltip = computed(() => {
   const rec = props.record;
   if (rec.type === "direct") return "直连流量 (Direct)";
   if (rec.type === "blocked") return "规则阻断连接";
-  if (rec.chains && rec.chains.length > 1) {
-    return `转发链路: ${rec.chains.map(groupDisplayName).join(" → ")}`;
+  const ordered = formatForwardChain(rec.chains, proxyStore.groups);
+  if (ordered.length > 1) {
+    return `转发链路: ${ordered.map(groupDisplayName).join(" → ")}`;
   }
-  return `出站节点: ${groupDisplayName(rec.outbound)}`;
+  return `出站节点: ${actualNodeName.value}`;
 });
 
 function getBadgeClass(badge: string): string {
@@ -233,6 +255,17 @@ function getBadgeClass(badge: string): string {
   font-family: monospace;
 }
 
+.lan-source-tag {
+  font-size: 10px;
+  font-weight: 600;
+  font-family: monospace;
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: #f59e0b;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.28);
+}
+
 .semantic-desc {
   font-size: 11.5px;
   color: var(--text-secondary);
@@ -257,6 +290,44 @@ function getBadgeClass(badge: string): string {
   background: var(--surface-raised);
   border: 1px solid var(--border-subtle);
   color: var(--text-secondary);
+}
+
+.node-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  max-width: 240px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-raised);
+  color: var(--text-primary);
+}
+
+.node-badge-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.node-badge.proxied {
+  color: var(--accent-cyan-vivid);
+  background: color-mix(in srgb, var(--accent-cyan-vivid) 10%, transparent);
+  border-color: color-mix(in srgb, var(--accent-cyan-vivid) 26%, transparent);
+}
+
+.node-badge.direct {
+  color: var(--accent-green);
+  background: rgba(16, 185, 129, 0.1);
+  border-color: rgba(16, 185, 129, 0.24);
+}
+
+.node-badge.blocked {
+  color: var(--status-danger);
+  background: color-mix(in srgb, var(--status-danger) 10%, transparent);
+  border-color: color-mix(in srgb, var(--status-danger) 24%, transparent);
 }
 
 .security-badge.safe {

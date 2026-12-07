@@ -123,7 +123,25 @@
               </span>
             </div>
 
-            <!-- 块5: 目标解析 IP -->
+            <!-- 块5: 来源地址 (本机/局域网设备) -->
+            <div v-if="record.sourceIP" class="meta-item">
+              <div class="meta-item-header">
+                <span class="meta-label">
+                  来源地址
+                  <span v-if="record.isLanClient" class="lan-meta-badge">局域网设备</span>
+                </span>
+                <button
+                  class="btn-copy-action"
+                  title="复制来源地址"
+                  @click="copyText(`${record.sourceIP}${record.sourcePort ? ':' + record.sourcePort : ''}`)"
+                >
+                  <BaseIcon name="Copy" :size="11" />
+                </button>
+              </div>
+              <span class="meta-val mono">{{ record.sourceIP }}{{ record.sourcePort ? `:${record.sourcePort}` : '' }}</span>
+            </div>
+
+            <!-- 块6: 目标解析 IP -->
             <div v-if="record.destinationIP" class="meta-item">
               <div class="meta-item-header">
                 <span class="meta-label">目标解析 IP</span>
@@ -279,6 +297,10 @@ import { getNativeAppIcon } from "@/utils/app-icon-cache";
 import { addCustomRule, extractParentDomain, type CustomRuleItem } from "@/api/ipc/routing";
 import { useToast } from "@/composables/useToast";
 import { useProxyStore } from "@/stores/proxy.store";
+import {
+  resolveConnectionNodeName,
+  resolveOutboundStrategyName,
+} from "@/utils/connection-route";
 
 const props = defineProps<{
   record: SemanticAuditRecord | null;
@@ -294,46 +316,18 @@ const router = useRouter();
 const toast = useToast();
 const proxyStore = useProxyStore();
 
-/** 递归追溯策略组叶子物理节点 */
-function resolveLeafTag(startTag: string): string {
-  let curr = startTag;
-  let depth = 0;
-  while (depth < 6 && curr) {
-    const grp = proxyStore.groups.find((g) => g.tag === curr);
-    if (grp && grp.now && grp.now !== curr) {
-      curr = grp.now;
-      depth++;
-    } else {
-      break;
-    }
-  }
-  return curr;
-}
-
 /** 计算当前连接最终生效的实际物理节点名称 */
 const actualEgressNode = computed(() => {
   if (!props.record) return "";
-  const rec = props.record;
-  if (rec.type === "direct") return "本地直连 (Direct)";
-  if (rec.type === "blocked") return "规则阻断 (Block)";
+  if (props.record.type === "direct") return "本地直连 (Direct)";
+  if (props.record.type === "blocked") return "规则阻断 (Block)";
+  return resolveConnectionNodeName(props.record, proxyStore.groups);
+});
 
-  // 1. 若 chains 包含了具体节点
-  if (rec.chains && rec.chains.length > 0) {
-    const last = rec.chains[rec.chains.length - 1];
-    if (last && last !== "direct" && last !== "block") {
-      const leaf = resolveLeafTag(last);
-      return leaf || last;
-    }
-  }
-
-  // 2. 从当前代理组中获取当前活跃节点
-  const baseOutbound = rec.outbound || "proxy";
-  const leaf = resolveLeafTag(baseOutbound);
-  if (leaf && leaf !== baseOutbound) {
-    return leaf;
-  }
-
-  return rec.outbound || "代理转发";
+/** 计算命中的出站策略组名称 */
+const actualStrategyName = computed(() => {
+  if (!props.record) return "";
+  return resolveOutboundStrategyName(props.record, proxyStore.groups);
 });
 
 /** 动态计算语义解说中的具体出口节点 */
@@ -384,12 +378,12 @@ const topologySteps = computed(() => {
   } else {
     // 代理出站策略组
     steps.push({
-      label: rec.outbound || "proxy",
+      label: actualStrategyName.value || rec.outbound || "proxy",
       icon: "Send",
-      title: `出站策略组: ${rec.outbound}`,
+      title: `出站策略组: ${actualStrategyName.value || rec.outbound}`,
     });
     // 实际物理节点
-    if (actualEgressNode.value && actualEgressNode.value !== rec.outbound) {
+    if (actualEgressNode.value && actualEgressNode.value !== actualStrategyName.value) {
       steps.push({
         label: actualEgressNode.value,
         icon: "Server",
@@ -848,6 +842,18 @@ function handleClose(id: string) {
   background: var(--surface-raised);
   border-color: var(--border-subtle);
   color: var(--accent-cyan-vivid);
+}
+
+.lan-meta-badge {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 600;
+  color: #f59e0b;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.3);
 }
 
 .meta-item.full-width {

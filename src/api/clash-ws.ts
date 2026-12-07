@@ -335,6 +335,8 @@ export function subscribeConnections(cb: ConnectionsCallback): () => void {
 
           const processName = metadata.process || conn.process || "";
           const processPath = metadata.processPath || conn.processPath || "";
+          const sourceIP = metadata.sourceIP || "";
+          const sourcePort = parseInt(metadata.sourcePort) || 0;
           const destinationIP = metadata.destinationIP || "";
           const network = metadata.network || "tcp";
           const connType = metadata.type || "";
@@ -372,6 +374,8 @@ export function subscribeConnections(cb: ConnectionsCallback): () => void {
             id: connId,
             process: processName,
             processPath,
+            sourceIP,
+            sourcePort,
             destination: destHost,
             destinationIP,
             port: destPort,

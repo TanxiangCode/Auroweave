@@ -48,6 +48,8 @@ export function useConnectionAudit() {
       conn.rulePayload ?? "",
       conn.process ?? "",
       conn.processPath ?? "",
+      conn.sourceIP ?? "",
+      String(conn.sourcePort ?? 0),
       conn.network ?? "",
       conn.type ?? "",
       (conn.chains ?? []).join(">"),

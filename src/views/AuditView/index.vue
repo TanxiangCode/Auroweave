@@ -7,7 +7,10 @@
  */
 import { ref, computed } from "vue";
 import { useConnectionStore } from "@/stores/connection.store";
+import { useProxyStore } from "@/stores/proxy.store";
+import { useSettingsStore } from "@/stores/settings.store";
 import { useConnectionAudit } from "./hooks/useConnectionAudit";
+import BaseIcon from "@/components/common/BaseIcon.vue";
 import AuditOverviewBanner from "@/components/audit/AuditOverviewBanner.vue";
 import AuditFilterToolbar, { type AuditSortMode } from "@/components/audit/AuditFilterToolbar.vue";
 import SemanticRuleCard from "@/components/audit/SemanticRuleCard.vue";
@@ -16,8 +19,12 @@ import ConnectionDetailDrawer from "@/components/audit/ConnectionDetailDrawer.vu
 import RawLogStream from "@/components/audit/RawLogStream.vue";
 import ConnectivityPanel from "@/components/audit/ConnectivityPanel.vue";
 import type { SemanticAuditRecord } from "@/utils/semantic-translator";
+import { resolveConnectionNodeName } from "@/utils/connection-route";
+import { formatSpeed } from "@/utils/format";
 
 const connectionStore = useConnectionStore();
+const proxyStore = useProxyStore();
+const settingsStore = useSettingsStore();
 const {
   isPaused,
   activeRecords,
@@ -30,7 +37,7 @@ const {
 // 视图与过滤状态
 const viewMode = ref<"semantic" | "table" | "raw" | "connectivity">("semantic");
 const searchQuery = ref("");
-const statusFilter = ref<"all" | "proxied" | "direct" | "blocked">("all");
+const statusFilter = ref<"all" | "proxied" | "direct" | "blocked" | "lan">("all");
 const protocolFilter = ref<"all" | "tcp" | "udp">("all");
 // 悬停自动暂停开关（默认关闭，由用户自主开启）
 const autoPauseOnHover = ref(false);
@@ -55,6 +62,43 @@ const selectedRecord = ref<SemanticAuditRecord | null>(null);
 // 活跃连接 ID 集合
 const activeIdSet = computed(() => new Set(activeRecords.value.map((r) => r.id)));
 
+/** 判断记录是否属于局域网相关连接（外部局域网设备接入 或 访问内网目标） */
+function isLanRecord(r: SemanticAuditRecord): boolean {
+  return Boolean(r.isLanClient || r.category === "局域网");
+}
+
+/** 当前作用域内（受活跃/历史开关控制）的局域网连接数量 */
+const lanCount = computed(() => {
+  const scope = showHistory.value ? allRecords.value : activeRecords.value;
+  return scope.filter(isLanRecord).length;
+});
+
+/** 局域网接入设备实时汇总（按来源 IP 聚合活跃连接） */
+const lanClientSummary = computed(() => {
+  const map = new Map<string, { ip: string; count: number; downloadSpeed: number; uploadSpeed: number }>();
+  for (const r of activeRecords.value) {
+    if (!r.isLanClient || !r.sourceIP) continue;
+    const prev = map.get(r.sourceIP);
+    if (prev) {
+      prev.count++;
+      prev.downloadSpeed += r.download_speed || 0;
+      prev.uploadSpeed += r.upload_speed || 0;
+    } else {
+      map.set(r.sourceIP, {
+        ip: r.sourceIP,
+        count: 1,
+        downloadSpeed: r.download_speed || 0,
+        uploadSpeed: r.upload_speed || 0,
+      });
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => b.count - a.count);
+});
+
+function toggleLanIpFilter(ip: string) {
+  searchQuery.value = searchQuery.value.trim() === ip ? "" : ip;
+}
+
 // 过滤后的记录列表
 // 性能：/connections WS 每秒推全量快照触发本 computed 重算——无任何过滤
 // 条件时短路返回原引用，跳过整表 filter 链与数组重建
@@ -76,7 +120,11 @@ const filteredRecords = computed(() => {
 
   // 1. 状态胶囊过滤
   if (!noStatus) {
-    list = list.filter((r) => r.type === statusFilter.value);
+    if (statusFilter.value === "lan") {
+      list = list.filter(isLanRecord);
+    } else {
+      list = list.filter((r) => r.type === statusFilter.value);
+    }
   }
 
   // 2. 协议过滤
@@ -84,16 +132,20 @@ const filteredRecords = computed(() => {
     list = list.filter((r) => (r.network || "tcp").toLowerCase() === protocolFilter.value);
   }
 
-  // 3. 关键词多维搜索 (进程名 / 域名 / IP / 规则 / 节点)
+  // 3. 关键词多维搜索 (进程名 / 来源IP / 域名 / IP / 规则 / 策略 / 实际节点)
   const q = searchQuery.value.trim().toLowerCase();
   if (q) {
     list = list.filter((r) => {
+      const nodeName = resolveConnectionNodeName(r, proxyStore.groups).toLowerCase();
       return (
         r.domain.toLowerCase().includes(q) ||
         r.appDisplayName.toLowerCase().includes(q) ||
         r.process.toLowerCase().includes(q) ||
         r.outbound.toLowerCase().includes(q) ||
         r.ruleMatched.toLowerCase().includes(q) ||
+        nodeName.includes(q) ||
+        (r.sourceIP && r.sourceIP.toLowerCase().includes(q)) ||
+        (r.chains && r.chains.some((c) => c.toLowerCase().includes(q))) ||
         (r.destinationIP && r.destinationIP.includes(q))
       );
     });
@@ -190,8 +242,47 @@ function handleMouseLeave() {
       v-model:show-history="showHistory"
       :total-count="allRecords.length"
       :match-count="filteredRecords.length"
+      :lan-count="lanCount"
       :is-paused="isPaused"
     />
+
+    <!-- 局域网接入设备与状态概览条（仅语义流/明细表且存在局域网设备或选中局域网筛选时展示） -->
+    <div
+      v-if="(viewMode === 'semantic' || viewMode === 'table') && (lanClientSummary.length > 0 || statusFilter === 'lan')"
+      class="lan-summary-bar glass-effect"
+    >
+      <template v-if="lanClientSummary.length > 0">
+        <span class="lan-summary-title">
+          <BaseIcon name="Network" :size="13" />
+          局域网接入设备 ({{ lanClientSummary.length }})
+        </span>
+        <div class="lan-chips">
+          <button
+            v-for="dev in lanClientSummary"
+            :key="dev.ip"
+            class="lan-chip"
+            :class="{ active: searchQuery.trim() === dev.ip }"
+            :title="`点击聚焦设备 ${dev.ip} 的连接（再次点击取消）`"
+            @click="toggleLanIpFilter(dev.ip)"
+          >
+            <span class="lan-chip-ip">{{ dev.ip }}</span>
+            <span class="lan-chip-meta">{{ dev.count }} 连接</span>
+            <span v-if="dev.downloadSpeed > 0 || dev.uploadSpeed > 0" class="lan-chip-speed">
+              ↓{{ formatSpeed(dev.downloadSpeed) }}
+            </span>
+          </button>
+        </div>
+      </template>
+      <span v-else class="lan-empty-hint">
+        <BaseIcon name="Info" :size="13" />
+        <template v-if="settingsStore.settings.allow_lan">
+          已开启允许局域网连接（端口 {{ settingsStore.settings.mixed_port }}），当前暂无外部局域网设备活跃会话；系统代理模式下本机访问局域网默认绕过代理，仅在 TUN 模式下进入审计。
+        </template>
+        <template v-else>
+          当前未开启「允许局域网连接」（可在设置 → 常规中开启），其他局域网设备暂无法接入本机代理；系统代理模式下本机访问局域网默认绕过代理。
+        </template>
+      </span>
+    </div>
 
     <!-- 主展示区 (flex: 1 撑满剩余高度) -->
     <main class="audit-main">
@@ -288,5 +379,84 @@ function handleMouseLeave() {
   font-size: 13px;
   border-radius: 12px;
   border: 1px dashed var(--border-normal);
+}
+
+.lan-summary-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 12px;
+  border-radius: 10px;
+  background: var(--surface-inset);
+  border: 1px solid rgba(245, 158, 11, 0.25);
+  flex-shrink: 0;
+}
+
+.lan-summary-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #f59e0b;
+  white-space: nowrap;
+}
+
+.lan-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.lan-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border-normal);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.lan-chip:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.lan-chip.active {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: #f59e0b;
+  color: #f59e0b;
+}
+
+.lan-chip-ip {
+  font-family: monospace;
+  font-weight: 600;
+}
+
+.lan-chip-meta {
+  font-size: 10.5px;
+  opacity: 0.85;
+}
+
+.lan-chip-speed {
+  font-family: monospace;
+  font-size: 10.5px;
+  color: var(--accent-cyan-vivid);
+}
+
+.lan-empty-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.4;
 }
 </style>

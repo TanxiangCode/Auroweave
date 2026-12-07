@@ -1631,29 +1631,40 @@ pub fn build_dns_rules_with_custom(
     let mut direct_regexes = Vec::new();
 
     for cr in custom_rules {
-        if !cr.enabled || cr.outbound_tag.trim() != "direct" || cr.payload.trim().is_empty() {
+        if !cr.enabled || cr.outbound_tag.trim() != "direct" {
             continue;
         }
-        let payload = cr.payload.trim().to_string();
+        let payloads = crate::commands::routing::parse_custom_rule_payloads(&cr.rule_type, &cr.payload);
+        if payloads.is_empty() {
+            continue;
+        }
         match cr.rule_type.as_str() {
             "domain" => {
-                if !direct_domains.contains(&payload) {
-                    direct_domains.push(payload);
+                for p in payloads {
+                    if !direct_domains.contains(&p) {
+                        direct_domains.push(p);
+                    }
                 }
             }
             "domain_suffix" => {
-                if !direct_suffixes.contains(&payload) {
-                    direct_suffixes.push(payload);
+                for p in payloads {
+                    if !direct_suffixes.contains(&p) {
+                        direct_suffixes.push(p);
+                    }
                 }
             }
             "domain_keyword" => {
-                if !direct_keywords.contains(&payload) {
-                    direct_keywords.push(payload);
+                for p in payloads {
+                    if !direct_keywords.contains(&p) {
+                        direct_keywords.push(p);
+                    }
                 }
             }
             "domain_regex" => {
-                if !direct_regexes.contains(&payload) {
-                    direct_regexes.push(payload);
+                for p in payloads {
+                    if !direct_regexes.contains(&p) {
+                        direct_regexes.push(p);
+                    }
                 }
             }
             _ => {}
@@ -1831,10 +1842,13 @@ pub fn build_full_route_rules_filtered(
     let mut custom_ip_rules = Vec::new();
 
     for cr in custom_rules {
-        if !cr.enabled || cr.payload.trim().is_empty() || cr.outbound_tag.trim().is_empty() {
+        if !cr.enabled || cr.outbound_tag.trim().is_empty() {
             continue;
         }
-        let payload = cr.payload.trim().to_string();
+        let payloads = crate::commands::routing::parse_custom_rule_payloads(&cr.rule_type, &cr.payload);
+        if payloads.is_empty() {
+            continue;
+        }
         let outbound = cr.outbound_tag.trim().to_string();
         if outbound == "default" || valid_tags.is_some_and(|tags| !tags.contains(&outbound)) {
             continue;
@@ -1842,22 +1856,22 @@ pub fn build_full_route_rules_filtered(
 
         match cr.rule_type.as_str() {
             "domain" => {
-                rules.push(json!({ "domain": [payload], "outbound": outbound }));
+                rules.push(json!({ "domain": payloads, "outbound": outbound }));
             }
             "domain_suffix" => {
-                rules.push(json!({ "domain_suffix": [payload], "outbound": outbound }));
+                rules.push(json!({ "domain_suffix": payloads, "outbound": outbound }));
             }
             "domain_keyword" => {
-                rules.push(json!({ "domain_keyword": [payload], "outbound": outbound }));
+                rules.push(json!({ "domain_keyword": payloads, "outbound": outbound }));
             }
             "domain_regex" => {
-                rules.push(json!({ "domain_regex": [payload], "outbound": outbound }));
+                rules.push(json!({ "domain_regex": payloads, "outbound": outbound }));
             }
             "ip_cidr" => {
-                custom_ip_rules.push(json!({ "ip_cidr": [payload], "outbound": outbound }));
+                custom_ip_rules.push(json!({ "ip_cidr": payloads, "outbound": outbound }));
             }
             _ => {
-                rules.push(json!({ "domain_suffix": [payload], "outbound": outbound }));
+                rules.push(json!({ "domain_suffix": payloads, "outbound": outbound }));
             }
         }
     }
@@ -3290,6 +3304,7 @@ mod tests {
         let custom_rules = vec![
             CustomRuleItem {
                 id: "1".to_string(),
+                name: None,
                 rule_type: "domain".to_string(),
                 payload: "direct.example.com".to_string(),
                 outbound_tag: "direct".to_string(),
@@ -3298,6 +3313,7 @@ mod tests {
             },
             CustomRuleItem {
                 id: "2".to_string(),
+                name: None,
                 rule_type: "domain_suffix".to_string(),
                 payload: "direct-suffix.com".to_string(),
                 outbound_tag: "direct".to_string(),
@@ -3306,6 +3322,7 @@ mod tests {
             },
             CustomRuleItem {
                 id: "3".to_string(),
+                name: None,
                 rule_type: "domain_keyword".to_string(),
                 payload: "direct-keyword".to_string(),
                 outbound_tag: "direct".to_string(),
@@ -3314,6 +3331,7 @@ mod tests {
             },
             CustomRuleItem {
                 id: "4".to_string(),
+                name: None,
                 rule_type: "domain_regex".to_string(),
                 payload: "^direct.*\\.com$".to_string(),
                 outbound_tag: "direct".to_string(),
@@ -3323,6 +3341,7 @@ mod tests {
             // 以下规则不应进入 dns.rules
             CustomRuleItem {
                 id: "5".to_string(),
+                name: None,
                 rule_type: "ip_cidr".to_string(),
                 payload: "1.1.1.1/32".to_string(),
                 outbound_tag: "direct".to_string(),
@@ -3331,6 +3350,7 @@ mod tests {
             },
             CustomRuleItem {
                 id: "6".to_string(),
+                name: None,
                 rule_type: "domain".to_string(),
                 payload: "proxy.example.com".to_string(),
                 outbound_tag: "proxy".to_string(),
@@ -3339,6 +3359,7 @@ mod tests {
             },
             CustomRuleItem {
                 id: "7".to_string(),
+                name: None,
                 rule_type: "domain".to_string(),
                 payload: "disabled.example.com".to_string(),
                 outbound_tag: "direct".to_string(),
@@ -3403,7 +3424,6 @@ mod tests {
         assert!(suffix_rule_idx < v2_evaluate_idx);
         assert!(keyword_rule_idx < v2_evaluate_idx);
         assert!(regex_rule_idx < v2_evaluate_idx);
-
         assert!(domain_rule_idx < fakeip_idx);
         assert!(suffix_rule_idx < fakeip_idx);
         assert!(keyword_rule_idx < fakeip_idx);
@@ -3650,5 +3670,51 @@ mod tests {
             .find(|o| o["tag"] == "custom-VLESS或Netflix全解锁")
             .unwrap();
         assert_eq!(g2["outbounds"], json!(["🇯🇵 日本-1", "🇺🇸 美国-1", "🇸🇬 新加坡-1"]));
+    }
+
+    #[test]
+    fn test_multi_payload_custom_rule_group_in_dns_and_route() {
+        use crate::commands::routing::{parse_custom_rule_payloads, CustomRuleItem};
+
+        // 1. 验证多分隔符与去重、# 注释清理、以及正则保留逗号
+        let parsed = parse_custom_rule_payloads(
+            "domain_suffix",
+            "github.com\ngithubusercontent.com, ghcr.io # 容器镜像\ngithub.com；github.io",
+        );
+        assert_eq!(
+            parsed,
+            vec!["github.com", "githubusercontent.com", "ghcr.io", "github.io"]
+        );
+
+        let regex_parsed = parse_custom_rule_payloads(
+            "domain_regex",
+            "^[a-z]{1,3}\\.example\\.com$\n^api\\..+$",
+        );
+        assert_eq!(
+            regex_parsed,
+            vec!["^[a-z]{1,3}\\.example\\.com$", "^api\\..+$"]
+        );
+
+        // 2. 验证多域名直连规则进入 dns.rules local 数组
+        let direct_group = vec![CustomRuleItem {
+            id: "g-direct".to_string(),
+            name: Some("内网与公司域名组".to_string()),
+            rule_type: "domain_suffix".to_string(),
+            payload: "corp.local\nintranet.example.com".to_string(),
+            outbound_tag: "direct".to_string(),
+            enabled: true,
+            description: None,
+        }];
+        let dns_rules = build_dns_rules_with_custom(&[], false, false, false, true, &direct_group);
+        let has_both_in_local = dns_rules.iter().any(|r| {
+            r.get("server") == Some(&json!("local"))
+                && r.get("domain_suffix")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| {
+                        arr.iter().any(|x| x == "corp.local")
+                            && arr.iter().any(|x| x == "intranet.example.com")
+                    })
+        });
+        assert!(has_both_in_local, "多域名直连组应全部注入 local DNS 规则");
     }
 }

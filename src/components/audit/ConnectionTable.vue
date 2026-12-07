@@ -9,7 +9,8 @@
             <th class="th-status">状态</th>
             <th class="th-app">应用进程</th>
             <th class="th-dest">目标主机 / IP</th>
-            <th class="th-outbound">出站节点 / 转发链</th>
+            <th class="th-outbound">出站策略</th>
+            <th class="th-node">节点名称</th>
             <th class="th-rule">匹配规则</th>
             <th class="th-speed">实时速率</th>
             <th class="th-traffic">累计传输</th>
@@ -20,7 +21,7 @@
         <tbody>
           <!-- 虚拟滚动：窗口外上占位（撑起滚动高度） -->
           <tr v-if="topPadPx > 0" :style="{ height: topPadPx + 'px' }" aria-hidden="true">
-            <td colspan="9" class="pad-cell"></td>
+            <td colspan="10" class="pad-cell"></td>
           </tr>
           <tr
             v-for="rec in visibleRecords"
@@ -50,9 +51,15 @@
                 <span v-else-if="isEmojiIcon(rec.appIcon)" class="table-emoji-icon">{{ rec.appIcon }}</span>
                 <BaseIcon v-else :name="rec.appIcon || 'Cpu'" :size="16" class="table-app-icon" />
                 <div class="app-info">
-
                   <span class="app-name">{{ rec.appDisplayName }}</span>
-                  <span class="proc-name" v-if="rec.process && rec.process !== rec.appDisplayName" :title="rec.process">
+                  <span
+                    v-if="rec.isLanClient && rec.sourceIP"
+                    class="lan-client-tag"
+                    :title="`局域网来源: ${rec.sourceIP}${rec.sourcePort ? ':' + rec.sourcePort : ''}`"
+                  >
+                    LAN · {{ rec.sourceIP }}{{ rec.sourcePort ? `:${rec.sourcePort}` : '' }}
+                  </span>
+                  <span class="proc-name" v-else-if="rec.process && rec.process !== rec.appDisplayName" :title="rec.process">
                     {{ rec.process }}
                   </span>
                 </div>
@@ -70,16 +77,31 @@
               </div>
             </td>
 
-            <!-- 出站链路 -->
+            <!-- 出站策略 -->
             <td class="td-outbound">
               <div class="outbound-cell">
                 <span class="outbound-badge" :class="rec.type">
                   {{ rec.type === 'direct' ? '直连' : rec.type === 'blocked' ? '阻断' : '代理' }}
                 </span>
-                <span class="node-tag" :title="rec.chains && rec.chains.length > 1 ? `完整链路: ${rec.chains.join(' → ')}` : `出站: ${rec.outbound}`">
-                  {{ getNodeDisplay(rec) }}
+                <span class="node-tag" :title="getChainTooltip(rec)">
+                  {{ getStrategyDisplay(rec) }}
                 </span>
               </div>
+            </td>
+
+            <!-- 节点名称 -->
+            <td class="td-node">
+              <span
+                class="node-name-pill"
+                :class="rec.type"
+                :title="getChainTooltip(rec)"
+              >
+                <BaseIcon
+                  :name="rec.type === 'direct' ? 'Zap' : rec.type === 'blocked' ? 'ShieldAlert' : 'Server'"
+                  :size="11"
+                />
+                <span class="node-name-text">{{ getNodeDisplay(rec) }}</span>
+              </span>
             </td>
 
             <!-- 匹配规则 -->
@@ -135,7 +157,7 @@
           </tr>
           <!-- 虚拟滚动：窗口外下占位 -->
           <tr v-if="bottomPadPx > 0" :style="{ height: bottomPadPx + 'px' }" aria-hidden="true">
-            <td colspan="9" class="pad-cell"></td>
+            <td colspan="10" class="pad-cell"></td>
           </tr>
         </tbody>
       </table>
@@ -151,24 +173,42 @@ import { formatBytes, formatSpeed } from "@/utils/format";
 import type { SemanticAuditRecord } from "@/utils/semantic-translator";
 import { isEmojiIcon } from "@/utils/process-helper";
 import { getNativeAppIcon } from "@/utils/app-icon-cache";
+import { useProxyStore } from "@/stores/proxy.store";
+import {
+  resolveConnectionNodeName,
+  resolveOutboundStrategyName,
+  formatForwardChain,
+} from "@/utils/connection-route";
+import { groupDisplayName } from "@/utils/region";
 
 const props = defineProps<{
   records: SemanticAuditRecord[];
   activeIdSet: Set<string>;
 }>();
 
+const proxyStore = useProxyStore();
+
 defineEmits<{
   (e: "select", record: SemanticAuditRecord): void;
   (e: "close", id: string): void;
 }>();
 
+function getStrategyDisplay(rec: SemanticAuditRecord): string {
+  return resolveOutboundStrategyName(rec, proxyStore.groups);
+}
+
 function getNodeDisplay(rec: SemanticAuditRecord): string {
-  if (rec.type === "direct") return "直连 (Direct)";
-  if (rec.type === "blocked") return "已阻断";
-  if (rec.chains && rec.chains.length > 0) {
-    return rec.chains[rec.chains.length - 1];
+  return resolveConnectionNodeName(rec, proxyStore.groups);
+}
+
+function getChainTooltip(rec: SemanticAuditRecord): string {
+  if (rec.type === "direct") return "直连流量 (Direct)";
+  if (rec.type === "blocked") return "规则阻断连接";
+  const ordered = formatForwardChain(rec.chains, proxyStore.groups);
+  if (ordered.length > 1) {
+    return `完整链路: ${ordered.map(groupDisplayName).join(" → ")}`;
   }
-  return rec.outbound || "代理";
+  return `出站节点: ${getNodeDisplay(rec)}`;
 }
 
 // ---- 窗口化虚拟滚动 ----
@@ -277,8 +317,10 @@ function getDuration(startTime: number): string {
 .th-app, .td-app { width: 170px; }
 /* 目标主机列：弹性收缩 + 内部省略号 */
 .th-dest, .td-dest { width: auto; min-width: 180px; }
-/* 出站节点列 */
-.th-outbound, .td-outbound { width: auto; min-width: 180px; }
+/* 出站策略列 */
+.th-outbound, .td-outbound { width: 135px; }
+/* 节点名称列 */
+.th-node, .td-node { width: auto; min-width: 170px; }
 /* 匹配规则列 */
 .th-rule, .td-rule { width: auto; min-width: 130px; }
 /* 实时速率列 */
@@ -413,6 +455,16 @@ td {
   white-space: nowrap;
 }
 
+.lan-client-tag {
+  font-size: 10px;
+  font-weight: 600;
+  color: #f59e0b;
+  font-family: monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .dest-cell {
   display: flex;
   flex-direction: column;
@@ -477,10 +529,48 @@ td {
 .node-tag {
   font-size: 11px;
   color: var(--text-secondary);
-  max-width: 140px;
+  max-width: 85px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.node-name-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--surface-raised);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.node-name-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.node-name-pill.proxied {
+  color: var(--accent-cyan-vivid);
+  background: color-mix(in srgb, var(--accent-cyan-vivid) 8%, transparent);
+  border-color: color-mix(in srgb, var(--accent-cyan-vivid) 24%, transparent);
+}
+
+.node-name-pill.direct {
+  color: var(--accent-green);
+  background: rgba(16, 185, 129, 0.08);
+  border-color: rgba(16, 185, 129, 0.22);
+}
+
+.node-name-pill.blocked {
+  color: var(--status-danger);
+  background: color-mix(in srgb, var(--status-danger) 8%, transparent);
+  border-color: color-mix(in srgb, var(--status-danger) 22%, transparent);
 }
 
 .rule-name {

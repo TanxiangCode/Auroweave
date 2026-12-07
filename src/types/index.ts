@@ -96,6 +96,8 @@ export interface Connection {
   id: string;
   process?: string;
   processPath?: string;
+  sourceIP?: string;
+  sourcePort?: number;
   destination: string;
   destinationIP?: string;
   port: number;
