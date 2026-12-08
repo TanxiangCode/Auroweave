@@ -141,6 +141,26 @@ fn apply_settings_migrations(settings: &mut AppSettings) {
         settings.migrated_auto_group_v1 = true;
     }
 
+    if !settings.migrated_dns_fail_sub_v1 {
+        if settings.auto_update_on_dns_fail {
+            // 将历史全局「域名失效自动更新」迁移到存量远程订阅属性，随后清零全局字段
+            let mut subs = crate::commands::subscription::load_subscriptions();
+            let mut changed = false;
+            for sub in &mut subs {
+                if sub.source_type == "remote" && !sub.auto_update_on_dns_fail {
+                    sub.auto_update_on_dns_fail = true;
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = crate::commands::subscription::save_subscriptions(&subs);
+                log::info!("[settings] 已将全局 auto_update_on_dns_fail=true 迁移至存量远程订阅属性");
+            }
+            settings.auto_update_on_dns_fail = false;
+        }
+        settings.migrated_dns_fail_sub_v1 = true;
+    }
+
     let legacy_primary = "https://speed.cloudflare.com/__down?bytes=25000000";
     let legacy_fallback = "https://fast.com";
     if settings.speed_test_url == legacy_primary
@@ -270,6 +290,9 @@ pub struct AppSettings {
     /// 存量订阅地区分组偏好迁移标记
     #[serde(default = "default_false")]
     pub migrated_auto_group_v1: bool,
+    /// 存量远程订阅「域名失效自动更新」迁移标记
+    #[serde(default = "default_false")]
+    pub migrated_dns_fail_sub_v1: bool,
 
     // TUN 进阶选项（sing-box 1.14.0：dns_mode 显式化 + UDP NAT 上限）
     #[serde(default = "default_tun_dns_mode")]
@@ -422,6 +445,7 @@ impl Default for AppSettings {
             load_balance_enabled: false,
             load_balance_interval_secs: 30,
             migrated_auto_group_v1: true,
+            migrated_dns_fail_sub_v1: true,
             tun_dns_mode: default_tun_dns_mode(),
             close_connections_on_switch: true,
             udp_nat_max: default_udp_nat_max(),

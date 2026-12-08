@@ -60,6 +60,18 @@ pub struct Subscription {
     /// 改动后触发从节点池重建（2026-10-17：取代设置页全局开关语义）。
     #[serde(default = "default_auto_group")]
     pub auto_group: bool,
+    /// 节点域名解析失败达到阈值时是否自动刷新本订阅（仅远程订阅生效）
+    #[serde(default)]
+    pub auto_update_on_dns_fail: bool,
+    /// 订阅更新且节点域名变化后自动跑一次延迟测试
+    #[serde(default)]
+    pub auto_test_latency_on_update: bool,
+    /// 订阅更新且节点域名变化后自动跑一次吞吐测速
+    #[serde(default)]
+    pub auto_test_speed_on_update: bool,
+    /// 订阅更新且节点域名变化后自动跑一次解锁测试
+    #[serde(default)]
+    pub auto_test_unlock_on_update: bool,
 }
 
 /// 订阅自动更新最小/最大分钟数（5 分钟 ~ 7 天）
@@ -632,11 +644,20 @@ async fn fetch_and_parse(
 /// 5. 至少聚合出一个节点，否则返回错误
 /// 聚合全部活跃订阅的节点出站（test-core 检测/测速也经此取全量节点池）
 pub fn collect_active_outbounds() -> Result<Vec<crate::core::parser::ParsedOutbound>, AppError> {
+    collect_active_outbounds_with_sub_tags(None).map(|(outbounds, _)| outbounds)
+}
+
+/// 聚合全部活跃订阅的节点出站，并可选收集指定订阅去重后的有效物理节点 tag
+fn collect_active_outbounds_with_sub_tags(
+    target_sub_id: Option<&str>,
+) -> Result<(Vec<crate::core::parser::ParsedOutbound>, Vec<String>), AppError> {
     let subs = load_subscriptions();
     let mut outbounds: Vec<crate::core::parser::ParsedOutbound> = Vec::new();
+    let mut sub_tags: Vec<String> = Vec::new();
     let mut seen_tags: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for sub in subs.iter().filter(|s| s.is_active) {
+        let is_target = target_sub_id == Some(sub.id.as_str());
         let raw = match load_raw_subscription(&sub.id) {
             Some(c) => c,
             None => {
@@ -669,6 +690,12 @@ pub fn collect_active_outbounds() -> Result<Vec<crate::core::parser::ParsedOutbo
                             node.tag
                         );
                     }
+                    if is_target
+                        && crate::core::parser::is_valid_proxy_node(&node)
+                        && !crate::commands::speedtest::is_untestable_node(&node.tag)
+                    {
+                        sub_tags.push(node.tag.clone());
+                    }
                     outbounds.push(node);
                 }
             }
@@ -688,7 +715,7 @@ pub fn collect_active_outbounds() -> Result<Vec<crate::core::parser::ParsedOutbo
             "没有任何活跃订阅可用（缓存缺失或全部解析失败）".to_string(),
         ));
     }
-    Ok(outbounds)
+    Ok((outbounds, sub_tags))
 }
 
 /// 下载 rule-set .srs 文件到本地缓存目录
@@ -1143,6 +1170,10 @@ pub async fn subscription_import(
         filter_rule: None,
         // 导入弹窗勾选落为订阅属性（配置订阅属性可改；重建取活跃订阅并集）
         auto_group,
+        auto_update_on_dns_fail: false,
+        auto_test_latency_on_update: false,
+        auto_test_speed_on_update: false,
+        auto_test_unlock_on_update: false,
     };
     save_raw_subscription(&sub.id, &raw_text);
     {
@@ -1477,6 +1508,11 @@ pub async fn subscription_refresh(
         }
     };
 
+    // 必须在覆写 raw 缓存之前读取旧节点快照，用于更新后比对节点域名是否变化
+    let old_own_outbounds = load_raw_subscription(&id)
+        .and_then(|old_raw| parse_subscription_content(&old_raw).ok())
+        .map(|(_, parsed)| apply_filter_rules(parsed, sub.filter_rule.as_ref()));
+
     save_raw_subscription(&id, &raw_text);
 
     let format_str = match format {
@@ -1511,8 +1547,8 @@ pub async fn subscription_refresh(
     // 刻意备用的订阅强行拉进节点池。
     // - 本订阅活跃：重建聚合配置（下方流程）；
     // - 本订阅备用：仅更新内容缓存与元数据，config.json 不动。
-    if sub.is_active {
-        let aggregated = match collect_active_outbounds() {
+    let sub_active_tags = if sub.is_active {
+        let (aggregated, tags) = match collect_active_outbounds_with_sub_tags(Some(&id)) {
             Ok(a) => a,
             Err(e) => {
                 log::error!("[subscription] 聚合活跃订阅失败: {}", e);
@@ -1526,12 +1562,14 @@ pub async fn subscription_refresh(
         {
             return Ok(ApiResponse::err(e, 500));
         }
+        tags
     } else {
         log::info!(
             "[subscription] 订阅 {} 为备用态，刷新仅更新内容缓存，不重建配置",
             id
         );
-    }
+        Vec::new()
+    };
 
     for s in all_subs.iter_mut() {
         if s.id == id {
@@ -1555,6 +1593,25 @@ pub async fn subscription_refresh(
 
     let updated = all_subs.iter().find(|s| s.id == id).cloned().unwrap_or(sub);
     let _ = app_handle.emit("subscriptions-updated", &id);
+
+    // 活跃订阅更新后，若开启了任一自动检测开关且节点域名发生变化，则异步串行执行对应检测；
+    // 若节点域名未变化则跳过，避免高频重复检测。
+    let has_any_post_test = updated.auto_test_latency_on_update
+        || updated.auto_test_unlock_on_update
+        || updated.auto_test_speed_on_update;
+    if updated.is_active && has_any_post_test {
+        if has_node_domains_changed(old_own_outbounds.as_deref(), &own_outbounds) {
+            if !sub_active_tags.is_empty() {
+                spawn_post_update_auto_tests(app_handle.clone(), updated.clone(), sub_active_tags);
+            }
+        } else {
+            log::info!(
+                "[subscription] 订阅 {} 更新后节点域名未变化，跳过自动检测",
+                updated.name
+            );
+        }
+    }
+
     Ok(ApiResponse::ok(updated))
 }
 
@@ -1824,6 +1881,10 @@ pub async fn subscription_import_content(
         filter_rule: None,
         // 导入弹窗勾选落为订阅属性（配置订阅属性可改；重建取活跃订阅并集）
         auto_group,
+        auto_update_on_dns_fail: false,
+        auto_test_latency_on_update: false,
+        auto_test_speed_on_update: false,
+        auto_test_unlock_on_update: false,
     };
 
     // 预写订阅列表（其他订阅的活跃状态不动，多订阅聚合语义）
@@ -2006,6 +2067,10 @@ pub async fn subscription_update_meta(
     filter_rule: Option<SubscriptionFilterRule>,
     // 「自动整理地区分组」开关：None = 未携带不改；变更后触发节点池重建
     auto_group: Option<bool>,
+    auto_update_on_dns_fail: Option<bool>,
+    auto_test_latency_on_update: Option<bool>,
+    auto_test_speed_on_update: Option<bool>,
+    auto_test_unlock_on_update: Option<bool>,
 ) -> ApiResponse<Subscription> {
     if let Err(e) = validate_subscription_id(&id) {
         return ApiResponse::err(e, 400);
@@ -2049,6 +2114,18 @@ pub async fn subscription_update_meta(
                 s.auto_group = ag;
                 auto_group_changed = true;
             }
+        }
+        if let Some(v) = auto_update_on_dns_fail {
+            s.auto_update_on_dns_fail = v;
+        }
+        if let Some(v) = auto_test_latency_on_update {
+            s.auto_test_latency_on_update = v;
+        }
+        if let Some(v) = auto_test_speed_on_update {
+            s.auto_test_speed_on_update = v;
+        }
+        if let Some(v) = auto_test_unlock_on_update {
+            s.auto_test_unlock_on_update = v;
         }
         updated_sub = Some(s.clone());
     }
@@ -2151,6 +2228,122 @@ pub fn apply_filter_rules(
     outbounds
 }
 
+/// 提取有效物理代理节点的 server 集合（小写去重），用于判断订阅更新后节点域名是否变化
+pub fn extract_node_server_set(
+    outbounds: &[crate::core::parser::ParsedOutbound],
+) -> std::collections::BTreeSet<String> {
+    let mut servers = std::collections::BTreeSet::new();
+    for node in outbounds {
+        if !crate::core::parser::is_valid_proxy_node(node)
+            || crate::core::parser::is_announcement_or_fake_node(
+                &node.tag,
+                node.server.as_deref(),
+                node.server_port,
+            )
+        {
+            continue;
+        }
+        let Some(raw_server) = node.server.as_deref() else {
+            continue;
+        };
+        let host = raw_server.trim().to_ascii_lowercase();
+        if !host.is_empty() {
+            servers.insert(host);
+        }
+    }
+    servers
+}
+
+/// 判断订阅更新前后有效节点的服务器域名/地址集合是否发生变化
+pub fn has_node_domains_changed(
+    old_outbounds: Option<&[crate::core::parser::ParsedOutbound]>,
+    new_outbounds: &[crate::core::parser::ParsedOutbound],
+) -> bool {
+    let new_servers = extract_node_server_set(new_outbounds);
+    if new_servers.is_empty() {
+        return false;
+    }
+    let Some(old) = old_outbounds else {
+        return true;
+    };
+    extract_node_server_set(old) != new_servers
+}
+
+/// 订阅更新后置自动检测代数哨兵（新批次自动替代未开始的旧阶段，避免并发争抢）
+static POST_UPDATE_TEST_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 异步串行执行订阅更新后置自动检测（延迟 → 解锁 → 测速）
+fn spawn_post_update_auto_tests(
+    app_handle: AppHandle,
+    sub: Subscription,
+    target_tags: Vec<String>,
+) {
+    let gen = POST_UPDATE_TEST_GEN
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        .wrapping_add(1);
+    let is_stale = move || {
+        POST_UPDATE_TEST_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen
+    };
+
+    tauri::async_runtime::spawn(async move {
+        log::info!(
+            "[subscription] 订阅 {} 节点域名已变化，触发更新后自动检测（节点数: {}, 延迟={}, 解锁={}, 测速={}）",
+            sub.name,
+            target_tags.len(),
+            sub.auto_test_latency_on_update,
+            sub.auto_test_unlock_on_update,
+            sub.auto_test_speed_on_update
+        );
+
+        // 1. 延迟测试（轻平面）
+        if sub.auto_test_latency_on_update && !is_stale() {
+            if let Some(probe) = app_handle.try_state::<Arc<crate::probe::scheduler::ProbeScheduler>>() {
+                let res = crate::commands::speedtest::run_latency_batch_internal(
+                    app_handle.clone(),
+                    probe.inner().clone(),
+                    "proxy".to_string(),
+                    target_tags.clone(),
+                    true,
+                )
+                .await;
+                if let Err(e) = res {
+                    log::warn!("[subscription] 更新后自动延迟测试异常: {}", e);
+                }
+            }
+        }
+
+        // 2. 解锁测试（轻平面）
+        if sub.auto_test_unlock_on_update && !is_stale() {
+            if let Some(unlock_scheduler) =
+                app_handle.try_state::<Arc<crate::commands::unlock_check::UnlockCheckScheduler>>()
+            {
+                let handle = unlock_scheduler
+                    .run_batch(
+                        app_handle.clone(),
+                        "proxy".to_string(),
+                        target_tags.clone(),
+                        Vec::new(),
+                        true,
+                    )
+                    .await;
+                let _ = handle.await;
+            }
+        }
+
+        // 3. 吞吐测速（重平面，最后执行以免占用宽带干扰延迟与解锁）
+        if sub.auto_test_speed_on_update && !is_stale() {
+            if let Some(speedtest_scheduler) =
+                app_handle.try_state::<Arc<crate::speedtest::scheduler::SpeedTestScheduler>>()
+            {
+                let handle = speedtest_scheduler
+                    .run_batch(app_handle.clone(), "proxy".to_string(), target_tags.clone())
+                    .await;
+                let _ = handle.await;
+            }
+        }
+    });
+}
+
 /// 从订阅节点列表提取待抽检的唯一域名（过滤 IP 字面量与空串，转小写去重后按步长均匀采样）
 pub fn extract_unique_node_domains(
     outbounds: &[crate::core::parser::ParsedOutbound],
@@ -2222,7 +2415,12 @@ async fn check_dns_fail_and_auto_refresh(
     now_ms: i64,
     dns_fail_cooldown: &mut std::collections::HashMap<String, i64>,
 ) {
-    if !crate::commands::settings::settings_get_internal(app_handle).auto_update_on_dns_fail {
+    if !subs.iter().any(|s| {
+        s.is_active
+            && s.auto_update_on_dns_fail
+            && s.source_type == "remote"
+            && !s.url.trim().is_empty()
+    }) {
         return;
     }
     let Some(sidecar_mgr) = app_handle.try_state::<Arc<SidecarManager>>() else {
@@ -2233,7 +2431,11 @@ async fn check_dns_fail_and_auto_refresh(
     let mut local_dns_ok: Option<bool> = None;
 
     for sub in subs {
-        if !sub.is_active || sub.source_type != "remote" || sub.url.trim().is_empty() {
+        if !sub.is_active
+            || !sub.auto_update_on_dns_fail
+            || sub.source_type != "remote"
+            || sub.url.trim().is_empty()
+        {
             continue;
         }
         if dns_fail_cooldown.get(&sub.id).is_some_and(|&until| now_ms < until) {
@@ -2530,6 +2732,10 @@ mod tests {
             user_info: None,
             filter_rule: None,
             auto_group: false,
+            auto_update_on_dns_fail: false,
+            auto_test_latency_on_update: false,
+            auto_test_speed_on_update: false,
+            auto_test_unlock_on_update: false,
         };
 
         // 相对路径应当直接被安全拦截
@@ -2560,6 +2766,10 @@ mod tests {
             user_info: None,
             filter_rule: None,
             auto_group: true,
+            auto_update_on_dns_fail: false,
+            auto_test_latency_on_update: false,
+            auto_test_speed_on_update: false,
+            auto_test_unlock_on_update: false,
         };
 
         // 未填 minutes 时回退兼容 hours=12 -> 720 分钟
@@ -2647,5 +2857,43 @@ mod tests {
         assert!(!should_trigger_dns_fail_refresh(3, 12)); // 25% < 30%
         assert!(should_trigger_dns_fail_refresh(4, 12)); // 33% >= 30%
         assert!(should_trigger_dns_fail_refresh(3, 10)); // 30% >= 30%
+    }
+
+    #[test]
+    fn test_has_node_domains_changed_skips_unchanged_and_detects_diff() {
+        let make = |tag: &str, r#type: &str, server: Option<&str>| crate::core::parser::ParsedOutbound {
+            tag: tag.to_string(),
+            r#type: r#type.to_string(),
+            server: server.map(str::to_string),
+            server_port: Some(443),
+            raw_json: serde_json::json!({}),
+        };
+
+        let old_nodes = vec![
+            make("香港 01", "vless", Some("HK.Example.com")),
+            make("日本 01", "trojan", Some("jp.example.com")),
+            make("官网: example.com", "vless", Some("ad.example.com")),
+        ];
+        // 仅顺序调换、大小写变化、或公告节点变化，有效节点域名未变 -> false
+        let same_domain_nodes = vec![
+            make("日本 01", "trojan", Some("JP.example.com")),
+            make("香港 01", "vless", Some("hk.example.com")),
+            make("剩余流量 100GB", "vless", Some("other-ad.example.com")),
+        ];
+        assert!(!has_node_domains_changed(Some(&old_nodes), &same_domain_nodes));
+
+        // 无历史快照 -> true
+        assert!(has_node_domains_changed(None, &same_domain_nodes));
+
+        // 节点域名发生变化 -> true
+        let changed_nodes = vec![
+            make("香港 01", "vless", Some("hk2.example.com")),
+            make("日本 01", "trojan", Some("jp.example.com")),
+        ];
+        assert!(has_node_domains_changed(Some(&old_nodes), &changed_nodes));
+
+        // 新订阅不含任何有效代理节点 -> false
+        let only_ads = vec![make("剩余流量 100GB", "vless", Some("ad.example.com"))];
+        assert!(!has_node_domains_changed(Some(&old_nodes), &only_ads));
     }
 }

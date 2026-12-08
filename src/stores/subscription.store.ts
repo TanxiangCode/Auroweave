@@ -101,6 +101,10 @@ export const useSubscriptionStore = defineStore("subscription", () => {
       autoUpdateIntervalMinutes?: number;
       filterRule?: import("@/types").SubscriptionFilterRule;
       autoGroup?: boolean;
+      autoUpdateOnDnsFail?: boolean;
+      autoTestLatencyOnUpdate?: boolean;
+      autoTestSpeedOnUpdate?: boolean;
+      autoTestUnlockOnUpdate?: boolean;
     }
   ) {
     const res = await updateSubscriptionMeta(id, meta);

@@ -58,6 +58,12 @@ const customIntervalValue = ref<number>(30);
 const customIntervalUnit = ref<"minutes" | "hours">("minutes");
 // 「自动整理地区分组」：本订阅是否参与地区组生成（重建取活跃订阅并集）
 const editAutoGroup = ref(true);
+// 「域名失效自动更新」：仅远程订阅生效
+const editAutoUpdateOnDnsFail = ref(false);
+// 「更新后自动检测」：节点域名变化后自动跑延迟 / 解锁 / 测速
+const editAutoTestLatencyOnUpdate = ref(false);
+const editAutoTestSpeedOnUpdate = ref(false);
+const editAutoTestUnlockOnUpdate = ref(false);
 
 const intervalPresets = [
   { label: "关闭", minutes: 0 },
@@ -129,6 +135,10 @@ watch(
       renamePattern.value = sub.filter_rule?.rename_pattern || "";
       renameReplace.value = sub.filter_rule?.rename_replace || "";
       editAutoGroup.value = sub.auto_group ?? true;
+      editAutoUpdateOnDnsFail.value = sub.auto_update_on_dns_fail ?? false;
+      editAutoTestLatencyOnUpdate.value = sub.auto_test_latency_on_update ?? false;
+      editAutoTestSpeedOnUpdate.value = sub.auto_test_speed_on_update ?? false;
+      editAutoTestUnlockOnUpdate.value = sub.auto_test_unlock_on_update ?? false;
       activeTab.value = "general";
     }
   },
@@ -189,6 +199,7 @@ async function handleSave() {
 
     // 剪贴板订阅没有 URL，payload 不携带 url 字段，避免把空串误提交覆盖原值
     const isClipboard = props.subscription.source_type === "clipboard";
+    const isRemote = !props.subscription.source_type || props.subscription.source_type === "remote";
     const compatHours =
       finalMinutes === 0 ? 0 : finalMinutes % 60 === 0 ? finalMinutes / 60 : undefined;
     const res = await subStore.updateSubMeta(props.subscription.id, {
@@ -201,6 +212,10 @@ async function handleSave() {
         ? filterRule
         : undefined,
       autoGroup: editAutoGroup.value,
+      autoUpdateOnDnsFail: isRemote ? editAutoUpdateOnDnsFail.value : undefined,
+      autoTestLatencyOnUpdate: isClipboard ? undefined : editAutoTestLatencyOnUpdate.value,
+      autoTestSpeedOnUpdate: isClipboard ? undefined : editAutoTestSpeedOnUpdate.value,
+      autoTestUnlockOnUpdate: isClipboard ? undefined : editAutoTestUnlockOnUpdate.value,
     });
 
     if (res.success) {
@@ -372,6 +387,48 @@ async function handleSave() {
                   </span>
                 </div>
               </div>
+
+              <!-- 域名失效自动更新（仅远程订阅支持） -->
+              <div
+                class="form-group"
+                v-if="subscription.source_type !== 'clipboard' && subscription.source_type !== 'local_file'"
+              >
+                <div class="label-with-hint">
+                  <label>域名失效自动更新</label>
+                  <span class="sub-hint">每 5 分钟巡检节点域名</span>
+                </div>
+                <div class="auto-group-row">
+                  <input type="checkbox" v-model="editAutoUpdateOnDnsFail" class="switch" />
+                  <span class="field-hint">
+                    开启后每 5 分钟巡检本订阅节点域名解析，解析失败达到阈值（≥3 个且占比 ≥30%，或少量域名全部失败）且本机网络正常时自动刷新本订阅（30 分钟冷却防抖）。
+                  </span>
+                </div>
+              </div>
+
+              <!-- 更新后自动检测 -->
+              <div class="form-group" v-if="subscription.source_type !== 'clipboard'">
+                <div class="label-with-hint">
+                  <label>更新后自动检测</label>
+                  <span class="sub-hint">域名未变化时自动跳过</span>
+                </div>
+                <div class="post-update-checks">
+                  <label class="check-switch-item">
+                    <input type="checkbox" v-model="editAutoTestLatencyOnUpdate" class="switch" />
+                    <span>自动延迟测试</span>
+                  </label>
+                  <label class="check-switch-item">
+                    <input type="checkbox" v-model="editAutoTestUnlockOnUpdate" class="switch" />
+                    <span>自动解锁测试</span>
+                  </label>
+                  <label class="check-switch-item">
+                    <input type="checkbox" v-model="editAutoTestSpeedOnUpdate" class="switch" />
+                    <span>自动测速</span>
+                  </label>
+                </div>
+                <span class="field-hint">
+                  活跃订阅每次更新后，仅当节点域名发生变化时按「延迟 → 解锁 → 测速」顺序自动执行；若域名未变化则跳过，避免频繁检测。
+                </span>
+              </div>
             </template>
 
             <!-- 选项卡 2：节点清洗与正则规则 -->
@@ -539,6 +596,8 @@ async function handleSave() {
   flex-direction: column;
   gap: 14px;
   min-height: 240px;
+  max-height: 68vh;
+  overflow-y: auto;
 }
 
 .form-group {
@@ -723,6 +782,30 @@ async function handleSave() {
 
 .auto-group-row .field-hint {
   line-height: 1.5;
+}
+
+.post-update-checks {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.check-switch-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border-normal);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.check-switch-item .switch {
+  flex-shrink: 0;
 }
 
 .modal-footer {

@@ -179,6 +179,14 @@ export interface Subscription {
    * 导入时取弹窗勾选；配置订阅属性可改；重建取活跃订阅并集。
    */
   auto_group?: boolean;
+  /** 节点域名解析失败达到阈值时自动刷新本订阅（仅远程订阅生效） */
+  auto_update_on_dns_fail?: boolean;
+  /** 订阅更新且节点域名变化后自动跑一次延迟测试 */
+  auto_test_latency_on_update?: boolean;
+  /** 订阅更新且节点域名变化后自动跑一次吞吐测速 */
+  auto_test_speed_on_update?: boolean;
+  /** 订阅更新且节点域名变化后自动跑一次解锁测试 */
+  auto_test_unlock_on_update?: boolean;
   traffic?: {
     upload: number;
     download: number;
@@ -355,8 +363,6 @@ export interface AppSettings {
    * true = 维持旧行为，导入即加入聚合。
    */
   import_auto_aggregate: boolean;
-  /** 节点域名解析失败达到阈值时自动刷新对应远程订阅（默认关闭） */
-  auto_update_on_dns_fail?: boolean;
 
   // 网络代理端口与测速超时可配置项
   mixed_port: number;

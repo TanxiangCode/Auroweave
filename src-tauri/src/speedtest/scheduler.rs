@@ -43,7 +43,7 @@ impl SpeedTestScheduler {
         app: tauri::AppHandle,
         group_tag: String,
         node_tags: Vec<String>,
-    ) {
+    ) -> tokio::task::JoinHandle<()> {
         // 取消上一轮任务，避免两轮并发互相污染
         self.cancel();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -277,7 +277,7 @@ impl SpeedTestScheduler {
             );
 
             info!("批量测速流程结束");
-        });
+        })
     }
 
     /// 取消当前正在运行的批量测速

@@ -126,6 +126,17 @@ pub async fn speedtest_run_latency(
     group_tag: String,
     node_tags: Vec<String>,
 ) -> Result<ApiResponse<HashMap<String, u16>>, AppError> {
+    run_latency_batch_internal(app_handle, probe.inner().clone(), group_tag, node_tags, false).await
+}
+
+/// 批量延迟测试内部共享入口（供 IPC 命令与订阅更新后置自动检测复用）
+pub(crate) async fn run_latency_batch_internal(
+    app_handle: AppHandle,
+    probe: Arc<ProbeScheduler>,
+    group_tag: String,
+    node_tags: Vec<String>,
+    skip_clash_group_filter: bool,
+) -> Result<ApiResponse<HashMap<String, u16>>, AppError> {
     log::info!(
         "触发 [{}] 分组共 {} 个节点的延迟测试（轻平面）",
         group_tag,
@@ -147,21 +158,25 @@ pub async fn speedtest_run_latency(
         ));
     }
 
-    let clash_client = Arc::new(ClashApiClient::default());
-
     // 防御：剔除「策略组」tag。组不是可测延迟的真实出口，测它会得到组当前
     // 所选节点的延迟，并被当成该节点的结果写库——实测历史库中出现过
     // `auto` / `SG-auto` 两条组 tag 记录（stats.dat delay_ms=0），
     // 污染节点存活趋势并让后续统计失真。
     // 前端已按 type 过滤，这里是后端兜底（单节点测速入口无此前端过滤）。
-    let node_tags = match filter_out_group_tags(&clash_client, node_tags).await {
-        Ok(v) => v,
-        Err(e) => {
-            log::warn!("[speedtest] 读取策略组类型失败，跳过组 tag 过滤: {}", e);
-            return Ok(ApiResponse::err(
-                AppError::Network(format!("无法校验节点列表（策略组类型读取失败）: {}", e)),
-                502,
-            ));
+    // 订阅更新后置自动检测已传入精确物理节点 tag，支持跳过 ClashAPI 策略组查询。
+    let node_tags = if skip_clash_group_filter {
+        node_tags
+    } else {
+        let clash_client = ClashApiClient::default();
+        match filter_out_group_tags(&clash_client, node_tags).await {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("[speedtest] 读取策略组类型失败，跳过组 tag 过滤: {}", e);
+                return Ok(ApiResponse::err(
+                    AppError::Network(format!("无法校验节点列表（策略组类型读取失败）: {}", e)),
+                    502,
+                ));
+            }
         }
     };
     if node_tags.is_empty() {
@@ -466,7 +481,7 @@ pub fn is_announcement_or_fake_node(tag: &str) -> bool {
 }
 
 /// 综合判断：是否为不可测速的虚拟/策略组/公告节点
-pub fn is_untestable_node(tag: &str) -> bool {
+pub(crate) fn is_untestable_node(tag: &str) -> bool {
     is_builtin_or_special_group(tag) || is_announcement_or_fake_node(tag)
 }
 
@@ -770,7 +785,7 @@ pub async fn speedtest_run_batch(
         ));
     }
     info!("启动批量测速队列，分组: {}, 过滤后有效物理节点数量: {}", group_tag, node_tags.len());
-    scheduler.run_batch(app_handle, group_tag, node_tags).await;
+    let _ = scheduler.run_batch(app_handle, group_tag, node_tags).await;
     Ok(ApiResponse::ok(()))
 }
 

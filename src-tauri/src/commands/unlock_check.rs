@@ -66,7 +66,7 @@ impl UnlockCheckScheduler {
         node_tags: Vec<String>,
         services: Vec<UnlockService>,
         with_ip: bool,
-    ) {
+    ) -> tokio::task::JoinHandle<()> {
         // 与批量测速相同的互斥语义：两轮并发会互相污染
         self.cancel();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -240,7 +240,7 @@ impl UnlockCheckScheduler {
 
             drop(switching_suspend);
             finish_batch(&app, persist_batch, total, cancelled).await;
-        });
+        })
     }
 
     pub fn cancel(&self) {
@@ -686,7 +686,7 @@ pub async fn unlock_check_batch(
         node_tags.len(),
         with_ip
     );
-    scheduler
+    let _ = scheduler
         .run_batch(app_handle, group_tag, node_tags, services, with_ip)
         .await;
     Ok(ApiResponse::ok(()))

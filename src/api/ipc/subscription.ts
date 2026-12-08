@@ -130,6 +130,14 @@ export async function updateSubscriptionMeta(
     filterRule?: import("@/types").SubscriptionFilterRule;
     /** 「自动整理地区分组」开关；变更后后端自动从节点池重建 */
     autoGroup?: boolean;
+    /** 节点域名解析失败达到阈值时自动刷新本订阅 */
+    autoUpdateOnDnsFail?: boolean;
+    /** 订阅更新且节点域名变化后自动延迟测试 */
+    autoTestLatencyOnUpdate?: boolean;
+    /** 订阅更新且节点域名变化后自动吞吐测速 */
+    autoTestSpeedOnUpdate?: boolean;
+    /** 订阅更新且节点域名变化后自动解锁测试 */
+    autoTestUnlockOnUpdate?: boolean;
   }
 ): Promise<ApiResponse<Subscription>> {
   return invokeWithTimeout<ApiResponse<Subscription>>(
@@ -143,6 +151,10 @@ export async function updateSubscriptionMeta(
       autoUpdateIntervalMinutes: meta.autoUpdateIntervalMinutes,
       filterRule: meta.filterRule,
       autoGroup: meta.autoGroup,
+      autoUpdateOnDnsFail: meta.autoUpdateOnDnsFail,
+      autoTestLatencyOnUpdate: meta.autoTestLatencyOnUpdate,
+      autoTestSpeedOnUpdate: meta.autoTestSpeedOnUpdate,
+      autoTestUnlockOnUpdate: meta.autoTestUnlockOnUpdate,
     }
   );
 }
