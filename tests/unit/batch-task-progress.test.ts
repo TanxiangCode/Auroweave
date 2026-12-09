@@ -175,6 +175,33 @@ describe("批量延迟测试进度", () => {
     expect(store.testingLatencyNodes.size).toBe(0);
   });
 
+  it("进度事件以键级写入而非整体替换 map/Set（大列表渲染粒度防回归）", async () => {
+    const store = useSpeedtestStore();
+    await store.init();
+
+    let resolveLatency: ((value: { success: boolean; data: Record<string, number> }) => void) | null = null;
+    vi.mocked(runLatencyTest).mockImplementationOnce(
+      () => new Promise((resolve) => { resolveLatency = resolve; })
+    );
+
+    const testing = store.testLatency("proxy", ["a", "b"]);
+    const mapRefBefore = store.latencyMap;
+    const setRefBefore = store.testingLatencyNodes;
+
+    hub.latencyProgressCb!({ current_index: 1, total: 2, current_node: "a", delay: 77 });
+    // 键级赋值：容器引用不变，只有订阅了对应 tag 的卡片被触发重渲染；
+    // 旧实现整体替换 map/Set，会让 300+ 节点列表随每次进度事件全量 patch（卡顿/内存放大主因）
+    expect(store.latencyMap).toBe(mapRefBefore);
+    expect(store.testingLatencyNodes).toBe(setRefBefore);
+    expect(store.latencyMap.a).toBe(77);
+
+    hub.latencyProgressCb!({ current_index: 2, total: 2, current_node: "", delay: 0 });
+    resolveLatency!({ success: true, data: { a: 77, b: 88 } });
+    await testing;
+    expect(store.latencyMap).toBe(mapRefBefore);
+    expect(store.latencyMap.b).toBe(88);
+  });
+
   it("取消后冻结在途事件，终止事件统一复位", async () => {
     const store = useSpeedtestStore();
     await store.init();

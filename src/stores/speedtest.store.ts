@@ -86,8 +86,9 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
 
   function clearBatchTestingNodes() {
     if (activeBatchTags.length === 0) return;
+    // 直接删键：Vue 3 对 Set 的 delete 只触发订阅了对应 key 的副作用，
+    // 整表重建会让所有读 iteration 的组件跟着重算
     activeBatchTags.forEach((tag) => testingNodes.value.delete(tag));
-    testingNodes.value = new Set(testingNodes.value);
     activeBatchTags = [];
   }
 
@@ -163,13 +164,11 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
           // 因此不能仅凭 index 判断批次结束，需依赖终止事件
           isBatchTesting.value = payload.current_index <= payload.total;
           if (payload.result && payload.current_node) {
-            throughputMap.value = {
-              ...throughputMap.value,
-              [payload.current_node]: payload.result,
-            };
+            // 键级赋值：只有订阅了该 tag 的卡片重渲染；整体替换 map 会让
+            // 整个节点列表随每次进度事件全量 patch
+            throughputMap.value[payload.current_node] = payload.result;
             // 该节点已出结果，撤掉它预铺的 loading（其余待测节点保持转圈）
             testingNodes.value.delete(payload.current_node);
-            testingNodes.value = new Set(testingNodes.value);
           }
         });
       }
@@ -194,13 +193,11 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
           // 先递增再发）；后端等锁期间的「排队中」事件序号为 0，不是任何节点的
           // 延迟，不能写进 latencyMap（2026-10-20）。
           if (payload.current_node && payload.current_index > 0 && payload.delay >= 0 && !latencyBatchCancelled.value) {
-            latencyMap.value = {
-              ...latencyMap.value,
-              [payload.current_node]: payload.delay,
-            };
+            // 键级赋值：300+ 节点批量测延迟时，进度事件高频到达，
+            // 整体替换 map 会连带整个列表重渲染（卡顿主因）
+            latencyMap.value[payload.current_node] = payload.delay;
             // 出结果的节点即刻撤掉预铺 loading，未测节点继续转圈
             testingLatencyNodes.value.delete(payload.current_node);
-            testingLatencyNodes.value = new Set(testingLatencyNodes.value);
           }
 
           const activeBatch = latencyBatchProgress.value;
@@ -220,19 +217,14 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
       if (!unlistenProbeLatencySync) {
         unlistenProbeLatencySync = await listenProbeLatencySync((updates) => {
           if (!updates || typeof updates !== "object") return;
-          let changed = false;
-          const next = { ...latencyMap.value };
           for (const [tag, ms] of Object.entries(updates)) {
             if (!tag || typeof ms !== "number" || ms < 0) continue;
             // 正在手动测延迟中的节点跳过静默回填，防止覆盖刚清掉准备转圈的「未测」状态
             if (testingLatencyNodes.value.has(tag)) continue;
-            if (next[tag] !== ms) {
-              next[tag] = ms;
-              changed = true;
+            // 键级赋值：后台探测同步是整表更新，但只在值真变化时才写
+            if (latencyMap.value[tag] !== ms) {
+              latencyMap.value[tag] = ms;
             }
-          }
-          if (changed) {
-            latencyMap.value = next;
           }
         });
       }
@@ -261,11 +253,10 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
     // 新批次逐个出结果前用户看到的还是上一轮的数字（上一轮全失败时
     // 就是一排红色「超时」赖着不走的直接观感来源）。清除后未测节点
     // 显示灰色「未测」+ 转圈，新结果到达即替换。
-    const clearedLatency = { ...latencyMap.value };
+    // 键级清除本批旧结果：避免整体替换让全部卡片重渲染
     batchTags.forEach((tag) => {
-      delete clearedLatency[tag];
+      delete latencyMap.value[tag];
     });
-    latencyMap.value = clearedLatency;
 
     activeLatencyTests++;
     isTestingLatency.value = true;
@@ -284,33 +275,29 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
 
     try {
       const res = await runLatencyTest(groupTag, nodeTags);
-      const newResults = { ...latencyMap.value };
 
       if (res.success && res.data) {
-        // 后端现在返回所有测试过的节点：delay > 0 为成功，delay = 0 为失败
+        // 后端现在返回所有测试过的节点：delay > 0 为成功，delay = 0 为失败。
+        // 键级回填：与实时事件同一粒度，避免整表替换引发全列表重渲染
         Object.entries(res.data).forEach(([tag, delay]) => {
-          newResults[tag] = delay as number;
+          latencyMap.value[tag] = delay as number;
         });
       } else {
         // IPC 层面失败（如 sing-box 未运行），所有节点标记为 -1
         batchTags.forEach((tag) => {
-          newResults[tag] = -1;
+          latencyMap.value[tag] = -1;
         });
       }
 
-      latencyMap.value = newResults;
       return res;
     } catch (e) {
       // 捕获异常：将本批次测速节点强制设为 -1
-      const newResults = { ...latencyMap.value };
       batchTags.forEach((tag) => {
-        newResults[tag] = -1;
+        latencyMap.value[tag] = -1;
       });
-      latencyMap.value = newResults;
       throw e;
     } finally {
       batchTags.forEach((tag) => testingLatencyNodes.value.delete(tag));
-      testingLatencyNodes.value = new Set(testingLatencyNodes.value);
       activeLatencyTests--;
       if (activeLatencyTests <= 0) {
         activeLatencyTests = 0; // 容错：异常路径下防止负数
@@ -331,27 +318,20 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
 
   /** 单节点吞吐量测试 */
   async function testSingleThroughput(nodeTag: string) {
-    testingNodes.value.add(nodeTag);
-    testingNodes.value = new Set(testingNodes.value); // 触发 Vue Set 响应式更新
+    testingNodes.value.add(nodeTag); // Set.add 自身即响应式，无需整表重建
 
     // 2026-10-20：启动即清旧值——重测时旧结果不再顶着"已完成"观感
-    const cleared = { ...throughputMap.value };
-    delete cleared[nodeTag];
-    throughputMap.value = cleared;
+    delete throughputMap.value[nodeTag];
 
     try {
       const res = await runSingleThroughputTest(nodeTag);
       if (res.success && res.data) {
-        throughputMap.value = {
-          ...throughputMap.value,
-          [nodeTag]: res.data,
-        };
+        throughputMap.value[nodeTag] = res.data;
         notifyProxyStoreRefresh();
       }
       return res;
     } finally {
       testingNodes.value.delete(nodeTag);
-      testingNodes.value = new Set(testingNodes.value); // 触发 Vue Set 响应式更新
     }
   }
 
@@ -365,14 +345,12 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
     // 之后每收到一条结果事件撤掉对应节点（终止事件兜底清剩余）
     activeBatchTags = [...nodeTags];
     activeBatchTags.forEach((tag) => testingNodes.value.add(tag));
-    testingNodes.value = new Set(testingNodes.value);
     // 2026-10-20：启动即清除本批旧测速结果（同 testLatency 语义）——
-    // 旧速度值/失败标记不残留，未出结果的节点显示转圈而非上一轮数字
-    const clearedThroughput = { ...throughputMap.value };
+    // 旧速度值/失败标记不残留，未出结果的节点显示转圈而非上一轮数字。
+    // 逐键删除而非整表替换，避免全列表重渲染
     activeBatchTags.forEach((tag) => {
-      delete clearedThroughput[tag];
+      delete throughputMap.value[tag];
     });
-    throughputMap.value = clearedThroughput;
     // 立即铺一条 0/total 进度：批次首个节点结束前后端不发事件，
     // 留空会让进度条（连带取消按钮）在整批首轮探测期间缺席
     batchProgress.value = {

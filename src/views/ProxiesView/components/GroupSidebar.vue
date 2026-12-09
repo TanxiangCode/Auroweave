@@ -714,15 +714,16 @@ function regionName(code: string): string {
   height: 6px;
   background-color: var(--accent-green);
   border-radius: 50%;
+  /* 静态光晕保留；动画只走 opacity——原 keyframes 逐帧改 box-shadow
+     会让这个小圆点持续触发 paint，在 300+ 节点列表页是常驻的无效开销 */
   box-shadow: 0 0 6px var(--accent-green);
   flex-shrink: 0;
-  animation: pulse-glow 2s infinite;
+  animation: pulse-glow 2s ease-in-out infinite;
 }
 
 @keyframes pulse-glow {
-  0% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.7); }
-  70% { box-shadow: 0 0 0 5px rgba(52, 211, 153, 0); }
-  100% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0); }
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
 }
 
 .group-type-badge {

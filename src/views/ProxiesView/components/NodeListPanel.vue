@@ -7,7 +7,6 @@
  */
 import NodeCard from "@/components/proxy/NodeCard.vue";
 import EmptyState from "@/components/common/EmptyState.vue";
-import { useSpeedtestStore } from "@/stores/speedtest.store";
 import type { ProxyNode } from "@/types";
 
 withDefaults(
@@ -50,8 +49,6 @@ const emit = defineEmits<{
   'toggle-pin': [nodeTag: string];
   'refresh-groups': [];
 }>();
-
-const speedtestStore = useSpeedtestStore();
 </script>
 
 <template>
@@ -103,12 +100,12 @@ const speedtestStore = useSpeedtestStore();
         class="node-slot"
         :data-node-tag="node.tag"
       >
+        <!-- 延迟/带宽不通过 prop 下传：卡片内部按 tag 键级订阅 store，
+             避免批量进度事件整体替换 map 时父列表全量重渲染 -->
         <NodeCard
           :node-tag="node.tag"
           :node-type="node.type"
           :is-active="node.is_active"
-          :latency="speedtestStore.latencyMap[node.tag]"
-          :speed-bps="speedtestStore.throughputMap[node.tag]?.download_bps"
           :is-selectable="isSelectable"
           :layout-mode="layoutMode"
           :is-pinned="pinnedSet.has(node.tag)"
@@ -141,11 +138,8 @@ const speedtestStore = useSpeedtestStore();
 
 /* 大节点量保险（O-8 实测决策）：300 节点 ≈5100 DOM 全量渲染可接受，
    content-visibility 让视口外卡片跳过 layout/paint——组件级虚拟化的
-   零成本替代（contain-intrinsic-size 保留占位防滚动跳动） */
-.nodes-container.grid > * {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 90px;
-}
+   零成本替代。注意该属性写在 NodeCard 根上（.card）：外层 .node-slot 是
+   display:contents，不生成盒子，写在这里不会生效（历史遗留无效规则已移除）。 */
 
 /* List 紧凑列表布局 */
 .nodes-container.list {

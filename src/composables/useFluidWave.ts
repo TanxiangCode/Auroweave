@@ -6,9 +6,12 @@
  * - 用 requestAnimationFrame 驱动 conic-gradient 旋转
  * - 网速通过 EMA 平滑后映射到动画速度（见 connection.store.ts）
  * - 窗口不可见时自动暂停（Page Visibility API），避免后台空耗
+ * - KeepAlive 缓存切换（onDeactivated）时暂停：Dashboard 被 <KeepAlive> 缓存后
+ *   路由切到代理页组件并不卸载，仅靠 visibilitychange 挡不住——rAF 会继续
+ *   以最高速率驱动 conic-gradient 旋转，持续占用 GPU 合成（2026-12-09 实录）
  * - prefers-reduced-motion 或性能模式开启时，退化为静态渐变环
  */
-import { ref, watch, onMounted, onUnmounted } from "vue";
+import { ref, watch, onMounted, onUnmounted, onActivated, onDeactivated } from "vue";
 import { useReducedMotion } from "./useReducedMotion";
 import { ENERGY_MAX_SPEED_BPS } from "@/constants";
 
@@ -93,6 +96,18 @@ export function useFluidWave(options: UseFluidWaveOptions) {
     if (!shouldReduceMotion.value && !document.hidden) {
       start();
     }
+  });
+
+  // KeepAlive 场景：路由切走（deactivated）必须停表，否则 rAF 在后台空转；
+  // 切回（activated）时按当前可见性与偏好恢复
+  onActivated(() => {
+    if (!shouldReduceMotion.value && !document.hidden) {
+      start();
+    }
+  });
+
+  onDeactivated(() => {
+    stop();
   });
 
   onUnmounted(() => {

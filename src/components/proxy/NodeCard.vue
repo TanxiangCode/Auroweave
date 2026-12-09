@@ -168,6 +168,26 @@ const emit = defineEmits<{
 /** 展示名：地区组显示中文，普通节点/自定义组原样返回 */
 const displayTag = computed(() => groupDisplayName(props.nodeTag));
 
+/**
+ * 延迟/带宽数据源的回退优先级：
+ * - 显式传入 prop（SpeedtestView 单节点场景，数据来自本组件外部计算）优先；
+ * - 未传时订阅全局 store（ProxiesView 300+ 节点大列表场景）。
+ *
+ * 为什么卡片要自己订阅 store：列表把 `map[tag]` 放在父组件 v-for 里读取时，
+ * 每次进度事件整体替换 map 都会让父 render effect 失效 → 整个列表 patch。
+ * 改为卡片内按 tag 键级订阅后，一次进度事件只重渲染对应那一张卡。
+ */
+const storeLatency = computed(() => speedtestStore.latencyMap[props.nodeTag]);
+const latency = computed(() =>
+  props.latency !== undefined ? props.latency : storeLatency.value,
+);
+const storeSpeedBps = computed(
+  () => speedtestStore.throughputMap[props.nodeTag]?.download_bps,
+);
+const speedBps = computed(() =>
+  props.speedBps !== undefined ? props.speedBps : storeSpeedBps.value,
+);
+
 function onCardClick() {
   if (props.isSelectable) {
     emit("select", props.nodeTag);
@@ -238,7 +258,9 @@ const unlockBatchLocked = computed(() => unlockStore.isBatchChecking);
 const isTesting = computed(() => speedtestStore.testingNodes.has(props.nodeTag));
 const isLatencyTesting = computed(() => speedtestStore.testingLatencyNodes.has(props.nodeTag));
 const isUnlockChecking = computed(() => unlockStore.checkingNodes.has(props.nodeTag));
-const latencyColor = computed(() => getLatencyColor(props.latency));
+// 颜色跟随内部合并后的延迟值（prop 优先、store 兜底），不能只读 props——
+// 大列表场景 prop 不再下传，否则颜色恒为“未测”灰
+const latencyColor = computed(() => getLatencyColor(latency.value));
 
 function getProtocolBadge(type: string): string {
   const t = type.toLowerCase();
@@ -273,7 +295,13 @@ function getLatencyColor(ms?: number): string {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   cursor: pointer;
-  transition: all var(--duration-fast) cubic-bezier(0.16, 1, 0.3, 1);
+  /* 只过渡真正会变的属性：`transition: all` 会让延迟数字/颜色等任意变化
+     也走过渡曲线，批量刷新时凭空多出大量动画帧 */
+  transition:
+    background-color var(--duration-fast) cubic-bezier(0.16, 1, 0.3, 1),
+    border-color var(--duration-fast) cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow var(--duration-fast) cubic-bezier(0.16, 1, 0.3, 1),
+    transform var(--duration-fast) cubic-bezier(0.16, 1, 0.3, 1);
   user-select: none;
   overflow: hidden;
 }
@@ -313,6 +341,12 @@ function getLatencyColor(ms?: number): string {
   padding: 10px 12px;
   min-height: 76px;
   gap: 8px;
+  /* 视口外卡片跳过 layout/paint（300+ 节点滚动流畅性的关键）。
+     注意：必须写在**自身生成盒子**的卡片根上——外层 .node-slot 是
+     display:contents（不生成盒子），写在那里完全不生效。
+     contain-intrinsic-size 保留占位高度，避免滚动条跳动。 */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 90px;
 }
 
 .node-card.grid .node-main-info {
@@ -382,6 +416,8 @@ function getLatencyColor(ms?: number): string {
   justify-content: space-between;
   padding: 8px 14px;
   gap: 16px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 40px;
 }
 
 .node-card.list:hover {
