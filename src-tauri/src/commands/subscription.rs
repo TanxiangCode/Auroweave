@@ -1594,19 +1594,35 @@ pub async fn subscription_refresh(
     let updated = all_subs.iter().find(|s| s.id == id).cloned().unwrap_or(sub);
     let _ = app_handle.emit("subscriptions-updated", &id);
 
-    // 活跃订阅更新后，若开启了任一自动检测开关且节点域名发生变化，则异步串行执行对应检测；
-    // 若节点域名未变化则跳过，避免高频重复检测。
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    // 任一路径成功刷新后同步记入域名失效冷却，防止刚更新完数分钟内又被 DNS 巡检重复触发刷新
+    set_cooldown(&DNS_FAIL_COOLDOWN, &id, now_ms + DNS_FAIL_REFRESH_COOLDOWN_MS);
+
+    // 活跃订阅更新后，若开启了任一自动检测开关且节点域名或入口 IP 发生变化，则异步串行执行对应检测；
+    // 若仅泛解析随机前缀轮换且父域/端口/入口 IP 均未变化则跳过，避免高频重复检测。
     let has_any_post_test = updated.auto_test_latency_on_update
         || updated.auto_test_unlock_on_update
         || updated.auto_test_speed_on_update;
     if updated.is_active && has_any_post_test {
-        if has_node_domains_changed(old_own_outbounds.as_deref(), &own_outbounds) {
+        if has_node_domains_or_ips_changed(old_own_outbounds.as_deref(), &own_outbounds).await {
             if !sub_active_tags.is_empty() {
-                spawn_post_update_auto_tests(app_handle.clone(), updated.clone(), sub_active_tags);
+                if is_in_cooldown(&POST_UPDATE_TEST_COOLDOWN, &id, now_ms) {
+                    log::info!(
+                        "[subscription] 订阅 {} 处于更新后自动检测冷却窗口（30 分钟），跳过本次检测",
+                        updated.name
+                    );
+                } else {
+                    set_cooldown(
+                        &POST_UPDATE_TEST_COOLDOWN,
+                        &id,
+                        now_ms + POST_UPDATE_TEST_COOLDOWN_MS,
+                    );
+                    spawn_post_update_auto_tests(app_handle.clone(), updated.clone(), sub_active_tags);
+                }
             }
         } else {
             log::info!(
-                "[subscription] 订阅 {} 更新后节点域名未变化，跳过自动检测",
+                "[subscription] 订阅 {} 更新后节点域名/入口 IP 未变化，跳过自动检测",
                 updated.name
             );
         }
@@ -2228,11 +2244,83 @@ pub fn apply_filter_rules(
     outbounds
 }
 
-/// 提取有效物理代理节点的 server 集合（小写去重），用于判断订阅更新后节点域名是否变化
-pub fn extract_node_server_set(
+/// 单订阅更新后置自动检测冷却时间（30 分钟，防止高频刷新反复全量测速）
+const POST_UPDATE_TEST_COOLDOWN_MS: i64 = 30 * 60 * 1000;
+/// 订阅更新后置自动检测冷却记录（sub_id -> until_ms）
+static POST_UPDATE_TEST_COOLDOWN: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, i64>>,
+> = std::sync::OnceLock::new();
+/// 域名失效自动刷新冷却记录（sub_id -> until_ms），定时/手动刷新同步写入以防短时重复刷新
+static DNS_FAIL_COOLDOWN: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, i64>>,
+> = std::sync::OnceLock::new();
+
+fn is_in_cooldown(
+    map: &std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, i64>>>,
+    sub_id: &str,
+    now_ms: i64,
+) -> bool {
+    let lock = map.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get(sub_id).is_some_and(|&until| now_ms < until)
+}
+
+fn set_cooldown(
+    map: &std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, i64>>>,
+    sub_id: &str,
+    until_ms: i64,
+) {
+    let lock = map.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(sub_id.to_string(), until_ms);
+}
+
+/// 检查当前是否有任意批量检测（延迟 / 解锁 / 测速）正在执行
+fn is_any_batch_test_running(app_handle: &AppHandle) -> bool {
+    if crate::commands::speedtest::is_latency_batch_running() {
+        return true;
+    }
+    if app_handle
+        .try_state::<Arc<crate::commands::unlock_check::UnlockCheckScheduler>>()
+        .is_some_and(|s| s.is_running())
+    {
+        return true;
+    }
+    if app_handle
+        .try_state::<Arc<crate::speedtest::scheduler::SpeedTestScheduler>>()
+        .is_some_and(|s| s.is_running())
+    {
+        return true;
+    }
+    false
+}
+
+/// 判断子域首级标签是否为高熵随机字符串（如 `015n3sqqe`、`3ebh6bwue`），
+/// 要求长度 >= 6、全为 ASCII 字母数字且同时包含字母与数字，避免误伤 `hk1`/`relay01` 等常规命名。
+fn is_random_subdomain_label(label: &str) -> bool {
+    label.len() >= 6
+        && label.bytes().all(|b| b.is_ascii_alphanumeric())
+        && label.bytes().any(|b| b.is_ascii_alphabetic())
+        && label.bytes().any(|b| b.is_ascii_digit())
+}
+
+/// 拆分至少三级域名的首级标签与父域名（跳过 IP 字面量）
+fn split_host_parent(host: &str) -> Option<(&str, &str)> {
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let (first, parent) = host.split_once('.')?;
+    if first.is_empty() || !parent.contains('.') {
+        return None;
+    }
+    Some((first, parent))
+}
+
+/// 提取有效物理代理节点的 (server, server_port) 集合（小写去重）
+fn extract_node_endpoints(
     outbounds: &[crate::core::parser::ParsedOutbound],
-) -> std::collections::BTreeSet<String> {
-    let mut servers = std::collections::BTreeSet::new();
+) -> std::collections::BTreeSet<(String, Option<u16>)> {
+    let mut endpoints = std::collections::BTreeSet::new();
     for node in outbounds {
         if !crate::core::parser::is_valid_proxy_node(node)
             || crate::core::parser::is_announcement_or_fake_node(
@@ -2248,25 +2336,261 @@ pub fn extract_node_server_set(
         };
         let host = raw_server.trim().to_ascii_lowercase();
         if !host.is_empty() {
-            servers.insert(host);
+            endpoints.insert((host, node.server_port));
         }
     }
-    servers
+    endpoints
 }
 
-/// 判断订阅更新前后有效节点的服务器域名/地址集合是否发生变化
+/// 提取有效物理代理节点的 server 集合（小写去重），用于判断订阅更新后节点域名是否变化
+pub fn extract_node_server_set(
+    outbounds: &[crate::core::parser::ParsedOutbound],
+) -> std::collections::BTreeSet<String> {
+    extract_node_endpoints(outbounds)
+        .into_iter()
+        .map(|(host, _)| host)
+        .collect()
+}
+
+/// 识别新旧节点集合中符合「泛解析随机前缀」特征的父域名：
+/// 同一父域下新旧均至少有 3 个子域、首级标签完全无交集（整批轮换），
+/// 且新旧首级标签中随机字符串占比均 >= 80%。
+fn detect_wildcard_random_parents(
+    old_hosts: &std::collections::BTreeSet<String>,
+    new_hosts: &std::collections::BTreeSet<String>,
+) -> std::collections::BTreeSet<String> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut old_by_parent: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut new_by_parent: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+
+    for h in old_hosts {
+        if let Some((first, parent)) = split_host_parent(h) {
+            old_by_parent.entry(parent).or_default().insert(first);
+        }
+    }
+    for h in new_hosts {
+        if let Some((first, parent)) = split_host_parent(h) {
+            new_by_parent.entry(parent).or_default().insert(first);
+        }
+    }
+
+    let mut wildcard_parents = BTreeSet::new();
+    for (parent, new_labels) in &new_by_parent {
+        let Some(old_labels) = old_by_parent.get(parent) else {
+            continue;
+        };
+        if old_labels.len() < 3 || new_labels.len() < 3 || !old_labels.is_disjoint(new_labels) {
+            continue;
+        }
+        let old_rand = old_labels
+            .iter()
+            .filter(|l| is_random_subdomain_label(l))
+            .count();
+        let new_rand = new_labels
+            .iter()
+            .filter(|l| is_random_subdomain_label(l))
+            .count();
+        if old_rand.saturating_mul(5) >= old_labels.len().saturating_mul(4)
+            && new_rand.saturating_mul(5) >= new_labels.len().saturating_mul(4)
+        {
+            wildcard_parents.insert((*parent).to_string());
+        }
+    }
+    wildcard_parents
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DomainChangeCheck {
+    Unchanged,
+    Changed,
+    /// 泛解析父域与端口未变，需对每个泛解析父域多样本比对新旧前缀的解析 IP
+    /// （parent, old_fqdns, new_fqdns）：每侧取至多 [`WILDCARD_IP_SAMPLE_COUNT`] 个
+    /// 不同随机前缀样本。单样本比对会被 DNS 轮询抖动误伤（见下方异步比对处注释）。
+    NeedsWildcardIpCheck(Vec<(String, Vec<String>, Vec<String>)>),
+}
+
+/// 泛解析 IP 抽样比对的每侧样本数上限
+///
+/// 为什么不能只取一个样本：泛解析（如 `szf-node.552213.xyz` 下 318 个随机前缀）
+/// 通常共享同一组入口 IP，但单次 A 记录查询可能只返回轮询池中的部分地址；
+/// 恰好转进不同分片的两个样本会「完全无交集」，把正常轮换误判成「入口已切换」，
+/// 进而触发 318 节点全量延迟/解锁/吞吐三连测（2026-12-07 实录）。取 3 个样本
+/// 后只要任一对新旧样本存在共享 IP 即认定同一入口，抗抖动能力显著提升。
+const WILDCARD_IP_SAMPLE_COUNT: usize = 3;
+
+/// 同步比对订阅更新前后节点端点变化（支持识别泛解析随机前缀并输出待验 IP 样本）
+fn compare_node_domains_sync(
+    old_outbounds: Option<&[crate::core::parser::ParsedOutbound]>,
+    new_outbounds: &[crate::core::parser::ParsedOutbound],
+) -> DomainChangeCheck {
+    let new_endpoints = extract_node_endpoints(new_outbounds);
+    if new_endpoints.is_empty() {
+        return DomainChangeCheck::Unchanged;
+    }
+    let Some(old) = old_outbounds else {
+        return DomainChangeCheck::Changed;
+    };
+    let old_endpoints = extract_node_endpoints(old);
+    if old_endpoints == new_endpoints {
+        return DomainChangeCheck::Unchanged;
+    }
+
+    let old_hosts: std::collections::BTreeSet<String> =
+        old_endpoints.iter().map(|(h, _)| h.clone()).collect();
+    let new_hosts: std::collections::BTreeSet<String> =
+        new_endpoints.iter().map(|(h, _)| h.clone()).collect();
+    let wildcard_parents = detect_wildcard_random_parents(&old_hosts, &new_hosts);
+    if wildcard_parents.is_empty() {
+        return DomainChangeCheck::Changed;
+    }
+
+    let normalize = |endpoints: &std::collections::BTreeSet<(String, Option<u16>)>| {
+        endpoints
+            .iter()
+            .map(|(h, port)| {
+                if let Some((_, parent)) = split_host_parent(h) {
+                    if wildcard_parents.contains(parent) {
+                        return (format!("*.{}", parent), *port);
+                    }
+                }
+                (h.clone(), *port)
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+
+    if normalize(&old_endpoints) != normalize(&new_endpoints) {
+        return DomainChangeCheck::Changed;
+    }
+
+    let mut samples = Vec::with_capacity(wildcard_parents.len());
+    for parent in wildcard_parents {
+        // 确定性取前 K 个（BTreeSet 字典序）：同一次更新多次运行取到同一批样本，
+        // 避免随机抽样导致日志不可复现
+        let old_samples: Vec<String> = old_hosts
+            .iter()
+            .filter(|h| split_host_parent(h).is_some_and(|(_, p)| p == parent))
+            .take(WILDCARD_IP_SAMPLE_COUNT)
+            .cloned()
+            .collect();
+        let new_samples: Vec<String> = new_hosts
+            .iter()
+            .filter(|h| split_host_parent(h).is_some_and(|(_, p)| p == parent))
+            .take(WILDCARD_IP_SAMPLE_COUNT)
+            .cloned()
+            .collect();
+        if !old_samples.is_empty() && !new_samples.is_empty() {
+            samples.push((parent, old_samples, new_samples));
+        }
+    }
+    if samples.is_empty() {
+        DomainChangeCheck::Unchanged
+    } else {
+        DomainChangeCheck::NeedsWildcardIpCheck(samples)
+    }
+}
+
+/// 异步解析单个域名对应的全部 IP 地址集合（带超时控制）
+async fn resolve_domain_ips(domain: &str) -> std::collections::BTreeSet<std::net::IpAddr> {
+    let mut ips = std::collections::BTreeSet::new();
+    if let Ok(Ok(addrs)) = tokio::time::timeout(
+        tokio::time::Duration::from_secs(DNS_LOOKUP_TIMEOUT_SECS),
+        tokio::net::lookup_host((domain, 443)),
+    )
+    .await
+    {
+        for addr in addrs {
+            ips.insert(addr.ip());
+        }
+    }
+    ips
+}
+
+/// 并发解析多个域名的 IP 集合（保持输入顺序；panic 的解析任务回退空集合）
+async fn resolve_many_domain_ips(
+    domains: &[String],
+) -> Vec<std::collections::BTreeSet<std::net::IpAddr>> {
+    let mut join_set = tokio::task::JoinSet::new();
+    for d in domains {
+        let d = d.clone();
+        join_set.spawn(async move { resolve_domain_ips(&d).await });
+    }
+    let mut out = Vec::with_capacity(domains.len());
+    while let Some(joined) = join_set.join_next().await {
+        out.push(joined.unwrap_or_default());
+    }
+    out
+}
+
+/// 判断订阅更新前后有效节点的服务器域名/地址集合是否发生变化（纯字符串与泛解析同步判定）
 pub fn has_node_domains_changed(
     old_outbounds: Option<&[crate::core::parser::ParsedOutbound]>,
     new_outbounds: &[crate::core::parser::ParsedOutbound],
 ) -> bool {
-    let new_servers = extract_node_server_set(new_outbounds);
-    if new_servers.is_empty() {
-        return false;
+    matches!(
+        compare_node_domains_sync(old_outbounds, new_outbounds),
+        DomainChangeCheck::Changed
+    )
+}
+
+/// 判断订阅更新前后节点域名或泛解析入口 IP 是否发生实质变化
+pub async fn has_node_domains_or_ips_changed(
+    old_outbounds: Option<&[crate::core::parser::ParsedOutbound]>,
+    new_outbounds: &[crate::core::parser::ParsedOutbound],
+) -> bool {
+    match compare_node_domains_sync(old_outbounds, new_outbounds) {
+        DomainChangeCheck::Unchanged => false,
+        DomainChangeCheck::Changed => true,
+        DomainChangeCheck::NeedsWildcardIpCheck(samples) => {
+            for (parent, old_fqdns, new_fqdns) in samples {
+                let (old_sets, new_sets) = tokio::join!(
+                    resolve_many_domain_ips(&old_fqdns),
+                    resolve_many_domain_ips(&new_fqdns),
+                );
+                // 任一侧全部样本都解析失败：没有可比对的证据，保守按未变更处理
+                // （与旧版「空集合不判变」语义一致，宁可漏判也不错判）
+                if old_sets.iter().all(std::collections::BTreeSet::is_empty)
+                    || new_sets.iter().all(std::collections::BTreeSet::is_empty)
+                {
+                    log::warn!(
+                        "[subscription] 泛解析父域 {} 样本解析全部失败（old={:?} new={:?}），跳过本轮 IP 比对",
+                        parent, old_fqdns, new_fqdns
+                    );
+                    continue;
+                }
+                // 抗抖动核心：多样本中只要任一新旧样本对存在共享 IP，
+                // 即认定入口未切换；全部非空样本对都无交集才判变更
+                let shared = old_sets.iter().any(|o| {
+                    !o.is_empty()
+                        && new_sets
+                            .iter()
+                            .any(|n| !n.is_empty() && !o.is_disjoint(n))
+                });
+                if !shared {
+                    let old_summary = old_sets
+                        .iter()
+                        .map(|s| format!("[{}", s.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")) + "]")
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let new_summary = new_sets
+                        .iter()
+                        .map(|s| format!("[{}", s.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")) + "]")
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    log::info!(
+                        "[subscription] 泛解析父域 {} 多样本入口 IP 均无交集（{}: {} -> {}: {}），判定为节点已变更",
+                        parent,
+                        old_fqdns.join(","),
+                        old_summary,
+                        new_fqdns.join(","),
+                        new_summary
+                    );
+                    return true;
+                }
+            }
+            false
+        }
     }
-    let Some(old) = old_outbounds else {
-        return true;
-    };
-    extract_node_server_set(old) != new_servers
 }
 
 /// 订阅更新后置自动检测代数哨兵（新批次自动替代未开始的旧阶段，避免并发争抢）
@@ -2413,8 +2737,11 @@ async fn check_dns_fail_and_auto_refresh(
     app_handle: &AppHandle,
     subs: &[Subscription],
     now_ms: i64,
-    dns_fail_cooldown: &mut std::collections::HashMap<String, i64>,
 ) {
+    if is_any_batch_test_running(app_handle) {
+        log::debug!("[auto_updater] 批量检测任务正在运行，跳过本轮域名失效巡检");
+        return;
+    }
     if !subs.iter().any(|s| {
         s.is_active
             && s.auto_update_on_dns_fail
@@ -2438,7 +2765,7 @@ async fn check_dns_fail_and_auto_refresh(
         {
             continue;
         }
-        if dns_fail_cooldown.get(&sub.id).is_some_and(|&until| now_ms < until) {
+        if is_in_cooldown(&DNS_FAIL_COOLDOWN, &sub.id, now_ms) {
             continue;
         }
         let Some(raw) = load_raw_subscription(&sub.id) else {
@@ -2496,7 +2823,7 @@ async fn check_dns_fail_and_auto_refresh(
             failed,
             domains.len()
         );
-        dns_fail_cooldown.insert(sub.id.clone(), now_ms + DNS_FAIL_REFRESH_COOLDOWN_MS);
+        set_cooldown(&DNS_FAIL_COOLDOWN, &sub.id, now_ms + DNS_FAIL_REFRESH_COOLDOWN_MS);
         match subscription_refresh(app_handle.clone(), sub.id.clone(), sidecar_mgr.clone()).await {
             Ok(resp) if resp.success => {
                 log::info!("[auto_updater] 订阅 {} 因域名解析失败自动刷新成功", sub.name);
@@ -2533,8 +2860,6 @@ pub fn start_auto_update_scheduler(app_handle: AppHandle) {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let mut retry_backoff: std::collections::HashMap<String, (u32, i64)> =
-            std::collections::HashMap::new();
-        let mut dns_fail_cooldown: std::collections::HashMap<String, i64> =
             std::collections::HashMap::new();
         let mut last_alert_check_ms = chrono::Utc::now().timestamp_millis();
         let mut last_dns_check_ms = last_alert_check_ms;
@@ -2600,7 +2925,7 @@ pub fn start_auto_update_scheduler(app_handle: AppHandle) {
 
             if now_ms - last_dns_check_ms >= DNS_FAIL_CHECK_INTERVAL_MS {
                 last_dns_check_ms = now_ms;
-                check_dns_fail_and_auto_refresh(&app_handle, &subs, now_ms, &mut dns_fail_cooldown).await;
+                check_dns_fail_and_auto_refresh(&app_handle, &subs, now_ms).await;
             }
 
             if now_ms - last_alert_check_ms >= SUBSCRIPTION_ALERT_INTERVAL_MS {
@@ -2895,5 +3220,72 @@ mod tests {
         // 新订阅不含任何有效代理节点 -> false
         let only_ads = vec![make("剩余流量 100GB", "vless", Some("ad.example.com"))];
         assert!(!has_node_domains_changed(Some(&old_nodes), &only_ads));
+    }
+
+    #[test]
+    fn test_wildcard_random_prefix_detection_and_cooldown() {
+        let make = |tag: &str, server: &str, port: u16| crate::core::parser::ParsedOutbound {
+            tag: tag.to_string(),
+            r#type: "vless".to_string(),
+            server: Some(server.to_string()),
+            server_port: Some(port),
+            raw_json: serde_json::json!({}),
+        };
+
+        let old_wildcard = vec![
+            make("HK-01", "3k7wh772e.szf-node.552213.xyz", 1104),
+            make("HK-02", "bjkana21e.szf-node.552213.xyz", 1104),
+            make("HK-03", "l0wc1c0pe.szf-node.552213.xyz", 1105),
+        ];
+        // 泛解析随机前缀全部轮换，但父域与端口未变 -> NeedsWildcardIpCheck
+        let rotated_wildcard = vec![
+            make("HK-01", "3ebh6bwue.szf-node.552213.xyz", 1104),
+            make("HK-02", "8er2n9ome.szf-node.552213.xyz", 1104),
+            make("HK-03", "9aa1bc2de.szf-node.552213.xyz", 1105),
+        ];
+assert!(matches!(
+    compare_node_domains_sync(Some(&old_wildcard), &rotated_wildcard),
+    DomainChangeCheck::NeedsWildcardIpCheck(ref s)
+        if s.len() == 1
+            && s[0].0 == "szf-node.552213.xyz"
+            && s[0].1.len() == 3
+            && s[0].2.len() == 3
+            && s[0].1.iter().all(|h| old_wildcard.iter().any(|n| n.server.as_deref() == Some(h.as_str())))
+            && s[0].2.iter().all(|h| rotated_wildcard.iter().any(|n| n.server.as_deref() == Some(h.as_str())))
+));
+
+        // 泛解析父域未变但端口变化 -> Changed
+        let port_changed = vec![
+            make("HK-01", "3ebh6bwue.szf-node.552213.xyz", 2104),
+            make("HK-02", "8er2n9ome.szf-node.552213.xyz", 1104),
+            make("HK-03", "9aa1bc2de.szf-node.552213.xyz", 1105),
+        ];
+        assert_eq!(
+            compare_node_domains_sync(Some(&old_wildcard), &port_changed),
+            DomainChangeCheck::Changed
+        );
+
+        // 常规命名子域（非随机高熵串）更换 -> Changed，不误归并
+        let old_named = vec![
+            make("HK-01", "hk1.airport.com", 443),
+            make("JP-01", "jp1.airport.com", 443),
+            make("SG-01", "sg1.airport.com", 443),
+        ];
+        let new_named = vec![
+            make("HK-01", "hk2.airport.com", 443),
+            make("JP-01", "jp2.airport.com", 443),
+            make("SG-01", "sg2.airport.com", 443),
+        ];
+        assert_eq!(
+            compare_node_domains_sync(Some(&old_named), &new_named),
+            DomainChangeCheck::Changed
+        );
+
+        // 冷却窗口逻辑验证
+        let map = std::sync::OnceLock::new();
+        assert!(!is_in_cooldown(&map, "sub-a", 1_000));
+        set_cooldown(&map, "sub-a", 10_000);
+        assert!(is_in_cooldown(&map, "sub-a", 5_000));
+        assert!(!is_in_cooldown(&map, "sub-a", 10_000));
     }
 }
