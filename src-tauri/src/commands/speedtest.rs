@@ -16,6 +16,25 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 /// 批量延迟测试取消标志
 static LATENCY_CANCELLED: AtomicBool = AtomicBool::new(false);
+/// 批量延迟测试单飞互斥锁（防止多轮 318 节点批量测试并发重叠轰炸）
+static LATENCY_BATCH_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+/// 当前是否有批量延迟测试正在执行
+static LATENCY_BATCH_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// 查询当前是否有批量延迟测试正在运行
+pub(crate) fn is_latency_batch_running() -> bool {
+    LATENCY_BATCH_RUNNING.load(Ordering::Relaxed)
+}
+
+/// 作用域结束时自动复位原子布尔标志（防提前返回或 panic 泄漏运行态）
+struct AtomicFlagResetGuard(&'static AtomicBool);
+
+impl Drop for AtomicFlagResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
 
 /// 批量延迟测试实时进度事件负载
 #[derive(Clone, serde::Serialize)]
@@ -185,6 +204,29 @@ pub(crate) async fn run_latency_batch_internal(
             400,
         ));
     }
+
+    // 多节点批量延迟测试采用单飞互斥：若上一轮仍在运行，先通知其尽快取消并等待其释放锁，
+    // 防止多轮全量测试并发重叠打爆节点；单点测试不抢批锁。
+    let is_multi_batch = node_tags.len() > 1;
+    let _batch_lock = if is_multi_batch {
+        if LATENCY_BATCH_RUNNING.load(Ordering::Relaxed) {
+            LATENCY_CANCELLED.store(true, Ordering::Relaxed);
+        }
+        Some(
+            LATENCY_BATCH_LOCK
+                .get_or_init(|| tokio::sync::Mutex::new(()))
+                .lock()
+                .await,
+        )
+    } else {
+        None
+    };
+    let _running_guard = if is_multi_batch {
+        LATENCY_BATCH_RUNNING.store(true, Ordering::Relaxed);
+        Some(AtomicFlagResetGuard(&LATENCY_BATCH_RUNNING))
+    } else {
+        None
+    };
 
     // 重置取消标志
     LATENCY_CANCELLED.store(false, Ordering::Relaxed);

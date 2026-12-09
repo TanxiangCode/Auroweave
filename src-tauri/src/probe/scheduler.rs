@@ -456,6 +456,8 @@ pub struct ProbeScheduler {
     loop_gen: Arc<AtomicU64>,
     /// 保护 (loop_started, stopped, loop_gen) 状态跃迁的短互斥锁（内部绝不跨 await）
     loop_state_lock: Arc<std::sync::Mutex<()>>,
+    /// 串行化探测面内核启停与节点快照更新，防止 refresh 与并发 ensure_plane 竞态连环重启
+    plane_lifecycle_lock: tokio::sync::Mutex<()>,
     /// 后台延迟同步监听器（推送变化给前端镜像）
     latency_sync_listener: std::sync::Mutex<Option<super::LatencySyncListener>>,
 }
@@ -476,6 +478,7 @@ impl ProbeScheduler {
             stopped: Arc::new(AtomicBool::new(false)),
             loop_gen: Arc::new(AtomicU64::new(0)),
             loop_state_lock: Arc::new(std::sync::Mutex::new(())),
+            plane_lifecycle_lock: tokio::sync::Mutex::new(()),
             latency_sync_listener: std::sync::Mutex::new(None),
         }
     }
@@ -619,6 +622,7 @@ impl ProbeScheduler {
         nodes: Vec<ParsedOutbound>,
         restore_history: bool,
     ) -> Result<(), crate::error::AppError> {
+        let _lifecycle = self.plane_lifecycle_lock.lock().await;
         if nodes.len() > PROBE_PLANE_MAX_NODES {
             return Err(crate::error::AppError::Validation(format!(
                 "节点数 {} 超出探测面端口段容量 {}，请检查订阅",
@@ -763,6 +767,7 @@ impl ProbeScheduler {
     ///
     /// 失败冷却：见 `HealGate`。
     pub async fn ensure_plane(&self) -> Result<u16, crate::error::AppError> {
+        let _lifecycle = self.plane_lifecycle_lock.lock().await;
         let Some(nodes) = self.last_nodes.read().await.clone() else {
             return Err(crate::error::AppError::Validation(
                 "探测面尚未就绪（无订阅节点快照）".to_string(),
@@ -1057,6 +1062,7 @@ impl ProbeScheduler {
 
     /// 停止调度并回收常驻内核（可被后续 `ensure_loop()` 安全唤醒重建）
     pub async fn shutdown(&self) {
+        let _lifecycle = self.plane_lifecycle_lock.lock().await;
         {
             let _guard = self.loop_state_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.stopped.store(true, Ordering::SeqCst);

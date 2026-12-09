@@ -49,13 +49,20 @@ pub struct UnlockBatchProgress {
 
 pub struct UnlockCheckScheduler {
     cancel_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+    running: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl UnlockCheckScheduler {
     pub fn new() -> Self {
         Self {
             cancel_tx: Arc::new(Mutex::new(None)),
+            running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// 当前是否有批量解锁检测正在运行
+    pub fn is_running(&self) -> bool {
+        self.running.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// 批量解锁检测入口：优先 test-core 零打扰路径，失败降级 selector 轮换
@@ -136,7 +143,16 @@ impl UnlockCheckScheduler {
         };
         drop(scheduler);
 
+        let running_flag = self.running.clone();
+        running_flag.store(true, std::sync::atomic::Ordering::Relaxed);
         tokio::spawn(async move {
+            struct ResetOnDrop(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for ResetOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            let _running_guard = ResetOnDrop(running_flag);
             let mut persist_batch: Vec<UnlockCheckResult> = Vec::with_capacity(total);
             let mut done_index: usize = 0;
             let mut cancelled = false;

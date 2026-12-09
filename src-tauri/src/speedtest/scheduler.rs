@@ -27,6 +27,7 @@ const THROUGHPUT_INTER_CHUNK_COOLDOWN_MS: u64 = 150;
 pub struct SpeedTestScheduler {
     cancel_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
     results_cache: Arc<Mutex<HashMap<String, ThroughputResult>>>,
+    running: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SpeedTestScheduler {
@@ -34,7 +35,13 @@ impl SpeedTestScheduler {
         Self {
             cancel_tx: Arc::new(Mutex::new(None)),
             results_cache: Arc::new(Mutex::new(HashMap::new())),
+            running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// 当前是否有批量吞吐测速正在运行
+    pub fn is_running(&self) -> bool {
+        self.running.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// 批量测速入口：重平面零打扰路径，失败降级 selector 轮换
@@ -71,7 +78,16 @@ impl SpeedTestScheduler {
             .inner()
             .clone();
 
+        let running_flag = self.running.clone();
+        running_flag.store(true, std::sync::atomic::Ordering::Relaxed);
         tokio::spawn(async move {
+            struct ResetOnDrop(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for ResetOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            let _running_guard = ResetOnDrop(running_flag);
             let total = node_tags.len();
             let mut cancelled = false;
             let mut done_index: usize = 0;
