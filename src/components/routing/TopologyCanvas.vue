@@ -1,5 +1,5 @@
 <template>
-  <div class="topology-canvas-container" ref="canvasContainerRef">
+  <div class="topology-canvas-container">
     <!-- 顶部悬浮控制栏 -->
     <div class="canvas-floating-toolbar glass-effect">
       <div class="toolbar-left">
@@ -275,15 +275,9 @@
 
 <script setup lang="ts">
 import BaseIcon from "@/components/common/BaseIcon.vue";
-import { ref, computed, onMounted, onActivated, useTemplateRef } from "vue";
+import { ref, computed, onMounted, onActivated } from "vue";
 import { getAppRules, getCustomRules } from "@/api/ipc/routing";
 import { getProxyGroups } from "@/api/ipc/proxy";
-
-// Volar 3（vue-tsc 3.x）不再把模板字符串 ref 计入脚本变量的使用统计，
-// 统一改用 Vue 3.5+ 官方推荐的 useTemplateRef。
-// 该 ref 仅作模板 DOM 锚点（ref="canvasContainerRef"），脚本侧不消费，显式消费一行通过 noUnusedLocals
-const canvasContainerRef = useTemplateRef<HTMLDivElement>("canvasContainerRef");
-void canvasContainerRef;
 
 const appRulesCount = ref(0);
 const customRulesCount = ref(0);

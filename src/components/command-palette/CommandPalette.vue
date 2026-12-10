@@ -21,7 +21,7 @@
           </div>
 
           <!-- 搜索结果列表 -->
-          <div class="result-list" ref="listRef">
+          <div class="result-list">
             <div v-if="filteredCommands.length === 0" class="empty-state">
               无匹配操作或节点
             </div>
@@ -56,7 +56,7 @@
 
 <script setup lang="ts">
 import BaseIcon from "@/components/common/BaseIcon.vue";
-import { ref, computed, watch, nextTick, onMounted, onUnmounted, useTemplateRef } from "vue";
+import { ref, computed, watch, nextTick, onMounted, onUnmounted } from "vue";
 import { useProxyStore } from "@/stores/proxy.store";
 import { useToast } from "@/composables/useToast";
 import { useRouter } from "vue-router";
@@ -75,12 +75,6 @@ const visible = ref(false);
 const query = ref("");
 const activeIndex = ref(0);
 const inputRef = ref<HTMLInputElement | null>(null);
-// Volar 3（vue-tsc 3.x）不再把模板字符串 ref 计入脚本变量的使用统计，
-// 统一改用 Vue 3.5+ 官方推荐的 useTemplateRef，类型与运行时绑定都更准确。
-// 该 ref 仅作模板 DOM 锚点（ref="listRef"），脚本侧不消费，
-// 而 Volar 3 的 noUnusedLocals 判定不再豁免"仅模板引用"，故显式消费一行
-const listRef = useTemplateRef<HTMLDivElement>("listRef");
-void listRef;
 
 const proxyStore = useProxyStore();
 const toast = useToast();
