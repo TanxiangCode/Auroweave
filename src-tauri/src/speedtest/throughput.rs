@@ -58,9 +58,13 @@ fn download_candidates(test_url: &str) -> Vec<String> {
     urls
 }
 
-/// 测速源短期熔断阈值：连续失败 3 次即冷却 120 秒，避免后续节点重复撞墙拖慢批量
-const SOURCE_FAIL_THRESHOLD: u32 = 3;
-const SOURCE_COOLDOWN_SECS: u64 = 120;
+/// 测速源短期熔断阈值：连续失败达阈值即冷却，避免后续节点重复撞墙拖慢批量。
+///
+/// 取 6 而非更小值：批量并发下首包超时是链路级现象，4 节点一波齐射就能把
+/// 某源记满 3 次并冷却整批剩余节点（120s 放大成大面积失败）；真被封的源
+/// 连续多次一样会熔断，只是稍慢几拍。
+const SOURCE_FAIL_THRESHOLD: u32 = 6;
+const SOURCE_COOLDOWN_SECS: u64 = 90;
 
 static SOURCE_CIRCUIT: OnceLock<std::sync::Mutex<HashMap<String, (u32, Option<Instant>)>>> =
     OnceLock::new();
@@ -106,6 +110,17 @@ fn endpoint_label(url: &str) -> String {
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
         .unwrap_or_else(|| "custom".to_string())
+}
+
+/// 节点 tag → 测速源起点下标（稳定散列：同 tag 恒定、不同 tag 大概率分散）
+fn source_start_index(tag: &str, len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    tag.hash(&mut hasher);
+    (hasher.finish() as usize) % len
 }
 
 /// 测速客户端统一浏览器 User-Agent，避免无 UA 访问被 Cloudflare WAF / 边缘 CDN 拦截 403
@@ -216,6 +231,7 @@ pub async fn run_single_throughput_test_with_url(
         parallel_updown,
         download_cap_mb,
         true,
+        DEFAULT_DOWNLOAD_STREAMS,
     )
     .await
 }
@@ -229,20 +245,19 @@ pub async fn run_single_throughput_test_with_options(
     parallel_updown: bool,
     download_cap_mb: u64,
     include_upload: bool,
+    // 本节点的并发下载流数：单节点/串行路径传 DEFAULT_DOWNLOAD_STREAMS；
+    // 批量节点级并发 N 路时调用方按总预算压缩（N × 默认流数同时建连会打满
+    // 机场出口与测速源，实测并发 4 × 4 流时首包超时大面积归零）。
+    streams: usize,
 ) -> Result<ThroughputResult, AppError> {
     let test_urls = download_candidates(test_url);
+    let streams = streams.max(1);
 
-    // 随机起点轮换：批量下所有节点打散，避免全部集中轰同一个源（触发源端限流与偏差）。
-    // 将预检备用源与后续下载首试源对齐，确保预检探通后直接从该源启动测速。
-    let start_index = if test_urls.len() > 1 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos() as usize)
-            .unwrap_or(0)
-            % test_urls.len()
-    } else {
-        0
-    };
+    // 起点按节点 tag 稳定散列：批内各节点大概率落在不同源上，避免时间随机在
+    // 并发齐射时高概率撞同一源（4 节点对 5 个源撞车概率约 81%，撞车的节点
+    // 各自 4 条下载流叠加即同源 8 路并发）；同节点跨批次命中同一源，也便于
+    // 纵向对比。预检备用源与后续下载首试源对齐，探通后直接从该源启动测速。
+    let start_index = source_start_index(node_tag, test_urls.len());
 
     // 双端点连通性预检：不通直接返回 0 结果（与真实 0 带宽同语义，日志区分），
     // 避免死节点把多个下载源的首包等待 + 上传尝试全部串行烧完
@@ -280,7 +295,7 @@ pub async fn run_single_throughput_test_with_options(
         // 下两路独立节点出站；主 mixed 端口下共享出口会互相挤占）
         let (dl, ul) = tokio::join!(
             async {
-                measure_download_with_fallback(&client, duration_secs, &test_urls, start_index, cap_bytes).await
+                measure_download_with_fallback(&client, duration_secs, &test_urls, start_index, cap_bytes, streams).await
             },
             async {
                 measure_upload(&client, duration_secs)
@@ -300,7 +315,7 @@ pub async fn run_single_throughput_test_with_options(
 
     // 1. 下载测速（去慢启动时间片稳态估算）
     let download_bps =
-        measure_download_with_fallback(&client, duration_secs, &test_urls, start_index, cap_bytes).await;
+        measure_download_with_fallback(&client, duration_secs, &test_urls, start_index, cap_bytes, streams).await;
 
     // 2. 上传测速（仅开启 include_upload 时执行）
     let upload_bps = if include_upload {
@@ -382,6 +397,7 @@ async fn measure_download_with_fallback(
     test_urls: &[String],
     start_index: usize,
     cap_bytes: Option<u64>,
+    streams: usize,
 ) -> u64 {
     let ordered: Vec<&String> = (0..test_urls.len())
         .map(|k| &test_urls[(start_index + k) % test_urls.len()])
@@ -395,7 +411,7 @@ async fn measure_download_with_fallback(
     let candidates = if active.is_empty() { ordered } else { active };
 
     for (k, url) in candidates.into_iter().enumerate() {
-        match measure_download(client, duration_secs, url, cap_bytes).await {
+        match measure_download(client, duration_secs, url, cap_bytes, streams).await {
             Ok(bps) if bps > 0 => {
                 record_source_success(url);
                 if k > 0 {
@@ -427,14 +443,19 @@ async fn measure_download_with_fallback(
     0
 }
 
-/// 并发下载流数量：4 条并发 HTTP 流，克服长 RTT 跨国代理下的单流 TCP/QUIC 拥塞窗口瓶颈
-const DOWNLOAD_STREAMS: usize = 4;
+/// 默认并发下载流数量（节点独占出口时）：4 条并发 HTTP 流，克服长 RTT 跨国
+/// 代理下的单流 TCP/QUIC 拥塞窗口瓶颈。
+///
+/// 批量节点级并发 N 路时调用方须按总预算压缩（见 speedtest/scheduler.rs）：
+/// N × 4 条流同时建连会把机场出口与测速源打满，表现为大面积首包超时归零。
+pub const DEFAULT_DOWNLOAD_STREAMS: usize = 4;
 
 async fn measure_download(
     client: &reqwest::Client,
     duration_secs: u64,
     test_url: &str,
     cap_bytes: Option<u64>,
+    streams: usize,
 ) -> Result<u64, AppError> {
     let wait = header_wait(duration_secs);
     let duration = Duration::from_secs(duration_secs);
@@ -448,7 +469,7 @@ async fn measure_download(
 
     let mut join_set = tokio::task::JoinSet::new();
 
-    for stream_idx in 0..DOWNLOAD_STREAMS {
+    for stream_idx in 0..streams {
         let client = client.clone();
         let test_url = test_url.to_string();
         let transfer_start = Arc::clone(&transfer_start);
@@ -881,8 +902,14 @@ mod tests {
             .unwrap();
 
         let started = Instant::now();
-        let err = measure_download(&client, 3, "https://example.com/10MB.bin", None)
-            .await
+        let err = measure_download(
+            &client,
+            3,
+            "https://example.com/10MB.bin",
+            None,
+            DEFAULT_DOWNLOAD_STREAMS,
+        )
+        .await
             .expect_err("黑洞出站不该测出带宽");
         let took = started.elapsed();
 

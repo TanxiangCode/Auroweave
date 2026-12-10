@@ -5,7 +5,9 @@ use crate::error::{ApiResponse, AppError};
 use crate::probe::scheduler::{ProbeOutcome, ProbePlane, ProbeScheduler};
 use crate::speedtest::plane::ThroughputPlane;
 use crate::speedtest::scheduler::SpeedTestScheduler;
-use crate::speedtest::throughput::run_single_throughput_test_with_options;
+use crate::speedtest::throughput::{
+    run_single_throughput_test_with_options, DEFAULT_DOWNLOAD_STREAMS,
+};
 use crate::speedtest::ThroughputResult;
 use log::info;
 use std::collections::HashMap;
@@ -204,6 +206,21 @@ pub(crate) async fn run_latency_batch_internal(
             400,
         ));
     }
+
+    // 按出口服务器轮转打散：机场同地区节点常连续排列且共用同一台中转，顺序
+    // 派发会让并发窗口（最高 16）内挤满同服务器节点，齐射 TLS/QUIC 握手触发
+    // 远端瞬时限流。订阅读取失败时安全退化为原序。
+    let node_tags = if node_tags.len() > 1 {
+        let server_map: HashMap<String, Option<String>> =
+            crate::commands::subscription::collect_active_outbounds()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|n| (n.tag, n.server))
+                .collect();
+        crate::core::diversify::diversify_tags_by_server(&node_tags, &server_map)
+    } else {
+        node_tags
+    };
 
     // 多节点批量延迟测试采用单飞互斥：若上一轮仍在运行，先通知其尽快取消并等待其释放锁，
     // 防止多轮全量测试并发重叠打爆节点；单点测试不抢批锁。
@@ -706,6 +723,7 @@ pub async fn speedtest_run_single(
                             parallel_updown,
                             download_cap_mb,
                             include_upload,
+                            DEFAULT_DOWNLOAD_STREAMS,
                         )
                         .await
                     }
@@ -777,6 +795,7 @@ pub async fn speedtest_run_single(
                 parallel_updown,
                 download_cap_mb,
                 include_upload,
+                DEFAULT_DOWNLOAD_STREAMS,
             )
         })
         .await;

@@ -10,7 +10,10 @@
 ///
 /// 串行语义：`ThroughputPlane::acquire()` 的时隙锁，**按并发块获取/释放**。
 /// 锁序固定为 rotation_lock → plane 时隙，两处降级路径同序，不构成环形等待。
-use super::{throughput::run_single_throughput_test_with_options, BatchProgress, ThroughputResult};
+use super::{
+    throughput::{run_single_throughput_test_with_options, DEFAULT_DOWNLOAD_STREAMS},
+    BatchProgress, ThroughputResult,
+};
 use crate::core::clash_api::ClashApiClient;
 
 use std::collections::HashMap;
@@ -23,6 +26,12 @@ use log::{info, warn};
 const THROUGHPUT_INTRA_CHUNK_STAGGER_MS: u64 = 200;
 /// 批量吞吐测速相邻节点/批次之间的冷却间隔（毫秒），便于连接排空并削平握手尖峰
 const THROUGHPUT_INTER_CHUNK_COOLDOWN_MS: u64 = 150;
+/// 队尾低并发补测：首轮 0 读数节点的复测并发
+const THROUGHPUT_RETRY_CONCURRENCY: usize = 2;
+/// 队尾补测单节点下载流数（低并发环境无需多流拉满，能救回瞬时失败即可）
+const THROUGHPUT_RETRY_STREAMS: usize = 2;
+/// 队尾补测节点间启动错峰（毫秒）
+const THROUGHPUT_RETRY_STAGGER_MS: u64 = 200;
 
 pub struct SpeedTestScheduler {
     cancel_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
@@ -67,6 +76,15 @@ impl SpeedTestScheduler {
         let port_base = settings.test_core_port_base;
         // 吞吐并发默认 1（串行）：并发抢带宽数值失真；上限 4 防误配拖垮全批
         let concurrency = (settings.speedtest_test_concurrency.max(1) as usize).min(4);
+        // 批量并发的总下载流预算：节点级并发 × 每节点流数不得超过 8 条左右，
+        // 否则同时建连挤爆机场出口与测速源（实测并发 4 × 4 流 = 16 路齐射时
+        // 首包超时大面积归零，串行则几乎全通）。用户设的节点并发不被静默降级，
+        // 改由每节点流数分摊总预算（2~4 流仍足以克服单流拥塞窗口爬坡）。
+        let batch_streams = if concurrency == 1 {
+            DEFAULT_DOWNLOAD_STREAMS
+        } else {
+            (8 / concurrency).clamp(2, DEFAULT_DOWNLOAD_STREAMS)
+        };
         // 是否包含上传测速（默认关，仅测下行）
         let include_upload = settings.speedtest_include_upload;
         // 上下行并行测速（O-6，默认关保精度）
@@ -96,6 +114,8 @@ impl SpeedTestScheduler {
             // 已从平面消失，也会被当成"已测"而跳过降级（用户看到的就是上批的旧数）。
             let mut batch_done: std::collections::HashSet<String> =
                 std::collections::HashSet::with_capacity(total);
+            // 首轮 0 读数节点（并发互抢失败候选），主路径结束后低并发复测一轮
+            let mut zero_reading_tags: Vec<String> = Vec::new();
 
             // ---- 主路径：重平面（N 入站/N 出站逐条钉死，按 tag 查端口）----
             //
@@ -118,6 +138,15 @@ impl SpeedTestScheduler {
                 // 批量下载打满宽带会挤占主实例探活通道，整个重平面批量期间持 Full 挂起，
                 // 避免健康守卫将主出口误判超时并连环故障转移（结束/取消退出作用域自动解除）。
                 let _suspend = crate::probe::full_suspend(&app).await;
+                // 按出口服务器轮转打散：订阅内同地区节点常连续排列且共用同一中转，
+                // 顺序切块会让一个并发块整块撞同一台机器（互抢带宽/远端限流，实测
+                // 并发 4 大面积失败而串行全通）。打散后任意并发窗口内同服务器最少化。
+                let server_map: HashMap<String, Option<String>> = valid_nodes
+                    .iter()
+                    .map(|n| (n.tag.clone(), n.server.clone()))
+                    .collect();
+                let node_tags =
+                    crate::core::diversify::diversify_tags_by_server(&node_tags, &server_map);
                 // 一次锁住 concurrency 个节点、测完即放手。整批握锁会把后来的
                 // 单点测速挡 20-40 分钟；逐节点握锁又会让用户显式设置的 2-4 路
                 // 并发被静默降级成串行。
@@ -169,6 +198,7 @@ impl SpeedTestScheduler {
                                             parallel_updown,
                                             download_cap_mb,
                                             include_upload,
+                                            batch_streams,
                                         )
                                         .await
                                     }
@@ -197,6 +227,11 @@ impl SpeedTestScheduler {
                                 NodeOutcome::Measured(res) => {
                                     done_index += 1;
                                     batch_done.insert(tag.clone());
+                                    if res.download_bps == 0 && res.upload_bps == 0 {
+                                        // 首轮 0 读数：并发互抢/瞬时抖动的高发区，
+                                        // 队尾统一低并发复测一轮（见下方补测）
+                                        zero_reading_tags.push(tag.clone());
+                                    }
                                     cache
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
@@ -210,13 +245,18 @@ impl SpeedTestScheduler {
                                             result: Some(res.clone()),
                                         },
                                     );
-                                    crate::probe::on_throughput_measured(
-                                        &app,
-                                        tag.clone(),
-                                        res.download_bps,
-                                        res.tested_at,
-                                    );
-                                    persist_one((tag, res));
+                                    // 0 值不写历史库、不推探测权重：0 bps 不是真实下行
+                                    // 速率，写库会污染吞吐曲线与「按速度」排序（与
+                                    // selector 路径、单点命令 record_valid_throughput 同口径）
+                                    if res.download_bps > 0 || res.upload_bps > 0 {
+                                        crate::probe::on_throughput_measured(
+                                            &app,
+                                            tag.clone(),
+                                            res.download_bps,
+                                            res.tested_at,
+                                        );
+                                        persist_one((tag.clone(), res.clone()));
+                                    }
                                     continue;
                                 }
                                 // 失败：缓存里仍以 0 值充当「测过但失败」标记（前端
@@ -248,6 +288,110 @@ impl SpeedTestScheduler {
                     // _slot 随本轮迭代结束 drop → 放行排队的单点测速
                     if cancelled {
                         break;
+                    }
+                }
+
+                // ---- 队尾低并发补测：首轮 0 读数节点以 2 并发复测一轮 ----
+                //
+                // 语义对齐批量延迟的队尾补测：0 读数里混着「并发互抢/瞬时抖动」
+                // 与「真死」两类，只有让它们到低并发环境重跑一次才能区分。补测
+                // 成功才覆盖缓存里的 0 值并补写历史库与探测权重；仍失败保留 0
+                // （前端「已测但失败」标记，不污染历史）。
+                if !zero_reading_tags.is_empty() && !cancelled {
+                    info!(
+                        "[speedtest] 首轮 {} 个节点 0 读数，启动低并发补测（并发 {}）",
+                        zero_reading_tags.len(),
+                        THROUGHPUT_RETRY_CONCURRENCY
+                    );
+                    let mut recovered = 0usize;
+                    for (retry_idx, retry_chunk) in zero_reading_tags
+                        .chunks(THROUGHPUT_RETRY_CONCURRENCY)
+                        .enumerate()
+                    {
+                        if rx.try_recv().is_ok() {
+                            break;
+                        }
+                        if retry_idx > 0 {
+                            tokio::select! {
+                                _ = rx.recv() => break,
+                                _ = tokio::time::sleep(std::time::Duration::from_millis(THROUGHPUT_INTER_CHUNK_COOLDOWN_MS)) => {}
+                            }
+                        }
+                        let _slot = plane.acquire().await;
+                        let mut retry_set = tokio::task::JoinSet::new();
+                        for (in_retry_idx, tag) in retry_chunk.iter().enumerate() {
+                            if in_retry_idx > 0 {
+                                tokio::select! {
+                                    _ = rx.recv() => break,
+                                    _ = tokio::time::sleep(std::time::Duration::from_millis(THROUGHPUT_RETRY_STAGGER_MS)) => {}
+                                }
+                            }
+                            let tag = tag.clone();
+                            let plane = plane.clone();
+                            let test_url = test_url.clone();
+                            retry_set.spawn(async move {
+                                let t2 = tag.clone();
+                                let u2 = test_url.clone();
+                                let r = plane
+                                    .measure_on_fresh_port(&tag, move |port| {
+                                        let t = t2.clone();
+                                        let u = u2.clone();
+                                        async move {
+                                            run_single_throughput_test_with_options(
+                                                &t,
+                                                3,
+                                                port,
+                                                &u,
+                                                parallel_updown,
+                                                download_cap_mb,
+                                                include_upload,
+                                                THROUGHPUT_RETRY_STREAMS,
+                                            )
+                                            .await
+                                        }
+                                    })
+                                    .await;
+                                (tag, r)
+                            });
+                        }
+                        while let Some(joined) = retry_set.join_next().await {
+                            if rx.try_recv().is_ok() {
+                                break;
+                            }
+                            if let Ok((tag, r)) = joined {
+                                let Some(Ok(res)) = r else { continue };
+                                if res.download_bps == 0 && res.upload_bps == 0 {
+                                    continue;
+                                }
+                                recovered += 1;
+                                cache
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(tag.clone(), res.clone());
+                                crate::probe::on_throughput_measured(
+                                    &app,
+                                    tag.clone(),
+                                    res.download_bps,
+                                    res.tested_at,
+                                );
+                                persist_one((tag.clone(), res.clone()));
+                                let _ = app.emit(
+                                    "speedtest-progress",
+                                    BatchProgress {
+                                        // 补测发生在 done_index 已达 total 之后：沿用
+                                        // total + 带节点的事件，靠 current_node 非空与
+                                        // 终止哨兵区分（与延迟批补测事件同构）
+                                        current_index: total,
+                                        total,
+                                        current_node: tag,
+                                        result: Some(res),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    if recovered > 0 {
+                        info!("[speedtest] 队尾低并发补测救回 {} 个节点", recovered);
                     }
                 }
             }
@@ -417,6 +561,7 @@ async fn run_selector_loop(
                 parallel_updown,
                 download_cap_mb,
                 include_upload,
+                DEFAULT_DOWNLOAD_STREAMS,
             )
             .await
                 .unwrap_or_else(|_| zero_result())
