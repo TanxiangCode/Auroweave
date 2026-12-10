@@ -1378,39 +1378,67 @@ fn tokenize_tag(s: &str) -> Vec<&str> {
         .collect()
 }
 
-/// 构造 canonical 直连 DoH DNS 服务器（节点域名解析主备共用）。
+/// 构造 canonical 直连 DNS 服务器（节点域名解析主备共用；承载按 scheme 缺省 https）。
 /// 空/非法输入回退默认 default_addr；若填写的是域名（如 dns.alidns.com），
 /// 依 docs/sing-box_docs/dns/server/https.zh.md 必须设置 domain_resolver
 /// 解析该域名——用 local 承担（不依赖代理，无回环）。不设 detour：
 /// 新版 https 服务器默认直连出站（防“用代理解析代理服务器地址”回环）。
 /// ConfigBuilder::build 与 rebuild_config_from_settings 共用（防两路径漂移）。
-fn canonical_direct_doh_server(tag: &str, addr: &str, default_addr: &str) -> Value {
+/// 拆分 DNS 服务器地址的 scheme 前缀。
+///
+/// 用户可在设置页写 `udp://119.29.29.29` / `https://dns.alidns.com` 显式指定承载；
+/// 不写前缀时沿用历史语义 https（存量配置零影响）。识别 sing-box dns server
+/// 支持的承载全集（udp/tcp/tls/https/quic/h3），未知前缀整体当 host（与旧行为
+/// 一致，非法值由内核拒载暴露，不会静默改变语义）。
+fn split_dns_scheme(addr: &str) -> (&str, &str) {
+    for ty in ["udp", "tcp", "tls", "https", "quic", "h3"] {
+        let prefix = format!("{}://", ty);
+        if let Some(rest) = addr.strip_prefix(&prefix) {
+            if !rest.is_empty() {
+                return (ty, rest);
+            }
+        }
+    }
+    ("https", addr)
+}
+/// 构造 canonical 直连 DNS 服务器（节点域名解析主备共用；承载按 scheme 缺省 https）。
+/// 空/非法输入回退默认 default_addr（可含 scheme）；若 host 是域名（如 dns.alidns.com），
+/// 依 docs/sing-box_docs/dns/server/https.zh.md 必须设置 domain_resolver
+/// 解析该域名——用 local 承担（不依赖代理，无回环）。不设 detour：
+/// 新版 https 服务器默认直连出站（防用代理解析代理服务器地址回环）。
+/// ConfigBuilder::build 与 rebuild_config_from_settings 共用（防两路径漂移）。
+fn canonical_direct_dns_server(tag: &str, addr: &str, default_addr: &str) -> Value {
     let trimmed = addr.trim();
-    let addr = if trimmed.is_empty() {
+    let raw = if trimmed.is_empty() {
         default_addr
     } else {
         trimmed
     };
+    let (scheme, host) = split_dns_scheme(raw);
     let mut obj = json!({
         "tag": tag,
-        "type": "https",
-        "server": addr
+        "type": scheme,
+        "server": host
     });
-    if addr.parse::<std::net::IpAddr>().is_err() {
+    if host.parse::<std::net::IpAddr>().is_err() {
         obj["domain_resolver"] = json!("local");
     }
     obj
 }
 
-/// 节点域名解析主解析器（默认 223.5.5.5 alidns）
+/// 节点域名解析主解析器（默认 223.5.5.5 alidns，https）
 pub fn canonical_bootstrap_server(addr: &str) -> Value {
-    canonical_direct_doh_server("bootstrap", addr, "223.5.5.5")
+    canonical_direct_dns_server("bootstrap", addr, "223.5.5.5")
 }
 
-/// 节点域名解析备用解析器（默认 1.12.12.12 dnspod；须与主解析器异构运营商，
-/// 否则主备共享同一套递归缓存，负缓存毒化时对冲失效）
+/// 节点域名解析备用解析器。
+///
+/// 默认 udp://114.114.114.114：与主用 223.5.5.5(https) 同时异构厂商与承载通道。
+/// 2026-12-10 实录：223/1.12 两台 DoH 对同一机场域名返回完全相同的应答组（后端同源），
+/// 且 DoH 冷启动存在 TTL=1s 竞速窗口，期间可能给出负答（日志中 NXDOMAIN，而同 IP 的
+/// UDP 入口正常）。备用腿走裸 UDP + 独立厂商后，「主用 DoH 抽风」不再直接打穿到 local。
 pub fn canonical_bootstrap_backup_server(addr: &str) -> Value {
-    canonical_direct_doh_server("bootstrap-backup", addr, "1.12.12.12")
+    canonical_direct_dns_server("bootstrap-backup", addr, "udp://114.114.114.114")
 }
 
 /// 生成 local DNS server 配置。
@@ -2418,18 +2446,18 @@ mod tests {
             "bootstrap 不得 detour 经代理（用代理解析代理地址会回环）"
         );
 
-        // 备用解析器：bootstrap-backup（默认 dnspod 1.12.12.12，异构运营商独立缓存对冲）
+        // 备用解析器：bootstrap-backup（默认 udp://114.114.114.114，厂商+通道双异构对冲负缓存与 DoH 冷启动负答）
         let backup_srv = servers
             .iter()
             .find(|s| s.get("tag").and_then(|t| t.as_str()) == Some("bootstrap-backup"))
             .expect("应该包含 bootstrap-backup dns");
         assert_eq!(
             backup_srv.get("type").and_then(|t| t.as_str()),
-            Some("https")
+            Some("udp")
         );
         assert_eq!(
             backup_srv.get("server").and_then(|s| s.as_str()),
-            Some("1.12.12.12")
+            Some("114.114.114.114")
         );
         assert!(
             backup_srv.get("detour").is_none(),

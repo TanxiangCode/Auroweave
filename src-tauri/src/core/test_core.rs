@@ -1080,12 +1080,14 @@ mod tests {
         // direct 兜底仍走系统 local（与主实例 direct 出站同语义）
         assert_eq!(outbounds[2]["domain_resolver"], json!("local"));
 
-        // dns 服务器身份与主实例一致（默认 223.5.5.5 / 1.12.12.12）
+        // dns 服务器身份与主实例一致（默认 223.5.5.5 https / udp://114.114.114.114 厂商+通道双异构）
         let servers = cfg["dns"]["servers"].as_array().unwrap();
         assert_eq!(servers[0]["tag"], json!("bootstrap"));
         assert_eq!(servers[0]["server"], json!("223.5.5.5"));
+        assert_eq!(servers[0]["type"], json!("https"));
         assert_eq!(servers[1]["tag"], json!("bootstrap-backup"));
-        assert_eq!(servers[1]["server"], json!("1.12.12.12"));
+        assert_eq!(servers[1]["server"], json!("114.114.114.114"));
+        assert_eq!(servers[1]["type"], json!("udp"));
         assert_eq!(servers[2]["tag"], json!("local"));
 
         // 节点域名主备对冲链必须存在且带 local 逃生门
@@ -1132,6 +1134,23 @@ mod tests {
         assert_eq!(servers[1]["server"], json!("doh.pub"));
     }
 
+    #[test]
+    fn test_config_dns_scheme_prefix_maps_type() {
+        // 2026-12-10：设置页支持 udp:// / https:// 前缀显式指定承载；缺省仍 https（兼容存量）
+        let nodes = vec![mock_node("n1", "srv.example.com")];
+        let cfg = build_test_config(&nodes, 40041, "udp://119.29.29.29", "").unwrap();
+        let servers = cfg["dns"]["servers"].as_array().unwrap();
+        assert_eq!(servers[0]["type"], json!("udp"));
+        assert_eq!(servers[0]["server"], json!("119.29.29.29"));
+        // 空输入回退新默认：backup = udp://114.114.114.114
+        assert_eq!(servers[1]["type"], json!("udp"));
+        assert_eq!(servers[1]["server"], json!("114.114.114.114"));
+        // 显式 https 前缀同样可用
+        let cfg = build_test_config(&nodes, 40042, "", "https://doh.pub").unwrap();
+        let servers = cfg["dns"]["servers"].as_array().unwrap();
+        assert_eq!(servers[1]["type"], json!("https"));
+        assert_eq!(servers[1]["server"], json!("doh.pub"));
+    }
     #[test]
     fn test_config_preserves_explicit_domain_resolver() {
         // 订阅侧 raw_json 显式带了 domain_resolver 时尊重订阅，不被覆盖

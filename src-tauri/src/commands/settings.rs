@@ -93,7 +93,7 @@ fn default_dns_bootstrap_doh() -> String {
     "223.5.5.5".to_string()
 }
 fn default_dns_bootstrap_backup_doh() -> String {
-    "1.12.12.12".to_string()
+    "udp://114.114.114.114".to_string()
 }
 fn default_dns_timeout_secs() -> u64 {
     5
@@ -159,6 +159,17 @@ fn apply_settings_migrations(settings: &mut AppSettings) {
             settings.auto_update_on_dns_fail = false;
         }
         settings.migrated_dns_fail_sub_v1 = true;
+    }
+
+    if !settings.migrated_dns_backup_udp_v1 {
+        // 旧默认 backup 1.12.12.12(https) 与主用 223.5.5.5 后端同源、DoH 通道存在冷启动
+        // 竞速负答窗口（2026-12-10 实录），值仍等于旧默认（用户未自定义）时升级为
+        // UDP 承载的 114DNS，与主用形成厂商+通道双异构
+        if settings.dns_bootstrap_backup_doh.trim() == "1.12.12.12" {
+            settings.dns_bootstrap_backup_doh = "udp://114.114.114.114".to_string();
+            log::info!("[settings] 节点域名备用 DNS 升级为 udp://114.114.114.114（厂商+通道双异构）");
+        }
+        settings.migrated_dns_backup_udp_v1 = true;
     }
 
     let legacy_primary = "https://speed.cloudflare.com/__down?bytes=25000000";
@@ -249,9 +260,10 @@ pub struct AppSettings {
     /// 节点域名解析专用直连 DoH（bootstrap）：不经代理防回环、不经运营商递归防污染
     #[serde(default = "default_dns_bootstrap_doh")]
     pub dns_bootstrap_doh: String,
-    /// bootstrap 的备用直连 DoH（异构运营商，默认 dnspod 1.12.12.12）：
-    /// 主解析器负缓存毒化（机场子域轮换删除窗口被 SOA 600s 负缓存放大）时，
-    /// 由 response_rcode=NXDOMAIN/SERVFAIL 规则切到备用解析器对冲
+    /// bootstrap 的备用直连 DNS（默认 udp://114.114.114.114，与主用 https 通道+厂商双异构）：
+    /// 主解析器负缓存毒化（机场子域轮换删除窗口被 SOA 600s 负缓存放大）或 DoH 冷启动
+    /// 竞速窗口负答时，由 response_rcode=NXDOMAIN/SERVFAIL 规则切到备用解析器对冲；
+    /// 地址支持 scheme 前缀（udp:// / https://，缺省 https）
     #[serde(default = "default_dns_bootstrap_backup_doh")]
     pub dns_bootstrap_backup_doh: String,
     #[serde(default = "default_dns_timeout_secs")]
@@ -293,6 +305,9 @@ pub struct AppSettings {
     /// 存量远程订阅「域名失效自动更新」迁移标记
     #[serde(default = "default_false")]
     pub migrated_dns_fail_sub_v1: bool,
+    /// 节点域名备用 DNS 升级为 UDP 承载（114DNS，厂商+通道双异构）迁移标记
+    #[serde(default = "default_false")]
+    pub migrated_dns_backup_udp_v1: bool,
 
     // TUN 进阶选项（sing-box 1.14.0：dns_mode 显式化 + UDP NAT 上限）
     #[serde(default = "default_tun_dns_mode")]
@@ -446,6 +461,7 @@ impl Default for AppSettings {
             load_balance_interval_secs: 30,
             migrated_auto_group_v1: true,
             migrated_dns_fail_sub_v1: true,
+            migrated_dns_backup_udp_v1: true,
             tun_dns_mode: default_tun_dns_mode(),
             close_connections_on_switch: true,
             udp_nat_max: default_udp_nat_max(),

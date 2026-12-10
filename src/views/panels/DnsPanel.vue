@@ -111,7 +111,7 @@
       <div class="setting-item">
         <div class="item-label">
           <span>节点域名解析 DNS (Bootstrap)</span>
-          <span class="sub-label">专用于解析节点服务器域名：国内直连加密 DoH（如 223.5.5.5 / 223.6.6.6），不经代理无回环，也不受运营商 DNS 污染影响；填域名时自动用 Local 解析其地址；保存后重启内核生效</span>
+          <span class="sub-label">专用于解析节点服务器域名：默认国内直连 DoH（如 223.5.5.5 / 223.6.6.6），不经代理无回环；支持 udp:// / https:// 前缀显式指定承载（如 udp://119.29.29.29）；填域名时自动用 Local 解析其地址；保存后重启内核生效</span>
         </div>
         <input
           v-model="localBootstrapDoh"
@@ -127,13 +127,13 @@
       <div class="setting-item">
         <div class="item-label">
           <span>节点域名解析备用 DNS (Backup)</span>
-          <span class="sub-label">主解析器返回 NXDOMAIN/SERVFAIL 时自动切换至此——机场子域轮换的删除窗口会被单一递归 DNS 按负缓存放大成约 10 分钟死区，备用解析器须与主用异构运营商（如主 223.5.5.5 备 1.12.12.12）才有独立缓存对冲效果</span>
+          <span class="sub-label">主解析器返回 NXDOMAIN/SERVFAIL 时自动切换至此——机场子域轮换的删除窗口会被单一递归 DNS 按负缓存放大成约 10 分钟死区，且 DoH 冷启动存在竞速负答窗口；备用解析器默认与主用厂商+通道双异构（主 223.5.5.5/https，备 udp://114.114.114.114），对冲才有效</span>
         </div>
         <input
           v-model="localBackupDoh"
           type="text"
           class="text-input editable"
-          placeholder="1.12.12.12"
+          placeholder="udp://114.114.114.114"
           @blur="saveBackupDoh"
           @keyup.enter="saveBackupDoh"
         />
@@ -169,7 +169,7 @@ const toast = useToast();
 const localDnsMode = ref<"fakeip" | "realip">(settingsStore.settings.dns_mode === "realip" ? "realip" : "fakeip");
 const localRemoteDoh = ref(settingsStore.settings.dns_remote_doh || "8.8.8.8");
 const localBootstrapDoh = ref(settingsStore.settings.dns_bootstrap_doh || "223.5.5.5");
-const localBackupDoh = ref(settingsStore.settings.dns_bootstrap_backup_doh || "1.12.12.12");
+const localBackupDoh = ref(settingsStore.settings.dns_bootstrap_backup_doh || "udp://114.114.114.114");
 const localDnsTimeout = ref(settingsStore.settings.dns_timeout_secs || 5);
 const localOptimistic = ref(settingsStore.settings.dns_optimistic_cache !== false);
 const localSmartV2 = ref(settingsStore.settings.dns_smart_routing_v2 === true);
@@ -190,7 +190,7 @@ watch(
     localDnsMode.value = mode === "realip" ? "realip" : "fakeip";
     localRemoteDoh.value = doh || "8.8.8.8";
     localBootstrapDoh.value = bootstrapDoh || "223.5.5.5";
-    localBackupDoh.value = backupDoh || "1.12.12.12";
+    localBackupDoh.value = backupDoh || "udp://114.114.114.114";
     localDnsTimeout.value = dnsTimeout || 5;
     localOptimistic.value = optimistic !== false;
     localSmartV2.value = smartV2 === true;
@@ -210,17 +210,22 @@ async function setDnsMode(mode: "fakeip" | "realip") {
 }
 
 /**
- * 规整并校验用户输入的 DoH 地址。
- * 后端 `server` 字段只接受 host（1.14 新 DNS 服务器 schema）：
- * - URL 形态（https://dns.google/dns-query）剥离 scheme 与 path，只留 host
- * - 仅允许 host 安全字符（字母/数字/点/短横线/冒号，覆盖 IPv4/IPv6/域名），
- *   其余一律拒绝
+ * 规整并校验用户输入的 DNS 服务器地址。
+ * 后端 split_dns_scheme 按 scheme 前缀选择承载（sing-box dns server type）：
+ * - 显式 scheme（udp:// / tcp:// / tls:// / https:// / quic:// / h3://）保留，host 部分剥离 path
+ * - 无 scheme 或 http:// 形态沿用历史语义（剥为 host，type 缺省 https）
+ * - 仅允许 host 安全字符（字母/数字/点/短横线/冒号，覆盖 IPv4/IPv6/域名），其余一律拒绝
  * 返回 null 表示输入非法（调用方应提示且不落盘）。
  */
 function normalizeDohInput(raw: string): string | null {
   let s = raw.trim();
-  if (s.startsWith("https://")) s = s.slice("https://".length);
-  else if (s.startsWith("http://")) s = s.slice("http://".length);
+  const withScheme = s.match(/^(udp|tcp|tls|https|quic|h3):\/\/(.+)$/);
+  if (withScheme) {
+    const host = withScheme[2].split("/")[0].trim();
+    if (!host || !/^[A-Za-z0-9._:-]+$/.test(host)) return null;
+    return withScheme[1] + "://" + host;
+  }
+  if (s.startsWith("http://")) s = s.slice("http://".length);
   s = s.split("/")[0].trim();
   if (!s) return null;
   if (!/^[A-Za-z0-9._:-]+$/.test(s)) return null;
@@ -237,7 +242,7 @@ function resolveDohInput(raw: string, fallback: string): string | null {
 async function saveRemoteDoh() {
   const val = resolveDohInput(localRemoteDoh.value, "8.8.8.8");
   if (val === null) {
-    toast.error("DoH 地址格式无效", "支持 IPv4/IPv6 或域名（也接受 https://host/path 形态）");
+    toast.error("DNS 地址格式无效", "支持 IP/域名；可用 udp://、https:// 等前缀指定承载（如 udp://119.29.29.29）");
     return;
   }
   localRemoteDoh.value = val;
@@ -250,7 +255,7 @@ async function saveRemoteDoh() {
 async function saveBootstrapDoh() {
   const val = resolveDohInput(localBootstrapDoh.value, "223.5.5.5");
   if (val === null) {
-    toast.error("DoH 地址格式无效", "支持 IPv4/IPv6 或域名（也接受 https://host/path 形态）");
+    toast.error("DNS 地址格式无效", "支持 IP/域名；可用 udp://、https:// 等前缀指定承载（如 udp://119.29.29.29）");
     return;
   }
   localBootstrapDoh.value = val;
@@ -261,13 +266,14 @@ async function saveBootstrapDoh() {
 }
 
 async function saveBackupDoh() {
-  const val = resolveDohInput(localBackupDoh.value, "1.12.12.12");
+  const val = resolveDohInput(localBackupDoh.value, "udp://114.114.114.114");
   if (val === null) {
-    toast.error("DoH 地址格式无效", "支持 IPv4/IPv6 或域名（也接受 https://host/path 形态）");
+    toast.error("DNS 地址格式无效", "支持 IP/域名；可用 udp://、https:// 等前缀指定承载（如 udp://119.29.29.29）");
     return;
   }
   localBackupDoh.value = val;
-  if (val === (localBootstrapDoh.value.trim() || "223.5.5.5")) {
+  const stripScheme = (v: string) => v.trim().replace(/^[a-z]+:\/\//, "");
+  if (stripScheme(val) === stripScheme(localBootstrapDoh.value.trim() || "223.5.5.5")) {
     // 主备同址时对冲失效：提示且**不保存**——旧实现弹了错误 toast 仍然落盘
     toast.error("备用解析器与主用相同", "主备同地址时负缓存对冲无效，请填异构运营商 DNS");
     return;

@@ -126,6 +126,11 @@ impl UnlockCheckScheduler {
             .map(|s| s.inner().clone());
         // 平面覆盖自愈：快照停在旧订阅时（排他切换等路径），先刷新再开批，
         // 避免整批零交集 → 全部降级 selector 串行（2026-10-23 实录 5.5 分钟）
+        //
+        // 准备阶段计时哨兵：批次启动后若长时间零进度事件，这两条 WARN 能直接
+        // 区分是「探测面覆盖检查/刷新」还是「挡切换挂起等待」卡住（2026-12-10
+        // 实录：358 节点批 5 分钟停留 0/total，无法事后定位，故埋点）
+        let prep_t0 = std::time::Instant::now();
         let (plane, plane_ready) = match crate::probe::ensure_plane_covering(&app, &node_tags).await
         {
             Ok(p) => (p, true),
@@ -134,7 +139,15 @@ impl UnlockCheckScheduler {
                 (crate::probe::scheduler::ProbePlane::default(), false)
             }
         };
+        if prep_t0.elapsed() >= std::time::Duration::from_secs(10) {
+            warn!(
+                "[unlock] 批准备·探测面覆盖检查耗时 {:?}（偏长，关注是否平面刷新）",
+                prep_t0.elapsed()
+            );
+        }
         // 主路径只挡切换（守卫继续工作）；句柄 drop 即解除，早退/panic 都不漏放
+        // 挡切换挂起计时：主路径只挡自动优选切换，句柄 drop 即解除
+        let suspend_t0 = std::time::Instant::now();
         let switching_suspend = match &scheduler {
             Some(sch) => sch
                 .acquire_suspend(crate::probe::selector::Suspend::Switching)
@@ -142,6 +155,12 @@ impl UnlockCheckScheduler {
             None => crate::probe::scheduler::SuspendHandle::unheld(),
         };
         drop(scheduler);
+        if suspend_t0.elapsed() >= std::time::Duration::from_secs(10) {
+            warn!(
+                "[unlock] 批准备·挡切换挂起等待耗时 {:?}（偏长）",
+                suspend_t0.elapsed()
+            );
+        }
 
         let running_flag = self.running.clone();
         running_flag.store(true, std::sync::atomic::Ordering::Relaxed);

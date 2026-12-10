@@ -377,9 +377,9 @@ export interface AppSettings {
   dns_mode?: "fakeip" | "realip";
   /** 远端 DoH 服务器地址（type: https 的 server 字段） */
   dns_remote_doh?: string;
-  /** 节点域名解析专用直连 DoH（bootstrap）；IP 或 DoH 域名，默认 223.5.5.5 */
+  /** 节点域名解析专用直连 DNS（bootstrap）；支持 udp:// / https:// 等 scheme 前缀，缺省 https，默认 223.5.5.5 */
   dns_bootstrap_doh?: string;
-  /** bootstrap 备用直连 DoH（异构运营商对冲负缓存毒化）；IP 或 DoH 域名，默认 1.12.12.12 */
+  /** bootstrap 备用直连 DNS（默认 udp://114.114.114.114，厂商+通道双异构对冲负缓存与 DoH 冷启动负答）；支持 scheme 前缀 */
   dns_bootstrap_backup_doh?: string;
   /** 自定义分组规则（CustomGroupRule JSON 数组；真实组类型由后端生成内核策略组） */
   custom_group_rules?: any[];
