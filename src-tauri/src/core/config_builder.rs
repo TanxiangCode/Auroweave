@@ -142,7 +142,7 @@ pub struct ConfigBuilder {
     dns_remote_doh: String,
     /// 节点域名解析专用直连 DoH（bootstrap；空串回退默认 223.5.5.5）
     dns_bootstrap_doh: String,
-    /// bootstrap 备用直连 DoH（空串回退默认 1.12.12.12；异构运营商对冲负缓存毒化）
+    /// bootstrap 备用直连 DNS（空串回退默认 udp://114.114.114.114；与主用厂商+通道双异构）
     dns_bootstrap_backup_doh: String,
     /// DNS 查询超时秒数（1.14.0 optimistic/timeout；timeout<=0 用默认 5s）
     dns_timeout_secs: u64,
@@ -233,7 +233,7 @@ impl ConfigBuilder {
         self
     }
 
-    /// 设置 bootstrap 备用直连 DoH（空串回退默认 1.12.12.12）
+    /// 设置 bootstrap 备用直连 DNS（空串回退默认 udp://114.114.114.114）
     pub fn with_bootstrap_backup_doh(mut self, addr: String) -> Self {
         self.dns_bootstrap_backup_doh = addr;
         self
@@ -1393,10 +1393,10 @@ fn tokenize_tag(s: &str) -> Vec<&str> {
 fn split_dns_scheme(addr: &str) -> (&str, &str) {
     for ty in ["udp", "tcp", "tls", "https", "quic", "h3"] {
         let prefix = format!("{}://", ty);
+        // 空 host（`udp://`）也按该承载返回空串：让调用方回退默认值，
+        // 而不是把整个 "udp://" 当 host 写进 server（内核会拒载配置）
         if let Some(rest) = addr.strip_prefix(&prefix) {
-            if !rest.is_empty() {
-                return (ty, rest);
-            }
+            return (ty, rest);
         }
     }
     ("https", addr)
@@ -1467,17 +1467,23 @@ pub fn canonical_local_dns_server(tun_enabled: bool) -> Value {
     }
 }
 
-/// 规范化用户输入的 DoH 地址：剥离 URL 形态（`https://dns.google/dns-query` →
-/// `dns.google`）。1.14 新 DNS 服务器 schema 的 `server` 字段只接受 host，
-/// URL 形态会被内核拒载；DnsPanel 输入框为自由文本，后端必须兜底规整。
+/// 规范化用户输入的 DoH 地址：剥离 URL 形态与 scheme 前缀
+/// （`https://dns.google/dns-query` → `dns.google`，`udp://119.29.29.29` →
+/// `119.29.29.29`）。1.14 新 DNS 服务器 schema 的 `server` 字段只接受 host，
+/// scheme 残留会让内核拒载**整份配置**（不只是该 DNS 条目）。
+///
+/// 这里是远端 DoH 专用路径（经代理解析境外域名，必须是加密通道），
+/// 故 scheme 一律丢弃而不映射为 `type`：用户在远端字段误填 `udp://` 时
+/// 降级为 https 而非把整份配置搞成非法。DnsPanel 输入框为自由文本，
+/// 后端必须兜底规整。
 pub fn normalize_doh_host(addr: &str) -> String {
     let mut s = addr.trim();
-    if let Some(rest) = s.strip_prefix("https://") {
-        s = rest;
-    } else if let Some(rest) = s.strip_prefix("http://") {
+    // http:// 是历史容错形态（schema 里没有 http type，按 https 处理）
+    if let Some(rest) = s.strip_prefix("http://") {
         s = rest;
     }
-    s.split('/').next().unwrap_or(s).trim().to_string()
+    let (_, host) = split_dns_scheme(s);
+    host.split('/').next().unwrap_or(host).trim().to_string()
 }
 
 /// 生成 remote DNS server（远端 DoH，经代理解析境外域名）。
@@ -1621,7 +1627,8 @@ pub fn build_dns_rules_with_custom(
     if !server_domains.is_empty() {
         // 节点域名主备对冲链（带 disable_cache: true 防本地固化负缓存死区）：
         // 1. evaluate 先查主直连 DoH (bootstrap，默认 223.5.5.5)；
-        // 2. 响应为 NXDOMAIN/SERVFAIL 时继续 evaluate 备用直连 DoH (bootstrap-backup，默认 1.12.12.12)；
+        // 2. 响应为 NXDOMAIN/SERVFAIL 时继续 evaluate 备用直连 DNS (bootstrap-backup，
+        //    默认 udp://114.114.114.114：与主用 https 通道+厂商双异构)；
         // 3. 双 DoH 仍负答 → route 回退 local（系统/运营商递归）；
         // 4. respond 采纳答案；
         // 5. 兜底 route -> bootstrap，保证链内必定闭合，绝不泄漏至 proxy 回环！

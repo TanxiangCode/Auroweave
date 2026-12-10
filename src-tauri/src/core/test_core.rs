@@ -1151,6 +1151,33 @@ mod tests {
         assert_eq!(servers[1]["type"], json!("https"));
         assert_eq!(servers[1]["server"], json!("doh.pub"));
     }
+
+    #[test]
+    fn test_remote_doh_strips_any_scheme_prefix() {
+        // 远端 DoH 固定 https 承载（经代理的加密解析）：用户在远端字段误填
+        // udp:// / tls:// 时必须降级为 https host，而不是把 scheme 写进
+        // server 字段——那会让 sing-box 拒载整份配置（内核起不来）
+        for input in [
+            "udp://119.29.29.29",
+            "tls://dns.google",
+            "https://dns.google/dns-query",
+            "http://1.1.1.1",
+            "quic://223.5.5.5",
+        ] {
+            let obj = crate::core::config_builder::canonical_remote_doh_server_value(input, None);
+            assert_eq!(obj["type"], json!("https"), "输入 {input} 的承载应固定为 https");
+            assert!(
+                !obj["server"].as_str().unwrap().contains("://"),
+                "输入 {input} 的 server 字段残留了 scheme"
+            );
+        }
+        let obj = crate::core::config_builder::canonical_remote_doh_server_value(
+            "udp://119.29.29.29",
+            Some("proxy"),
+        );
+        assert_eq!(obj["server"], json!("119.29.29.29"));
+        assert_eq!(obj["detour"], json!("proxy"));
+    }
     #[test]
     fn test_config_preserves_explicit_domain_resolver() {
         // 订阅侧 raw_json 显式带了 domain_resolver 时尊重订阅，不被覆盖

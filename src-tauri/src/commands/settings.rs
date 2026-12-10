@@ -1975,6 +1975,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dns_backup_migration_upgrades_only_the_old_default() {
+        // 一次性迁移只改「值仍等于旧默认 1.12.12.12」的存量配置：
+        // 用户自己填过的备用解析器（甚至只是换了写法）不得被静默改写。
+        let legacy = AppSettings {
+            migrated_dns_backup_udp_v1: false,
+            dns_bootstrap_backup_doh: "1.12.12.12".to_string(),
+            ..AppSettings::default()
+        };
+        let mut migrated = legacy.clone();
+        apply_settings_migrations(&mut migrated);
+        assert_eq!(migrated.dns_bootstrap_backup_doh, "udp://114.114.114.114");
+        assert!(migrated.migrated_dns_backup_udp_v1);
+
+        for custom in ["doh.pub", "https://doh.pub", "1.12.12.12:443", "1.1.1.1"] {
+            let mut settings = AppSettings {
+                migrated_dns_backup_udp_v1: false,
+                dns_bootstrap_backup_doh: custom.to_string(),
+                ..AppSettings::default()
+            };
+            apply_settings_migrations(&mut settings);
+            assert_eq!(
+                settings.dns_bootstrap_backup_doh, custom,
+                "用户自定义的备用解析器 {custom} 不得被迁移覆盖"
+            );
+            assert!(
+                settings.migrated_dns_backup_udp_v1,
+                "迁移标记必须置位，否则每次启动都重跑判定"
+            );
+        }
+    }
+
+    #[test]
     fn retired_latency_settings_are_ignored_when_loading_legacy_file() {
         // 延迟测量统一由轻平面承担后，URL / 超时 / 并发 / 统一模式开关四个字段
         // 退役。AppSettings 未标 deny_unknown_fields，存量 settings.json 里的
