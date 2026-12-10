@@ -6,10 +6,11 @@
 /// 器的节点——等于自己打自己：首包排队、远端瞬时限流，实测表现为「并发一大
 /// 面积失败、串行却几乎全通」（吞吐批 2026-12-09 复现）。
 ///
-/// 本模块把 tag 序列按 server 分组后轮转交错（round-robin interleave），使任
-/// 意长度为 w 的连续窗口内，同一 server 的节点被拉到最远的间隔。只要不同
-/// server 数 ≥ w，窗口内即两两不同 server；同服务器节点数超过 w 时物理上
-/// 无法完全避免，算法把冲突降到最低。
+/// 本模块把 tag 序列按 server 分组后轮转交错（round-robin interleave），每轮
+/// 从每个还有剩余元素的组里各取一个，使同组节点在输出序列中尽量分散。
+/// 只要不同 server 数 ≥ w 且**每组元素数也不少于 w**，任意长度为 w 的窗口内
+/// 即两两不同 server；组内元素少于 w 时（如 A×1、B×1、C×5），组耗尽后同组节点
+/// 必然相邻，物理上无法避免，算法只能把冲突降到最低。
 ///
 /// # 局限
 ///
@@ -137,6 +138,26 @@ mod tests {
         let input = tags(&["t1", "t2", "t3"]);
         let out = diversify_tags_by_server(&input, &HashMap::new());
         assert_eq!(out, input);
+    }
+
+    #[test]
+    fn uneven_groups_spread_until_exhausted() {
+        // 组大小不均（A×1、B×1、C×3）：前两轮各自不重复，C 耗尽后剩元素
+        // 只能相邻——把真实行为钉住，避免注释/注释式断言夸大保证
+        let input = tags(&["a1", "c1", "c2", "b1", "c3"]);
+        let map = servers(&[
+            ("a1", "A"),
+            ("b1", "B"),
+            ("c1", "C"),
+            ("c2", "C"),
+            ("c3", "C"),
+        ]);
+        assert_eq!(
+            diversify_tags_by_server(&input, &map),
+            tags(&["a1", "c1", "b1", "c2", "c3"])
+        );
+        // 任意窗口都不丢元素、不改大小
+        assert_eq!(diversify_tags_by_server(&input, &map).len(), input.len());
     }
 
     #[test]
