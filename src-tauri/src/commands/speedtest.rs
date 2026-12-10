@@ -618,27 +618,18 @@ fn record_latency_result(
     pending.push((tag, delay));
 }
 
-/// 仅持久化与联动有效的吞吐测速结果（失败的 0 bps 记录不得覆盖既有高速历史与优选权重）
-fn record_valid_throughput(
+/// 仅持久化与联动有效的吞吐测速结果（判据与批量路径共用 `speedtest::is_valid_throughput`）。
+///
+/// 单点命令要 await 写库：旧实现是同步落库，前端拿到测速结果后若立即读
+/// 「每节点最新速度」，记录必须已经在库里（同步→异步不能变成可见性回退）。
+async fn record_valid_throughput(
     app_handle: &tauri::AppHandle,
     node_tag: &str,
     res: &ThroughputResult,
 ) {
-    if res.download_bps == 0 && res.upload_bps == 0 {
-        return;
+    if let Some(write) = crate::speedtest::record_valid_result(app_handle, node_tag, res) {
+        let _ = write.await;
     }
-    crate::core::stats_db::add_speedtest_record(
-        node_tag,
-        res.download_bps,
-        res.upload_bps,
-        None,
-    );
-    crate::probe::on_throughput_measured(
-        app_handle,
-        node_tag.to_string(),
-        res.download_bps,
-        res.tested_at,
-    );
 }
 
 /// 单节点吞吐量测速（重平面零打扰路径；订阅池未命中降级 selector 切换）
@@ -731,7 +722,7 @@ pub async fn speedtest_run_single(
                 .await;
             match result {
                 Some(Ok(res)) => {
-                    record_valid_throughput(&app_handle, &node_tag, &res);
+                    record_valid_throughput(&app_handle, &node_tag, &res).await;
                     info!("[speedtest] 单节点测速完成（重平面）: [{}]", node_tag);
                     return Ok(ApiResponse::ok(res));
                 }
@@ -802,7 +793,7 @@ pub async fn speedtest_run_single(
 
     // 持久化有效单节点测速历史（0 bps 失败不写库、不覆盖已有高速权重）
     if let Ok(ref res) = result {
-        record_valid_throughput(&app_handle, &node_tag, res);
+        record_valid_throughput(&app_handle, &node_tag, res).await;
     }
 
     // 还原用户原选中节点（重试一次 + 两次失败显式告警，判据见 egress_rotation）

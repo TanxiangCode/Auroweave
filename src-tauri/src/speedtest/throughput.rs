@@ -113,6 +113,10 @@ fn endpoint_label(url: &str) -> String {
 }
 
 /// 节点 tag → 测速源起点下标（稳定散列：同 tag 恒定、不同 tag 大概率分散）
+///
+/// 用 `DefaultHasher`（SipHash 固定密钥，非随机种子）而非 `RandomState`：
+/// 同一 tag 跨进程、跨批次均命中同一源，便于纵向对比。它不保证跨 Rust 版本
+/// 稳定，但此处只用作“分散起点”，不作为任何持久化键，语义上无关。
 fn source_start_index(tag: &str, len: usize) -> usize {
     if len <= 1 {
         return 0;
