@@ -3067,8 +3067,17 @@ mod tests {
         let err = read_local_subscription_file(&sub).unwrap_err();
         assert!(err.to_string().contains("缺少绝对路径"));
 
-        // 不存在的绝对路径应当提示不存在
-        sub.local_file_path = Some("/nonexistent/path/to/sub.yaml".to_string());
+        // 不存在的绝对路径应当提示不存在。
+        // 注意：路径必须按平台构造——Windows 上 `/nonexistent/...` 不带盘符，
+        // `Path::is_absolute()` 会判为相对路径，断言会死在「缺少绝对路径」分支
+        // 而不是「不存在」分支（历史用例只在 Unix 成立，Windows 上一直红）。
+        let missing_absolute = if cfg!(windows) {
+            r"C:\auroweave-test\nonexistent\sub.yaml".to_string()
+        } else {
+            "/nonexistent/path/to/sub.yaml".to_string()
+        };
+        assert!(std::path::Path::new(&missing_absolute).is_absolute());
+        sub.local_file_path = Some(missing_absolute);
         let err2 = read_local_subscription_file(&sub).unwrap_err();
         assert!(err2.to_string().contains("不存在"));
     }
