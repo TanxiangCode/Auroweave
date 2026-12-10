@@ -15,6 +15,10 @@ const {
   fetchLogs,
   clearAllLogs,
 } = useLogViewer();
+
+// logViewer 仅作模板 DOM 锚点（ref="logViewer"）供 hook 内部读取滚动到底部，
+// Volar 3 的 noUnusedLocals 判定不再豁免"仅模板引用"，显式消费一行通过检查
+void logViewer;
 </script>
 
 <template>

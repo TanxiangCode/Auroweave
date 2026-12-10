@@ -2,7 +2,7 @@
  * Auroweave 前端入口
  * 作者: TanXiang
  */
-import { createApp } from "vue";
+import { createVaporApp, vaporInteropPlugin, type VaporComponent } from "vue";
 import { createPinia } from "pinia";
 import router from "@/router";
 import App from "./App.vue";
@@ -21,7 +21,15 @@ if (import.meta.env.DEV) {
   attachConsole().catch((err) => console.error("绑定 Tauri 日志控制台失败:", err));
 }
 
-const app = createApp(App);
+// 蒸汽模式（Vapor Mode）：应用以无虚拟 DOM 运行时挂载。
+// vaporInteropPlugin 必须最先安装：开启 vdom ↔ vapor 双向互操作与对应
+// tree-shaking 分支，使 vapor 组件树可以承载第三方 vdom 组件
+// （如 lucide-vue-next 图标），反之亦然。
+// 根组件已由 vite 的 features.vapor 编译为 vapor 组件；当前 RC 阶段的
+// vue-tsc 仍按 vdom 推导 SFC 默认导出类型（Volar 尚未闭环 vapor 导出类型），
+// 故此处对根组件做一次显式收窄断言，运行时语义不变。
+const app = createVaporApp(App as unknown as VaporComponent);
+app.use(vaporInteropPlugin);
 
 // ==================== 全局错误兜底 ====================
 // 未捕获的渲染层异常：console 留痕 + 尽力转发到 Tauri 日志（plugin-log 可用时），

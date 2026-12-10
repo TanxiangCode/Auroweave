@@ -252,10 +252,24 @@ describe("内核升级进度在按钮上的显示", () => {
       data: { version: "1.14.2", privileged: false, path: "/tmp/sing-box-1.14.2" },
     } as any);
 
+    // happy-dom 20.14.5 的默认 platform/UA 形如 "X11; Win32 x64"（跟随宿主），
+    // 不再天然带 mac 特征；isMacOS() 依赖 UA/platform 判定，
+    // 这里显式模拟 macOS 平台，避免用例结果随测试环境宿主机漂移
+    const nav = navigator as Navigator & { platform?: string };
+    const originalPlatform = nav.platform;
+    Object.defineProperty(nav, "platform", { value: "MacIntel", configurable: true });
+    Object.defineProperty(nav, "userAgent", {
+      value:
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HappyDOM/20.14.5",
+      configurable: true,
+    });
+
     const pinia = createPinia();
     setActivePinia(pinia);
     const wrapper = mountPanel(pinia);
     await flushPromises();
+
+    Object.defineProperty(nav, "platform", { value: originalPlatform, configurable: true });
 
     const warn = wrapper.find(".suid-warning");
     expect(warn.exists()).toBe(true, "应提示 TUN 模式不可用");

@@ -7,7 +7,7 @@
  * check 不过绝不写回（后端硬边界），通过后备份旧配置并原子写入。
  * 写入后不自动重启内核——「重启内核生效」为独立确认按钮。
  */
-import { ref, watch, nextTick } from "vue";
+import { ref, watch, nextTick, useTemplateRef } from "vue";
 import BaseIcon from "@/components/common/BaseIcon.vue";
 import { useToast } from "@/composables/useToast";
 import { useConfirm } from "@/composables/useConfirm";
@@ -35,7 +35,11 @@ const errorLine = ref<number | null>(null);
 const errorMsg = ref("");
 const errorLocation = ref("");
 const rawOutput = ref("");
-const textareaRef = ref<HTMLTextAreaElement | null>(null);
+// Volar 3（vue-tsc 3.x）不再把模板字符串 ref 计入脚本变量的使用统计，
+// 统一改用 Vue 3.5+ 官方推荐的 useTemplateRef。
+// 该 ref 仅作模板 DOM 锚点（ref="textareaRef"），脚本侧不消费，显式消费一行通过 noUnusedLocals
+const textareaRef = useTemplateRef<HTMLTextAreaElement>("textareaRef");
+void textareaRef;
 
 async function fetchContent() {
   loading.value = true;

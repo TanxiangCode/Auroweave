@@ -4,7 +4,7 @@
  *
  * 职责：日志获取、清空、导出诊断包
  */
-import { ref, watch, onMounted, nextTick } from "vue";
+import { ref, watch, onMounted, nextTick, useTemplateRef } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { useToast } from "@/composables/useToast";
 import { useConfirm } from "@/composables/useConfirm";
@@ -20,7 +20,9 @@ export function useLogViewer() {
 
   const activeTab = ref<LogTab>("app");
   const logContent = ref<string>("");
-  const logViewer = ref<HTMLElement | null>(null);
+  // Volar 3（vue-tsc 3.x）不再把模板字符串 ref 计入脚本变量的使用统计，
+  // 统一改用 Vue 3.5+ 官方推荐的 useTemplateRef（hook 在组件 setup 期间调用，满足其调用时机要求）
+  const logViewer = useTemplateRef<HTMLElement>("logViewer");
 
   const tabs = [
     { key: "app" as LogTab, label: "应用与前端日志 (auroweave.log)" },

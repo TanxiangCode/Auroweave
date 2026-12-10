@@ -17,8 +17,14 @@ const appVersion = (
 ).version;
 
 // https://vite.dev/config/
-export default defineConfig(async () => ({
-  plugins: [vue()],
+export default defineConfig(async ({ mode }) => ({
+  plugins: [
+    // Vapor Mode（蒸汽模式）：模板经 @vue/compiler-vapor 编译为精确 DOM 更新，
+    // 运行时去虚拟化，列表滚动 / 高频回填场景收益最大。
+    // 单元测试（vitest，mode === "test"）仍走 vdom 编译：
+    // @vue/test-utils 尚未适配 vapor（官方 roadmap 未完成项），双轨并存。
+    vue({ features: { vapor: mode !== "test" } }),
+  ],
 
   define: {
     __APP_VERSION__: JSON.stringify(appVersion),
