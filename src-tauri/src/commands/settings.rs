@@ -172,6 +172,23 @@ fn apply_settings_migrations(settings: &mut AppSettings) {
         settings.migrated_dns_backup_udp_v1 = true;
     }
 
+    if !settings.migrated_dns_backup_udp_v2 {
+        // v1 的漏网状态：标记已置位但值仍停在旧默认 1.12.12.12。
+        // 2026-12-11 实录：settings.json 里 migrated_dns_backup_udp_v1=true 而
+        // dns_bootstrap_backup_doh 仍是 1.12.12.12，生成的 config.json 里
+        // bootstrap-backup 仍是 {"type":"https","server":"1.12.12.12"}——
+        // 备用腿与主用 223.5.5.5 同族，负答对冲形同虚设。此处按「值仍是旧默认」
+        // 补做一次升级，用户自定义过的任何其它写法都不动。
+        let legacy_backup = settings.dns_bootstrap_backup_doh.trim();
+        if legacy_backup == "1.12.12.12" || legacy_backup == "https://1.12.12.12" {
+            settings.dns_bootstrap_backup_doh = "udp://114.114.114.114".to_string();
+            log::info!(
+                "[settings] 节点域名备用 DNS 补迁移为 udp://114.114.114.114（v1 标记已置位但值未升级）"
+            );
+        }
+        settings.migrated_dns_backup_udp_v2 = true;
+    }
+
     let legacy_primary = "https://speed.cloudflare.com/__down?bytes=25000000";
     let legacy_fallback = "https://fast.com";
     if settings.speed_test_url == legacy_primary
@@ -308,6 +325,11 @@ pub struct AppSettings {
     /// 节点域名备用 DNS 升级为 UDP 承载（114DNS，厂商+通道双异构）迁移标记
     #[serde(default = "default_false")]
     pub migrated_dns_backup_udp_v1: bool,
+    /// v1 漏网状态修复标记：v1 判定只在「标记未置位」时执行，一旦标记先被置位
+    /// 而值仍停在旧默认 `1.12.12.12`，那条迁移就永久短路——备用腿与主用
+    /// 223.5.5.5 依旧是同族 DoH，双异构从未真正生效。
+    #[serde(default = "default_false")]
+    pub migrated_dns_backup_udp_v2: bool,
 
     // TUN 进阶选项（sing-box 1.14.0：dns_mode 显式化 + UDP NAT 上限）
     #[serde(default = "default_tun_dns_mode")]
@@ -462,6 +484,7 @@ impl Default for AppSettings {
             migrated_auto_group_v1: true,
             migrated_dns_fail_sub_v1: true,
             migrated_dns_backup_udp_v1: true,
+            migrated_dns_backup_udp_v2: true,
             tun_dns_mode: default_tun_dns_mode(),
             close_connections_on_switch: true,
             udp_nat_max: default_udp_nat_max(),
@@ -550,9 +573,40 @@ pub fn settings_get_cached() -> AppSettings {
         AppSettings::default()
     };
 
+    let before = serde_json::to_value(&loaded).ok();
     apply_settings_migrations(&mut loaded);
+    // 迁移只改了内存值：settings.json 里仍是旧值，而 config.json 由内存值生成，
+    // 两者会长期不一致（且 v2 标记未落盘 → 每次启动都重跑迁移）。重读文件时若
+    // 发现迁移确实改写了内容，就顺势写回一次；失败不影响本次读取，下次会重试。
+    let changed = serde_json::to_value(&loaded).ok() != before;
+    if changed {
+        persist_migrated_settings(&loaded);
+    }
+    // 落盘后文件 mtime 已变，缓存必须记新 mtime，否则下一次调用会误判为外部修改重读
+    let mtime = if changed {
+        fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .unwrap_or(mtime)
+    } else {
+        mtime
+    };
     *cache = Some((mtime, loaded.clone()));
     loaded
+}
+
+/// 把迁移结果写回 settings.json（读-改-写之外的单向补写，仅用于迁移）。
+///
+/// 与 [`update_settings_internal`] 共用持久化锁，避免与前端/托盘保存交叉覆盖；
+/// 内容取自已迁移完成的完整 `AppSettings`，不读盘合并——迁移的输入就是磁盘内容。
+fn persist_migrated_settings(settings: &AppSettings) {
+    let Ok(content) = serde_json::to_string_pretty(settings) else {
+        log::warn!("[settings] 迁移结果序列化失败，跳过落盘");
+        return;
+    };
+    let _guard = crate::fs_utils::acquire_persist_lock();
+    if let Err(e) = crate::fs_utils::atomic_write(&get_settings_path(), content.as_bytes()) {
+        log::warn!("[settings] 迁移结果落盘失败（下次启动会重试）: {}", e);
+    }
 }
 
 /// 内部加载设置函数 (供各 Rust 模块使用)
@@ -2003,6 +2057,49 @@ mod tests {
                 settings.migrated_dns_backup_udp_v1,
                 "迁移标记必须置位，否则每次启动都重跑判定"
             );
+        }
+    }
+
+    #[test]
+    fn dns_backup_v2_repairs_stuck_legacy_default() {
+        // v1 的漏网状态：标记已置位、值仍停在旧默认。v2 必须按「值仍是旧默认」补做升级，
+        // 否则备用腿与主用 223.5.5.5 永远是同族 DoH（2026-12-11 实况）。
+        for stuck in ["1.12.12.12", "https://1.12.12.12", "  1.12.12.12  "] {
+            let mut settings = AppSettings {
+                migrated_dns_backup_udp_v1: true,
+                migrated_dns_backup_udp_v2: false,
+                dns_bootstrap_backup_doh: stuck.to_string(),
+                ..AppSettings::default()
+            };
+            apply_settings_migrations(&mut settings);
+            assert_eq!(
+                settings.dns_bootstrap_backup_doh, "udp://114.114.114.114",
+                "卡在旧默认的备用解析器 {stuck:?} 必须被 v2 补迁移"
+            );
+            assert!(settings.migrated_dns_backup_udp_v2);
+        }
+
+        // 用户自定义的异构备用腿（含已是目标值的）一律不动，只置位标记。
+        for custom in [
+            "udp://114.114.114.114",
+            "udp://119.29.29.29",
+            "https://doh.pub/dns-query",
+            "dns.google",
+            "1.1.1.1",
+            "1.12.12.12:443",
+        ] {
+            let mut settings = AppSettings {
+                migrated_dns_backup_udp_v1: true,
+                migrated_dns_backup_udp_v2: false,
+                dns_bootstrap_backup_doh: custom.to_string(),
+                ..AppSettings::default()
+            };
+            apply_settings_migrations(&mut settings);
+            assert_eq!(
+                settings.dns_bootstrap_backup_doh, custom,
+                "用户自定义的备用解析器 {custom} 不得被 v2 覆盖"
+            );
+            assert!(settings.migrated_dns_backup_udp_v2);
         }
     }
 
