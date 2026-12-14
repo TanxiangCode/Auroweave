@@ -766,6 +766,23 @@ impl ProbeScheduler {
     /// 死端口（端口缺失 → 手动失败 → 候选池枯竭）。
     ///
     /// 失败冷却：见 `HealGate`。
+    ///
+    /// 当前订阅快照（`last_nodes`）的节点指纹；尚未初始化时返回 `None`。
+    ///
+    /// 消费方是 `probe::ensure_plane_covering` 的漂移检测。只看端口映射覆盖
+    /// （tag）不够：订阅商原地更换节点域名/端口/密码时节点名不变，覆盖判据
+    /// `missing == 0` 会判定「无需刷新」，平面于是永久跑旧快照。
+    /// 2026-12-11 15:31 实录：机场把 315 个节点的域名从 `szf-0oko…`（当时已
+    /// 整片 NXDOMAIN）换成 `szf-1ebt…`，轻平面仍复用 14:26 的死域名配置，
+    /// 单节点测延迟 0.03s 内失败，UI 显示为「全部节点超时」。
+    pub async fn snapshot_fingerprint(&self) -> Option<u64> {
+        self.last_nodes
+            .read()
+            .await
+            .as_ref()
+            .map(|nodes| crate::core::test_core::node_fingerprint(nodes))
+    }
+
     pub async fn ensure_plane(&self) -> Result<u16, crate::error::AppError> {
         let _lifecycle = self.plane_lifecycle_lock.lock().await;
         let Some(nodes) = self.last_nodes.read().await.clone() else {
@@ -1070,6 +1087,14 @@ impl ProbeScheduler {
             self.loop_gen.fetch_add(1, Ordering::SeqCst);
         }
         self.core.stop().await;
+        // 内核已停，快照与端口映射必须一起失效：否则下一次「按需拉起轻平面」
+        // （纯手动模式下每次测延迟/解锁都会走）会拿这份快照直接重建内核，
+        // 跳过从订阅重读。订阅若在此期间换了节点服务器（tag 不变、域名整批
+        // 更换），测速就会一直打在旧地址上，且因指纹与自己相等而永不重建。
+        // 2026-12-11 15:31 实录：14:26 的旧快照（`szf-0oko…` 已 NXDOMAIN）被
+        // 原样复用，单节点测延迟 0.03s 内全失败，看起来像「节点全挂」。
+        *self.last_nodes.write().await = None;
+        self.plane.set_ports(HashMap::new()).await;
     }
 }
 

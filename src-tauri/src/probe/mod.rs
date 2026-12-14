@@ -202,6 +202,17 @@ pub async fn ensure_plane_covering(
             "探测管线未初始化（无调度器状态）".to_string(),
         ));
     };
+    // 快照漂移检测必须排在 `ensure_plane` 之前：`ensure_plane` 只认内存里的
+    // `last_nodes`，快照陈旧时它会复用「进程活着但配置过期」的内核并返回 Ok，
+    // 后面的 tag 覆盖检查也同样发现不了（节点名没变）。
+    if plane_snapshot_drifted(&sch).await {
+        log::warn!(
+            "[probe] 探测面快照与当前订阅节点指纹不一致（节点地址/端口/密码已变更），重建轻平面"
+        );
+        if let Err(e) = ensure_plane_initialized(app, &sch).await {
+            log::warn!("[probe] 按指纹漂移重建轻平面失败（回退原路径）: {}", e);
+        }
+    }
     if let Err(e) = sch.ensure_plane().await {
         log::info!("[probe] 探测面未就绪（{}），按需初始化轻平面...", e);
         ensure_plane_initialized(app, &sch).await?;
@@ -226,6 +237,32 @@ pub async fn ensure_plane_covering(
         );
     }
     Ok(sch.plane())
+}
+
+/// 探测面内存快照是否已与当前订阅节点集漂移。
+///
+/// 判据用节点指纹（tag + 完整连接参数），而不是端口映射覆盖的 tag 集合：
+/// 订阅商原地更换节点域名/端口/密码时节点名不变，覆盖判据 `missing == 0`
+/// 会判定「无需刷新」，平面于是永久跑旧快照。
+///
+/// 2026-12-11 15:31 实录：机场把 315 个节点的域名从 `szf-0oko…`（已整片
+/// NXDOMAIN）换成 `szf-1ebt…`，轻平面仍用 14:26 生成的死域名配置，单节点
+/// 测延迟 0.03s 内 DNS 失败——前端把「立即失败」渲染成了「超时」。
+///
+/// 订阅原文读取失败或当前无活跃节点时返回 `false`，交给原有
+/// `ensure_plane` 路径处理，不因一次读盘失败就打断测速。
+async fn plane_snapshot_drifted(sch: &ProbeScheduler) -> bool {
+    let Ok(nodes) = crate::commands::subscription::collect_active_outbounds() else {
+        return false;
+    };
+    if nodes.is_empty() {
+        return false;
+    }
+    let Some(fp) = sch.snapshot_fingerprint().await else {
+        // 无快照：交给 ensure_plane 报「未就绪」走初始化路径，不在这里重复刷新
+        return false;
+    };
+    fp != crate::core::test_core::node_fingerprint(&nodes)
 }
 
 /// 从「分组测速设置」推导探测调度与选点参数
