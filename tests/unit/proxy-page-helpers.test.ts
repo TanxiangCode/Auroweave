@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { ProxyGroup, ProxyNode } from "@/types";
+import type { SelectionExplain } from "@/api/ipc/proxy";
 import { groupDisplayName } from "@/utils/region";
 import {
+  dualLatencyText,
+  explainOutcomeText,
   getLatencyTestNodeTags,
   hasProxyGroupTag,
 } from "@/views/ProxiesView/utils/proxy-page";
@@ -90,5 +93,63 @@ describe("策略组友好名称展示 (groupDisplayName)", () => {
     expect(groupDisplayName("balance")).toBe("负载均衡");
     expect(groupDisplayName("US-auto")).toBe("美国 · 自动优选");
     expect(groupDisplayName("日本-01")).toBe("日本-01");
+  });
+});
+
+describe("自动选点解释文案 (explainOutcomeText)", () => {
+  const explain = (over: Partial<SelectionExplain>): SelectionExplain => ({
+    at: 0,
+    group: "auto",
+    current: "NodeA",
+    current_light_ms: 100,
+    current_hot_ms: null,
+    current_score: 120,
+    current_failed: false,
+    best: null,
+    target: null,
+    outcome: "hold",
+    hold_remaining_ms: null,
+    required_gain_ms: null,
+    detail: null,
+    ...over,
+  });
+
+  it("驻留期剩余按分钟/秒展示", () => {
+    expect(
+      explainOutcomeText(explain({ outcome: "hold_window", hold_remaining_ms: 240_000 }))
+    ).toBe("刚切换过，4 分钟后再比较");
+    expect(
+      explainOutcomeText(explain({ outcome: "hold_window", hold_remaining_ms: 42_000 }))
+    ).toBe("刚切换过，42 秒后再比较");
+  });
+
+  it("增益不足时带上本次所需阈值", () => {
+    expect(
+      explainOutcomeText(explain({ outcome: "hold_insufficient_gain", required_gain_ms: 120 }))
+    ).toContain("120ms");
+    expect(
+      explainOutcomeText(explain({ outcome: "hold_insufficient_gain", required_gain_ms: null }))
+    ).toBe("更快候选的提升幅度不够大");
+  });
+
+  it("切换与典型 Hold 原因均有可读说明", () => {
+    expect(explainOutcomeText(explain({ outcome: "switched_emergency" }))).toContain("故障转移");
+    expect(explainOutcomeText(explain({ outcome: "hold_pinned" }))).toContain("手动选择");
+    expect(explainOutcomeText(explain({ outcome: "hold_preflight_failed" }))).toContain("真实连接");
+    expect(explainOutcomeText(explain({ outcome: "hold_already_optimal" }))).toBe("当前已是最快节点");
+  });
+});
+
+describe("双口径延迟文案 (dualLatencyText)", () => {
+  it("同时展示测试延迟与真实路径延迟", () => {
+    expect(dualLatencyText(90, 420)).toBe("（测试 90ms / 真实路径 420ms）");
+  });
+
+  it("缺少真实路径观测时只展示测试延迟", () => {
+    expect(dualLatencyText(90, null)).toBe("（测试 90ms）");
+  });
+
+  it("两种口径都缺失时返回空串（不产生空括号）", () => {
+    expect(dualLatencyText(null, null)).toBe("");
   });
 });

@@ -262,8 +262,10 @@ pub fn pipeline_configs_from_settings(
             sel_cfg.auto_custom_groups.insert(format!("custom-{}", name));
         }
     }
-    // 选点器新鲜度窗口必须始终跟随最终 Standby 间隔，防止备用节点过期
+    // 选点器新鲜度窗口必须始终跟随最终 Standby 间隔，防止备用节点过期；
+    // 切换预检与健康守卫共用同一测试目标，保证冷/热路径测量口径可比
     sel_cfg.fresh_ms = probe_cfg.fresh_ms;
+    sel_cfg.probe_url = probe_cfg.url.clone();
     (probe_cfg, sel_cfg)
 }
 

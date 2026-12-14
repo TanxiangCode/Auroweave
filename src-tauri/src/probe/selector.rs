@@ -23,7 +23,8 @@
 ///    p50=803ms / 候选间差距常在几十毫秒量级，阈值过小会天天切。
 /// 2. **最小驻留时间**：切过之后 `hold_ms` 内不再动，给连接建立留出稳定窗口。
 use super::table::ProbeTable;
-use crate::core::clash_api::ClashApiClient;
+use crate::core::clash_api::{ClashApiClient, DelayTestError};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -33,6 +34,16 @@ use tokio::sync::RwLock;
 /// `fresh_ms × 该倍数` 窗口内成功过的节点作为候选（与 `table::restore_from`
 /// 的历史宽限同量级）。困守已确认死亡的节点 = 100% 断网，不如试陈旧节点。
 const EMERGENCY_STALE_FACTOR: i64 = 10;
+
+/// 切换前最多预检几个候选（按等效评分从优到劣）。预检失败的候选会记入
+/// 节点表并顺延到下一名，兼顾「避开只在测试面快的节点」与切换延迟预算。
+const PREFLIGHT_CANDIDATES: usize = 3;
+
+/// 自适应增益阈值：当前等效分超过该值后，所需增益随分数同比放大
+/// （500ms 以下保持固定下限，避免改变快节点之间的既有切换行为）
+const ADAPTIVE_GAIN_MIN_SCORE_MS: u16 = 500;
+/// 自适应增益比例（当前分数的 15%）：慢节点上 50ms 属噪声，按比例要求更大幅度
+const ADAPTIVE_GAIN_RATIO: f64 = 0.15;
 
 /// 选点参数
 #[derive(Debug, Clone)]
@@ -52,6 +63,11 @@ pub struct SelectorConfig {
     pub hold_ms: i64,
     /// 候选新鲜度上限（毫秒）
     pub fresh_ms: i64,
+    /// 切换预检测试 URL（与健康守卫同一目标，保证测量口径一致）
+    pub probe_url: String,
+    /// 切换预检的单节点超时（毫秒）。默认 4000：略高于内核对失效出站的
+    /// connect_timeout（4s），让真死节点以 503 及时返回而不是被预检超时截断。
+    pub preflight_timeout_ms: u64,
 }
 
 impl Default for SelectorConfig {
@@ -67,6 +83,8 @@ impl Default for SelectorConfig {
             // 但因为只在「明显更优」时才切，实际切换频率远低于此
             hold_ms: 300_000,
             fresh_ms: super::effective_fresh_ms(super::DEFAULT_STANDBY_INTERVAL_MS),
+            probe_url: super::DEFAULT_PROBE_URL.to_string(),
+            preflight_timeout_ms: 4_000,
         }
     }
 }
@@ -104,6 +122,109 @@ pub enum Decision {
     },
 }
 
+/// 一轮选点决策的解释快照（供 UI/日志回答「为什么（不）切换」）
+///
+/// `current` 与实际参与比较的候选都同时携带两种口径：
+/// - `light_ms`：轻平面测试延迟（复用热连接，节点卡片默认展示的就是它）；
+/// - `hot_ms`：主实例真实路径 EWMA（主实例 / 守卫实测）。
+/// 评分 `score` 是二者取大、乘速度权重、加可靠性/协议惩罚后的等效分。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SelectionExplain {
+    /// 生成本解释的时刻（毫秒）
+    pub at: i64,
+    /// 受托管的目标组
+    pub group: String,
+    /// 决策时刻内核中被控组的选择
+    pub current: Option<String>,
+    pub current_light_ms: Option<u16>,
+    pub current_hot_ms: Option<u16>,
+    pub current_score: Option<u16>,
+    /// 当前节点最近一次探测是否失败
+    pub current_failed: bool,
+    /// 评分最优候选（可能等于当前节点）
+    pub best: Option<SelectionCandidate>,
+    /// 本轮实际切换到的新节点（仅 Switch 成功后填写）
+    pub target: Option<String>,
+    pub outcome: SelectionOutcome,
+    /// 驻留期剩余（毫秒，outcome = hold_window 时有效）
+    pub hold_remaining_ms: Option<i64>,
+    /// 常规优选所需的增益阈值（毫秒，outcome = hold_insufficient_gain 时有效）
+    pub required_gain_ms: Option<u16>,
+    /// 诊断补充（如预检改切、切换失败原因）
+    pub detail: Option<String>,
+}
+
+impl SelectionExplain {
+    fn hold(at: i64, group: String, outcome: SelectionOutcome) -> Self {
+        Self {
+            at,
+            group,
+            current: None,
+            current_light_ms: None,
+            current_hot_ms: None,
+            current_score: None,
+            current_failed: false,
+            best: None,
+            target: None,
+            outcome,
+            hold_remaining_ms: None,
+            required_gain_ms: None,
+            detail: None,
+        }
+    }
+}
+
+/// 解释层里的候选节点快照
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SelectionCandidate {
+    pub tag: String,
+    pub light_ms: Option<u16>,
+    pub hot_ms: Option<u16>,
+    pub score: u16,
+}
+
+/// 选点结果分类（解释层对外的稳定枚举，前端据此渲染文案）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionOutcome {
+    /// 常规优选切换
+    Switched,
+    /// 故障转移（当前节点已确认失效）
+    SwitchedEmergency,
+    /// 立即切换（可用性优先 / 扫池收敛 / 接管回归沿）
+    SwitchedFast,
+    /// 挂起中（批量测速 / 解锁等不可扰动场景）
+    HoldSuspended,
+    /// 挂起刚解除，本轮主动等待干净样本
+    HoldJustReleased,
+    /// 探测面成员为空
+    HoldNoMembers,
+    /// 内核不可用
+    HoldKernelUnavailable,
+    /// 顶层出口被用户手动接管（指向非托管组/节点）
+    HoldTakenOver,
+    /// 可选集为空（探测成员与内核组成员无交集）
+    HoldEmptySelectable,
+    /// 无新鲜健康候选
+    HoldNoCandidate,
+    /// 当前节点是驻留窗口内的用户手选
+    HoldPinned,
+    /// 自动切换驻留期内
+    HoldWindow,
+    /// 候选增益不足（未超过自适应阈值）
+    HoldInsufficientGain,
+    /// 当前节点已是最优候选
+    HoldAlreadyOptimal,
+    /// 预检未通过：候选真实路径不可用或收益不足
+    HoldPreflightFailed,
+    /// 预检：主实例不可达，放弃本轮切换
+    HoldPreflightKernelUnavailable,
+    /// 切换指令下发失败
+    HoldSwitchFailed,
+    /// 未分类的 Hold（理论兜底）
+    Hold,
+}
+
 /// 纯函数式决策：给定当前节点（含其延迟与失效状态）与最优候选，产出决策
 ///
 /// 抽成纯函数是为了能单测——选点逻辑是「用户网络体验」的最后一道闸，
@@ -127,6 +248,21 @@ pub enum Decision {
 ///
 /// `user_pinned` 为 true 表示当前节点是用户近期手选的（驻留窗口内）：常规优选
 /// 与立即切换均不得覆盖（仅故障转移可越过）。
+/// 常规决策被迟滞挡住的原因（解释层用；与 [`decide`] 的分支顺序一一对应）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HoldReason {
+    /// 无新鲜候选
+    NoCandidate,
+    /// 最优候选就是当前节点
+    AlreadyOptimal,
+    /// 当前节点是驻留窗口内的用户手选
+    Pinned,
+    /// 自动切换驻留期内（剩余毫秒）
+    HoldWindow { remaining_ms: i64 },
+    /// 增益未达到自适应阈值（本次所需增益）
+    InsufficientGain { required_gain_ms: u16 },
+}
+
 pub fn decide(
     current: &str,
     current_rtt: Option<u16>,
@@ -137,62 +273,113 @@ pub fn decide(
     now: i64,
     user_pinned: bool,
 ) -> Decision {
+    decide_explained(
+        current,
+        current_rtt,
+        current_failed,
+        best,
+        cfg,
+        last_switch_at,
+        now,
+        user_pinned,
+    )
+    .0
+}
+
+/// 与 [`decide`] 完全一致，同时返回 Hold 的具体原因（解释层用）
+pub(crate) fn decide_explained(
+    current: &str,
+    current_rtt: Option<u16>,
+    current_failed: bool,
+    best: Option<(&str, u16)>,
+    cfg: &SelectorConfig,
+    last_switch_at: Option<i64>,
+    now: i64,
+    user_pinned: bool,
+) -> (Decision, Option<HoldReason>) {
     let Some((candidate, rtt)) = best else {
         // 无新鲜候选：宁可保持当前，也不要切到陈旧数据指向的节点
-        return Decision::Hold;
+        return (Decision::Hold, Some(HoldReason::NoCandidate));
     };
     if candidate == current {
-        return Decision::Hold;
+        return (Decision::Hold, Some(HoldReason::AlreadyOptimal));
     }
 
     // 故障转移：当前节点已确认失效 → 无视迟滞与手选 pin，立刻切
     if current_failed {
-        return Decision::Switch {
-            from: current.to_string(),
-            to: candidate.to_string(),
-            rtt_ms: rtt,
-            emergency: true,
-            fast: false,
-        };
+        return (
+            Decision::Switch {
+                from: current.to_string(),
+                to: candidate.to_string(),
+                rtt_ms: rtt,
+                emergency: true,
+                fast: false,
+            },
+            None,
+        );
     }
 
     // 用户手选保护：驻留窗口内常规优选不得覆盖手选（emergency 已在上方放行）
     if user_pinned {
-        return Decision::Hold;
+        return (Decision::Hold, Some(HoldReason::Pinned));
     }
 
     // 常规优选的迟滞：驻留期
     if let Some(t) = last_switch_at {
-        if now - t < cfg.hold_ms {
-            return Decision::Hold;
+        let elapsed = now - t;
+        if elapsed < cfg.hold_ms {
+            return (
+                Decision::Hold,
+                Some(HoldReason::HoldWindow {
+                    remaining_ms: (cfg.hold_ms - elapsed).max(0),
+                }),
+            );
         }
     }
     // 常规优选的迟滞：增益不足（用 u32 避免 u16 加法溢出）。
+    // 阈值自适应：快节点保持固定下限，慢节点的噪声更大，按分数比例放大要求。
     match current_rtt {
         Some(cur) => {
-            if (rtt as u32) + (cfg.min_gain_ms as u32) > cur as u32 {
-                return Decision::Hold;
+            let gain = if cur > ADAPTIVE_GAIN_MIN_SCORE_MS {
+                cfg.min_gain_ms
+                    .max((cur as f64 * ADAPTIVE_GAIN_RATIO).round() as u16)
+            } else {
+                cfg.min_gain_ms
+            };
+            if (rtt as u32) + (gain as u32) > cur as u32 {
+                return (
+                    Decision::Hold,
+                    Some(HoldReason::InsufficientGain {
+                        required_gain_ms: gain,
+                    }),
+                );
             }
         }
         // 当前节点无新鲜基线：无从比较收益，但可用性优先——已有新鲜
         // 健康候选就立即切换，先把网通上，后续优选再收敛到最优。
         None => {
-            return Decision::Switch {
-                from: current.to_string(),
-                to: candidate.to_string(),
-                rtt_ms: rtt,
-                emergency: false,
-                fast: true,
-            };
+            return (
+                Decision::Switch {
+                    from: current.to_string(),
+                    to: candidate.to_string(),
+                    rtt_ms: rtt,
+                    emergency: false,
+                    fast: true,
+                },
+                None,
+            );
         }
     }
-    Decision::Switch {
-        from: current.to_string(),
-        to: candidate.to_string(),
-        rtt_ms: rtt,
-        emergency: false,
-        fast: false,
-    }
+    (
+        Decision::Switch {
+            from: current.to_string(),
+            to: candidate.to_string(),
+            rtt_ms: rtt,
+            emergency: false,
+            fast: false,
+        },
+        None,
+    )
 }
 
 /// 事件性升级（纯函数）：扫池收敛 / 手动接管回归沿到来、常规决策因迟滞
@@ -315,6 +502,8 @@ pub struct AutoSelector {
     convergence_armed_at: AtomicI64,
     /// 上一轮实际执行优选的策略组 tag（用于检测托管组切换沿）
     active_group: RwLock<Option<String>>,
+    /// 最近一轮决策的解释快照（无网络请求即可读取，供 UI/排障）
+    last_explain: RwLock<Option<SelectionExplain>>,
 }
 
 /// 解析目标策略组状态时的 Hold 原因
@@ -323,6 +512,16 @@ enum TargetGroupHold {
     Unavailable,
     /// 顶层指向非托管组（用户手动接管）
     TakenOver(Option<String>),
+}
+
+/// 切换预检结果
+enum PreflightOutcome {
+    /// 通过预检：实际切换目标与其主实例实测 RTT（可能不同于原评分第一名）
+    Pass { tag: String, rtt: u16 },
+    /// 已实测的候选全部失败（失败已记入节点表），尝试次数用于日志
+    NoCandidate { tried: usize },
+    /// 主实例不可达：无法区分节点故障与内核故障，本轮不得记录失败
+    KernelUnavailable,
 }
 
 impl AutoSelector {
@@ -341,6 +540,7 @@ impl AutoSelector {
             taken_over: AtomicBool::new(false),
             convergence_armed_at: AtomicI64::new(0),
             active_group: RwLock::new(None),
+            last_explain: RwLock::new(None),
         }
     }
 
@@ -559,6 +759,11 @@ impl AutoSelector {
         self.last_current.read().await.clone()
     }
 
+    /// 最近一轮选点决策的解释快照（无网络请求）
+    pub async fn last_explain(&self) -> Option<SelectionExplain> {
+        self.last_explain.read().await.clone()
+    }
+
     #[cfg(test)]
     pub async fn last_switch_for_test(&self) -> Option<i64> {
         *self.last_switch_at.read().await
@@ -584,8 +789,20 @@ impl AutoSelector {
     /// 全程持 [`Self::switch_lock`]：probe 调度 tick 与健康守卫的 emergency
     /// 切换可能并发进入，串行化保证「读-决策-写」原子，杜绝双重 PUT 连切。
     pub async fn run_once(&self) -> Decision {
+        let (d, explain) = self.run_once_inner().await;
+        *self.last_explain.write().await = Some(explain);
+        d
+    }
+
+    /// `run_once` 的实现体：返回决策的同时产出可解释快照
+    async fn run_once_inner(&self) -> (Decision, SelectionExplain) {
+        let now = now_ms();
+        let mut ex = {
+            let cfg = self.cfg_snapshot().await;
+            SelectionExplain::hold(now, cfg.group_tag.clone(), SelectionOutcome::HoldSuspended)
+        };
         if self.is_suspended() {
-            return Decision::Hold;
+            return (Decision::Hold, ex);
         }
         // 挂起刚解除的那一轮不选点，并顺手把驻留期重新上弦。
         //
@@ -600,18 +817,18 @@ impl AutoSelector {
             .just_released
             .swap(false, std::sync::atomic::Ordering::Relaxed)
         {
-            let now = now_ms();
             *self.last_switch_at.write().await = Some(now);
             log::debug!("[selector] 挂起刚解除：本轮不选点并重新上弦驻留期，等干净样本");
-            return Decision::Hold;
+            ex.outcome = SelectionOutcome::HoldJustReleased;
+            return (Decision::Hold, ex);
         }
         let _switch_guard = self.switch_lock.lock().await;
-        let now = now_ms();
         let cfg = self.cfg_snapshot().await;
         let members = self.members.read().await.clone();
         if members.is_empty() {
             log::debug!("[selector] Hold：探测面成员为空");
-            return Decision::Hold;
+            ex.outcome = SelectionOutcome::HoldNoMembers;
+            return (Decision::Hold, ex);
         }
 
         // 当前目标组与选中节点以内核为准（用户可能手动切过）；非托管接管或内核不可用则本轮不动
@@ -626,13 +843,19 @@ impl AutoSelector {
                             root_now.as_deref().unwrap_or("?")
                         );
                     }
-                    return Decision::Hold;
+                    ex.outcome = SelectionOutcome::HoldTakenOver;
+                    ex.detail = root_now
+                        .map(|root| format!("顶层 {} 当前指向 {}", cfg.root_group, root));
+                    return (Decision::Hold, ex);
                 }
                 Err(TargetGroupHold::Unavailable) => {
                     log::debug!("[selector] Hold：内核托管优选组状态不可用");
-                    return Decision::Hold;
+                    ex.outcome = SelectionOutcome::HoldKernelUnavailable;
+                    return (Decision::Hold, ex);
                 }
             };
+        ex.group = target_group.clone();
+        ex.current = Some(current.clone());
         *self.last_current.write().await = Some(current.clone());
         let returned_from_takeover = self.taken_over.swap(false, Ordering::Relaxed);
         let group_switched = {
@@ -665,12 +888,18 @@ impl AutoSelector {
                 members.len(),
                 group_members.len()
             );
-            return Decision::Hold;
+            ex.outcome = SelectionOutcome::HoldEmptySelectable;
+            ex.detail = Some(format!(
+                "探测成员 {} 与内核组成员 {} 无交集",
+                members.len(),
+                group_members.len()
+            ));
+            return (Decision::Hold, ex);
         }
 
-        // 当前节点的新鲜等效评分 + 是否已被探测确认失效；最优候选同时保留真实延迟与等效评分
+        // 当前节点的新鲜等效评分 + 是否已被探测确认失效；候选按等效评分排名
         // （迟滞比较双方必须同口径，最终日志与 Decision 对外仍呈现真实 RTT）
-        let (current_score, current_failed, best_scored) = {
+        let (current_score, current_failed, ranked, current_detail, best_detail) = {
             let t = self.table.read().await;
             let node = t.get(&current);
             let cur = t
@@ -679,24 +908,43 @@ impl AutoSelector {
             // 「最近一次探测失败」才是失效判据（last_probe_failed）。
             // 不能用 rtt.is_none()：从未探测过的新节点同样为 None。
             let failed = node.map(|n| n.last_probe_failed()).unwrap_or(false);
-            let mut b = t.best_of_scored(&selectable, now, cfg.fresh_ms);
+            let mut r = t.ranked_scored(&selectable, now, cfg.fresh_ms);
             // 紧急回退：当前节点已确认失效、且没有新鲜健康候选时，不能困守
             // 死节点（旧行为直接 Hold → 守卫报「已失效但无健康候选，保持当前」，
             // 用户在整个候选池枯竭期 100% 断网）。退而求其次：陈旧成功 >
             // 从未探测（见 table::emergency_candidate）；应急切换不受迟滞
             // 与增益阈值约束（decide 的 current_failed 分支）。
             // rtt 以 0 占位（未探测节点无历史延迟），仅用于日志展示。
-            if b.is_none() && failed {
-                b = t
-                    .emergency_candidate(&selectable, now, cfg.fresh_ms * EMERGENCY_STALE_FACTOR)
-                    .map(|tag| (tag, 0, 0));
+            if r.is_empty() && failed {
+                if let Some(tag) =
+                    t.emergency_candidate(&selectable, now, cfg.fresh_ms * EMERGENCY_STALE_FACTOR)
+                {
+                    r.push((tag, 0, 0));
+                }
             }
-            (cur, failed, b)
+            let cur_detail = t.score_detail(&current, now, cfg.fresh_ms);
+            let best_detail = r.first().map(|(tag, _, _)| t.score_detail(tag, now, cfg.fresh_ms));
+            (cur, failed, r, cur_detail, best_detail)
         };
+        ex.current_light_ms = current_detail.light_ms;
+        ex.current_hot_ms = current_detail.hot_ms;
+        ex.current_score = current_score;
+        ex.current_failed = current_failed;
+
+        let best_scored = ranked.first().cloned();
         let best_score_ref = best_scored
             .as_ref()
             .map(|(tag, _, score)| (tag.as_str(), *score));
         let best_real_rtt = best_scored.as_ref().map(|(_, real_rtt, _)| *real_rtt);
+        if let Some((tag, _, score)) = &best_scored {
+            let detail = best_detail.unwrap_or_default();
+            ex.best = Some(SelectionCandidate {
+                tag: tag.clone(),
+                light_ms: detail.light_ms,
+                hot_ms: detail.hot_ms,
+                score: *score,
+            });
+        }
         if best_scored.is_none() {
             if !self.no_candidate_logged.swap(true, Ordering::Relaxed) {
                 log::debug!(
@@ -741,7 +989,7 @@ impl AutoSelector {
                 }
             };
 
-        let d = decide(
+        let (raw, hold_reason) = decide_explained(
             &current,
             current_score,
             current_failed,
@@ -755,12 +1003,31 @@ impl AutoSelector {
         // 事件性升级：扫池收敛 / 手动接管回归沿 / 切换托管策略组到来，而常规决策因迟滞 Hold
         // 时，直接切到全局最优（fast 语义：先保可用/回归即用最优）。
         let mut d = upgrade_hold_for_event(
-            &d,
+            &raw,
             convergence_ready || returned_from_takeover || group_switched,
             user_pinned,
             best_score_ref,
             &current,
         );
+        ex.outcome = match &d {
+            Decision::Switch { emergency: true, .. } => SelectionOutcome::SwitchedEmergency,
+            Decision::Switch { fast: true, .. } => SelectionOutcome::SwitchedFast,
+            Decision::Switch { .. } => SelectionOutcome::Switched,
+            Decision::Hold => match hold_reason {
+                Some(HoldReason::NoCandidate) => SelectionOutcome::HoldNoCandidate,
+                Some(HoldReason::AlreadyOptimal) => SelectionOutcome::HoldAlreadyOptimal,
+                Some(HoldReason::Pinned) => SelectionOutcome::HoldPinned,
+                Some(HoldReason::HoldWindow { remaining_ms }) => {
+                    ex.hold_remaining_ms = Some(remaining_ms);
+                    SelectionOutcome::HoldWindow
+                }
+                Some(HoldReason::InsufficientGain { required_gain_ms }) => {
+                    ex.required_gain_ms = Some(required_gain_ms);
+                    SelectionOutcome::HoldInsufficientGain
+                }
+                None => SelectionOutcome::Hold,
+            },
+        };
         // 决策结果中的 rtt_ms 始终对外呈现真实延迟（而非加权等效分）
         if let Decision::Switch { ref mut rtt_ms, .. } = d {
             if let Some(real) = best_real_rtt {
@@ -768,15 +1035,59 @@ impl AutoSelector {
             }
         }
 
+        // 切换前预检：经主实例实测候选的真实路径延迟。轻平面快的节点在用户
+        // 真实内核上可能完全不可用（实测多次切换后 5~8 秒内即被守卫判死），
+        // 预检把这类失败挡在切换之前，失败候选顺延到下一名。
+        if let Decision::Switch { emergency, fast, .. } = &d {
+            let require_gain = !emergency && !fast;
+            match self
+                .preflight_candidates(&ranked, &current, require_gain, &cfg)
+                .await
+            {
+                PreflightOutcome::Pass { tag, rtt } => {
+                    if let Decision::Switch { to, rtt_ms, .. } = &mut d {
+                        if *to != tag {
+                            log::info!("[selector] 预检：原候选 {} 未通过，改切 {}", to, tag);
+                            ex.detail = Some(format!(
+                                "原评分第一 {} 未通过真实路径预检，改切 {}",
+                                to, tag
+                            ));
+                        }
+                        *to = tag;
+                        *rtt_ms = rtt;
+                    }
+                }
+                PreflightOutcome::NoCandidate { tried } => {
+                    log::warn!(
+                        "[selector] 预检：{} 个候选真实路径均不可用，本轮保持当前 {}",
+                        tried,
+                        current
+                    );
+                    ex.outcome = SelectionOutcome::HoldPreflightFailed;
+                    ex.detail = Some(format!("{} 个候选未通过真实路径预检", tried));
+                    return (Decision::Hold, ex);
+                }
+                PreflightOutcome::KernelUnavailable => {
+                    log::debug!("[selector] 预检：主实例不可达，本轮放弃切换");
+                    ex.outcome = SelectionOutcome::HoldPreflightKernelUnavailable;
+                    ex.detail = Some("主实例不可达，无法区分节点故障与内核故障".to_string());
+                    return (Decision::Hold, ex);
+                }
+            }
+        }
+
         if let Decision::Switch { from, to, rtt_ms, emergency, fast } = &d {
             match self.client.select_node(&target_group, to).await {
                 Ok(()) => {
-                    *self.last_switch_at.write().await = Some(now);
+                    // 预检可能耗时数秒，记账用下发完成时刻，避免驻留期被提前起算
+                    let switch_at = now_ms();
+                    *self.last_switch_at.write().await = Some(switch_at);
                     // 同步更新最近观测到的当前选择：避免外层 run_selection 紧接着读
                     // last_seen_current() 仍拿到切换前的旧节点并误将死节点重新 touch_active
                     *self.last_current.write().await = Some(to.clone());
                     // 切换成功即作废该组的手选 pin（内核选择已变，pin 失去对象）
                     self.user_pins.write().await.remove(&target_group);
+                    ex.target = Some(to.clone());
                     if *emergency {
                         // 仅在故障转移（当前节点已确认失效）时定向切断仍挂在旧节点上的连接；
                         // 常规优选与 fast 切换保留存量健康连接，避免长连接被无故打断。
@@ -785,8 +1096,8 @@ impl AutoSelector {
                         self.client.cleanup_failed_outbound_connections(from).await;
                         {
                             let mut t = self.table.write().await;
-                            t.demote_failed_active(from, super::table::FailureClass::Unknown, now);
-                            t.pin_active_deferred(to, now);
+                            t.demote_failed_active(from, super::table::FailureClass::Unknown, switch_at);
+                            t.pin_active_deferred(to, switch_at);
                         }
                         if *rtt_ms == 0 {
                             log::warn!(
@@ -795,6 +1106,7 @@ impl AutoSelector {
                                 current,
                                 to
                             );
+                            ex.detail = Some("无新鲜健康候选，尝试陈旧/未探测节点".to_string());
                         } else {
                             log::warn!(
                                 "[selector] 故障转移：{} 已失效，{} -> {}（{}ms）",
@@ -827,11 +1139,13 @@ impl AutoSelector {
                     // 不重试是刻意的——下一轮 tick 会再决策，避免在此处
                     // 阻塞调度循环（若内核正在重启，重试也只会连续失败）。
                     log::warn!("[selector] 切换到 {} 失败: {}", to, e);
-                    return Decision::Hold;
+                    ex.outcome = SelectionOutcome::HoldSwitchFailed;
+                    ex.detail = Some(format!("切换指令下发失败: {}", e));
+                    return (Decision::Hold, ex);
                 }
             }
         }
-        d
+        (d, ex)
     }
 
     /// 选出最优但不下发（供前端「推荐节点」展示）
@@ -840,6 +1154,124 @@ impl AutoSelector {
         let fresh_ms = self.cfg.read().await.fresh_ms;
         let t = self.table.read().await;
         t.best_of(&members, now_ms(), fresh_ms)
+    }
+
+    /// 切换前预检：按评分从优到劣并发实测候选在主实例上的真实路径延迟
+    ///
+    /// 排序按预检前的等效评分；首个通过者即切换目标。失败分类：
+    /// - 内核应答但节点不可用 → 记入节点表（作废延迟 + 退避）后尝试下一候选；
+    /// - 传输层失败 / 预检超时 → 只有**全部**候选都是此类时才判定主实例
+    ///   不可达（本轮不切、不记失败）；否则视为候选自身问题，记失败后继续。
+    ///
+    /// `require_gain` 为真时，预检延迟写回评分后复核「比当前快 min_gain」，
+    /// 收益不足的候选被跳过——防止测试面虚快、真实路径反而不如当前的节点。
+    async fn preflight_candidates(
+        &self,
+        ranked: &[(String, u16, u16)],
+        current: &str,
+        require_gain: bool,
+        cfg: &SelectorConfig,
+    ) -> PreflightOutcome {
+        let candidates: Vec<String> = ranked
+            .iter()
+            .map(|(tag, _, _)| tag.clone())
+            .filter(|tag| tag != current)
+            .take(PREFLIGHT_CANDIDATES)
+            .collect();
+        if candidates.is_empty() {
+            return PreflightOutcome::NoCandidate { tried: 0 };
+        }
+
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, tag) in candidates.iter().cloned().enumerate() {
+            let client = self.client.clone();
+            let url = cfg.probe_url.clone();
+            let timeout_ms = cfg.preflight_timeout_ms;
+            set.spawn(async move {
+                // 外层预算略大于内核 URL 测试预算：让真死节点的 503 先回来，
+                // 而不是把「内核卡住」误判成「节点失败」
+                let res = tokio::time::timeout(
+                    std::time::Duration::from_millis(timeout_ms + 500),
+                    client.get_node_delay_typed(&tag, &url, timeout_ms),
+                )
+                .await;
+                (idx, tag, res)
+            });
+        }
+
+        let mut results: Vec<(usize, String, Result<u16, DelayTestError>)> = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok((idx, tag, Ok(Ok(rtt)))) => results.push((idx, tag, Ok(rtt))),
+                Ok((idx, tag, Ok(Err(e)))) => results.push((idx, tag, Err(e))),
+                Ok((idx, tag, Err(_elapsed))) => {
+                    results.push((idx, tag, Err(DelayTestError::Transport("预检超时".into()))))
+                }
+                Err(join_err) => log::warn!("[selector] 预检任务异常: {}", join_err),
+            }
+        }
+        results.sort_by_key(|(idx, _, _)| *idx);
+        let tried = results.len();
+        let mut node_answered = 0usize;
+
+        for (_, tag, res) in results {
+            match res {
+                Ok(rtt) => {
+                    node_answered += 1;
+                    let observed_at = now_ms();
+                    {
+                        let mut t = self.table.write().await;
+                        if let Some(n) = t.get_mut(&tag) {
+                            n.record_hot_rtt(rtt, observed_at);
+                        }
+                    }
+                    if require_gain {
+                        let (cur_score, cand_score) = {
+                            let t = self.table.read().await;
+                            (
+                                t.effective_score_for(current, observed_at, cfg.fresh_ms)
+                                    .map(|(_, s)| s),
+                                t.effective_score_for(&tag, observed_at, cfg.fresh_ms)
+                                    .map(|(_, s)| s),
+                            )
+                        };
+                        if let (Some(cur), Some(cand)) = (cur_score, cand_score) {
+                            if (cand as u32) + (cfg.min_gain_ms as u32) > cur as u32 {
+                                log::info!(
+                                    "[selector] 预检：{} 真实路径 {}ms（等效 {}ms），相对当前 {} 的 {}ms 获益不足，跳过",
+                                    tag,
+                                    rtt,
+                                    cand,
+                                    current,
+                                    cur
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    return PreflightOutcome::Pass { tag, rtt };
+                }
+                Err(DelayTestError::NodeFailure { status, .. }) => {
+                    node_answered += 1;
+                    let class = match status {
+                        Some(504) => super::table::FailureClass::Timeout,
+                        Some(503) => super::table::FailureClass::Unreachable,
+                        _ => super::table::FailureClass::Unknown,
+                    };
+                    let mut t = self.table.write().await;
+                    if let Some(n) = t.get_mut(&tag) {
+                        n.record_failure(class, now_ms());
+                    }
+                }
+                Err(DelayTestError::Transport(_)) => {}
+            }
+        }
+
+        if tried > 0 && node_answered == 0 {
+            PreflightOutcome::KernelUnavailable
+        } else {
+            PreflightOutcome::NoCandidate { tried }
+        }
     }
 }
 
@@ -905,8 +1337,60 @@ mod tests {
 
     #[test]
     fn gain_exactly_at_threshold_switches() {
-        // 800-750=50 == min_gain_ms：边界上应切
+        // cur=200（固定阈值区间内）：200-150=50 == min_gain_ms，边界上应切
+        let d = decide("A", Some(200), false, Some(("B", 150)), &cfg(), None, NOW, false);
+        assert!(matches!(d, Decision::Switch { .. }));
+    }
+
+    #[test]
+    fn hold_reasons_distinguish_no_candidate_optimal_pin_window_and_gain() {
+        let (d, r) = decide_explained("A", Some(100), false, None, &cfg(), None, NOW, false);
+        assert_eq!((d, r), (Decision::Hold, Some(HoldReason::NoCandidate)));
+
+        let (_, r) =
+            decide_explained("A", Some(100), false, Some(("A", 100)), &cfg(), None, NOW, false);
+        assert_eq!(r, Some(HoldReason::AlreadyOptimal));
+
+        let (_, r) =
+            decide_explained("A", Some(900), false, Some(("B", 200)), &cfg(), Some(NOW), NOW, true);
+        assert_eq!(r, Some(HoldReason::Pinned), "手选 pin 必须可解释");
+
+        let (_, r) = decide_explained(
+            "A",
+            Some(900),
+            false,
+            Some(("B", 200)),
+            &cfg(),
+            Some(NOW - 60_000),
+            NOW,
+            false,
+        );
+        assert_eq!(
+            r,
+            Some(HoldReason::HoldWindow {
+                remaining_ms: cfg().hold_ms - 60_000
+            }),
+            "驻留期 Hold 必须带剩余时间"
+        );
+
+        let (_, r) =
+            decide_explained("A", Some(800), false, Some(("B", 770)), &cfg(), None, NOW, false);
+        assert_eq!(
+            r,
+            Some(HoldReason::InsufficientGain {
+                required_gain_ms: 120
+            }),
+            "增益不足 Hold 必须带所需阈值（慢节点的自适应值）"
+        );
+    }
+
+    #[test]
+    fn slow_current_requires_proportional_gain() {
+        // cur=800：自适应阈值 max(50, 800×15%=120)，只快 50ms 不够
         let d = decide("A", Some(800), false, Some(("B", 750)), &cfg(), None, NOW, false);
+        assert_eq!(d, Decision::Hold);
+        // 恰好快 120ms 达到自适应阈值
+        let d = decide("A", Some(800), false, Some(("B", 680)), &cfg(), None, NOW, false);
         assert!(matches!(d, Decision::Switch { .. }));
     }
 
@@ -1308,6 +1792,26 @@ mod tests {
         assert!(!sel.is_suspended(), "句柄 drop 即解除");
     }
 
+    /// 解释层：Hold 的原因必须被记录下来（无内核/无网络也能读）
+    #[tokio::test]
+    async fn explain_records_hold_reason_without_network() {
+        let table = Arc::new(RwLock::new(ProbeTable::new()));
+        let sel = AutoSelector::new(cfg(), table);
+        assert!(matches!(sel.run_once().await, Decision::Hold));
+        let ex = sel.last_explain().await.expect("每轮决策都必须留下解释");
+        assert_eq!(ex.outcome, SelectionOutcome::HoldNoMembers);
+        assert_eq!(ex.group, "auto");
+        assert!(ex.current.is_none(), "尚未读到内核选择时 current 为空");
+
+        let held = sel.acquire_suspend(Suspend::Full);
+        assert!(matches!(sel.run_once().await, Decision::Hold));
+        assert_eq!(
+            sel.last_explain().await.unwrap().outcome,
+            SelectionOutcome::HoldSuspended
+        );
+        drop(held);
+    }
+
     #[test]
     fn suspend_flag_defaults_off() {
         let table = Arc::new(RwLock::new(ProbeTable::new()));
@@ -1479,6 +1983,7 @@ mod tests {
     async fn spawn_mock_clash_server(
         current_node: Arc<std::sync::Mutex<String>>,
         deleted_conns: Arc<std::sync::Mutex<Vec<String>>>,
+        delays: Arc<std::sync::Mutex<HashMap<String, u16>>>,
     ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -1492,6 +1997,7 @@ mod tests {
                 };
                 let current_node = current_node.clone();
                 let deleted_conns = deleted_conns.clone();
+                let delays = delays.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
@@ -1509,7 +2015,7 @@ mod tests {
                         let body = serde_json::json!({
                             "proxies": {
                                 "proxy": { "type": "Selector", "now": "auto", "all": ["auto"] },
-                                "auto": { "type": "Selector", "now": cur, "all": ["NodeA", "NodeB"] }
+                                "auto": { "type": "Selector", "now": cur, "all": ["NodeA", "NodeB", "NodeC"] }
                             }
                         })
                         .to_string();
@@ -1518,6 +2024,32 @@ mod tests {
                             body.len(),
                             body
                         )
+                    } else if method == "GET" && path.starts_with("/proxies/") && path.contains("/delay") {
+                        let raw = path
+                            .trim_start_matches("/proxies/")
+                            .split('/')
+                            .next()
+                            .unwrap_or("");
+                        let tag = urlencoding::decode(raw)
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|_| raw.to_string());
+                        let delay = delays.lock().unwrap().get(&tag).copied().unwrap_or(200);
+                        // 0 表示该节点在主实例上不可用（预检应把它判失败）
+                        if delay == 0 {
+                            let body = serde_json::json!({ "message": "timeout" }).to_string();
+                            format!(
+                                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        } else {
+                            let body = serde_json::json!({ "delay": delay }).to_string();
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        }
                     } else if method == "PUT" && path == "/proxies/auto" {
                         if let Some((_, body)) = req.split_once("\r\n\r\n") {
                             if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
@@ -1561,8 +2093,12 @@ mod tests {
         let now = now_ms();
         let current_node = Arc::new(std::sync::Mutex::new("NodeA".to_string()));
         let deleted_conns = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let delays = Arc::new(std::sync::Mutex::new(HashMap::from([
+            ("NodeA".to_string(), 300u16),
+            ("NodeB".to_string(), 100u16),
+        ])));
         let (addr, server) =
-            spawn_mock_clash_server(current_node.clone(), deleted_conns.clone()).await;
+            spawn_mock_clash_server(current_node.clone(), deleted_conns.clone(), delays).await;
 
         let mut t = ProbeTable::new();
         let members = vec!["NodeA".to_string(), "NodeB".to_string()];
@@ -1620,8 +2156,12 @@ mod tests {
         let now = now_ms();
         let current_node = Arc::new(std::sync::Mutex::new("NodeA".to_string()));
         let deleted_conns = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let delays = Arc::new(std::sync::Mutex::new(HashMap::from([
+            ("NodeA".to_string(), 180u16),
+            ("NodeB".to_string(), 200u16),
+        ])));
         let (addr, server) =
-            spawn_mock_clash_server(current_node.clone(), deleted_conns).await;
+            spawn_mock_clash_server(current_node.clone(), deleted_conns, delays).await;
 
         let mut t = ProbeTable::new();
         let members = vec!["NodeA".to_string(), "NodeB".to_string()];
@@ -1659,6 +2199,7 @@ mod tests {
         root_now: Arc<std::sync::Mutex<String>>,
         group_state: Arc<std::sync::Mutex<HashMap<String, (String, Vec<String>)>>>,
         put_calls: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        delays: Arc<std::sync::Mutex<HashMap<String, u16>>>,
     ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -1673,6 +2214,7 @@ mod tests {
                 let root_now = root_now.clone();
                 let group_state = group_state.clone();
                 let put_calls = put_calls.clone();
+                let delays = delays.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
@@ -1706,6 +2248,32 @@ mod tests {
                             body.len(),
                             body
                         )
+                    } else if method == "GET" && path.starts_with("/proxies/") && path.contains("/delay") {
+                        let raw = path
+                            .trim_start_matches("/proxies/")
+                            .split('/')
+                            .next()
+                            .unwrap_or("");
+                        let tag = urlencoding::decode(raw)
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|_| raw.to_string());
+                        let delay = delays.lock().unwrap().get(&tag).copied().unwrap_or(120);
+                        // 0 表示该节点在主实例上不可用（预检应把它判失败）
+                        if delay == 0 {
+                            let body = serde_json::json!({ "message": "timeout" }).to_string();
+                            format!(
+                                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        } else {
+                            let body = serde_json::json!({ "delay": delay }).to_string();
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        }
                     } else if method == "PUT" && path.starts_with("/proxies/") {
                         let encoded_group = path.trim_start_matches("/proxies/");
                         let decoded_group = urlencoding::decode(encoded_group)
@@ -1756,10 +2324,16 @@ mod tests {
         );
         let group_state = Arc::new(std::sync::Mutex::new(init_groups));
         let put_calls = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let delays = Arc::new(std::sync::Mutex::new(HashMap::from([
+            ("NodeA".to_string(), 400u16),
+            ("NodeB".to_string(), 120u16),
+            ("NodeC".to_string(), 350u16),
+        ])));
         let (addr, server) = spawn_multi_group_mock_clash_server(
             root_now.clone(),
             group_state.clone(),
             put_calls.clone(),
+            delays,
         )
         .await;
 
@@ -1848,10 +2422,16 @@ mod tests {
         );
         let group_state = Arc::new(std::sync::Mutex::new(init_groups));
         let put_calls = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let delays = Arc::new(std::sync::Mutex::new(HashMap::from([
+            ("NodeA".to_string(), 400u16),
+            ("NodeB".to_string(), 120u16),
+            ("NodeC".to_string(), 120u16),
+        ])));
         let (addr, server) = spawn_multi_group_mock_clash_server(
             root_now,
             group_state,
             put_calls,
+            delays,
         )
         .await;
 
@@ -1902,6 +2482,124 @@ mod tests {
                 "兜底轮换不得立即把刚淘汰的 NodeA 弹回"
             );
         }
+
+        server.abort();
+        client.invalidate_proxies_snapshot();
+    }
+
+    #[tokio::test]
+    async fn preflight_skips_candidate_dead_on_real_path_and_switches_to_next() {
+        let now = now_ms();
+        let current_node = Arc::new(std::sync::Mutex::new("NodeA".to_string()));
+        let deleted_conns = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let delays = Arc::new(std::sync::Mutex::new(HashMap::from([
+            ("NodeA".to_string(), 300u16),
+            ("NodeB".to_string(), 0u16), // 轻平面最快，但主实例真实路径不可用
+            ("NodeC".to_string(), 160u16),
+        ])));
+        let (addr, server) =
+            spawn_mock_clash_server(current_node.clone(), deleted_conns, delays).await;
+
+        let mut t = ProbeTable::new();
+        let members = vec!["NodeA".to_string(), "NodeB".to_string(), "NodeC".to_string()];
+        t.reset_to(&members, now);
+        t.get_mut("NodeA").unwrap().record_success(300, now);
+        t.get_mut("NodeB").unwrap().record_success(90, now);
+        t.get_mut("NodeC").unwrap().record_success(150, now);
+        let table = Arc::new(RwLock::new(t));
+
+        let client = Arc::new(ClashApiClient::new(Some(format!("http://{}", addr))));
+        client.invalidate_proxies_snapshot();
+        let sel = AutoSelector::new(cfg(), table.clone()).with_client(client.clone());
+        sel.set_members(members).await;
+        sel.disarm_convergence_for_test();
+
+        let d = sel.run_once().await;
+        assert!(
+            matches!(d, Decision::Switch { ref from, ref to, rtt_ms: 160, emergency: false, .. } if from == "NodeA" && to == "NodeC"),
+            "预检应跳过真实路径失败的 NodeB 并改切 NodeC，实际 {:?}",
+            d
+        );
+        {
+            let tbl = table.read().await;
+            assert!(
+                tbl.get("NodeB").unwrap().last_probe_failed(),
+                "预检失败的候选必须记入节点表"
+            );
+            assert_eq!(
+                tbl.get("NodeC").unwrap().hot_rtt(now_ms()),
+                Some(160),
+                "通过预检的候选应写入热路径观测"
+            );
+        }
+        let ex = sel.last_explain().await.expect("切换必须留下解释");
+        assert_eq!(ex.outcome, SelectionOutcome::Switched);
+        assert_eq!(ex.current.as_deref(), Some("NodeA"));
+        assert_eq!(ex.target.as_deref(), Some("NodeC"));
+        assert_eq!(
+            ex.best.as_ref().map(|b| b.tag.as_str()),
+            Some("NodeB"),
+            "解释里的 best 是预检前的评分第一"
+        );
+        assert_eq!(
+            ex.best.as_ref().and_then(|b| b.light_ms),
+            Some(90),
+            "候选必须同时暴露轻平面口径"
+        );
+        assert!(
+            ex.detail.as_deref().unwrap_or_default().contains("改切"),
+            "预检改切原因必须可解释: {:?}",
+            ex.detail
+        );
+
+        server.abort();
+        client.invalidate_proxies_snapshot();
+    }
+
+    #[tokio::test]
+    async fn preflight_rejects_candidate_whose_real_path_is_slower_than_current() {
+        let now = now_ms();
+        let current_node = Arc::new(std::sync::Mutex::new("NodeA".to_string()));
+        let deleted_conns = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let delays = Arc::new(std::sync::Mutex::new(HashMap::from([
+            ("NodeA".to_string(), 200u16),
+            ("NodeB".to_string(), 280u16), // 轻平面 90ms 虚快，真实路径比当前还慢
+        ])));
+        let (addr, server) =
+            spawn_mock_clash_server(current_node.clone(), deleted_conns, delays).await;
+
+        let mut t = ProbeTable::new();
+        let members = vec!["NodeA".to_string(), "NodeB".to_string()];
+        t.reset_to(&members, now);
+        t.get_mut("NodeA").unwrap().record_success(200, now);
+        t.get_mut("NodeB").unwrap().record_success(90, now);
+        let table = Arc::new(RwLock::new(t));
+
+        let client = Arc::new(ClashApiClient::new(Some(format!("http://{}", addr))));
+        client.invalidate_proxies_snapshot();
+        let sel = AutoSelector::new(cfg(), table.clone()).with_client(client.clone());
+        sel.set_members(members.clone()).await;
+        sel.disarm_convergence_for_test();
+
+        // 常规决策认为 NodeB(90ms) 比当前快 110ms；预检发现真实路径 280ms，应放弃切换
+        let d = sel.run_once().await;
+        assert_eq!(d, Decision::Hold, "预检证明无收益时必须保持当前");
+        {
+            let tbl = table.read().await;
+            assert_eq!(tbl.get("NodeB").unwrap().hot_rtt(now_ms()), Some(280));
+            assert_eq!(
+                tbl.best_of(&members, now_ms(), cfg().fresh_ms).map(|(tag, _)| tag),
+                Some("NodeA".to_string()),
+                "热路径观测写回后当前节点应重新成为最优"
+            );
+        }
+        let ex = sel.last_explain().await.unwrap();
+        assert_eq!(
+            ex.outcome,
+            SelectionOutcome::HoldPreflightFailed,
+            "预检拒绝切换必须可解释（而非泛泛的 Hold）"
+        );
+        assert!(ex.detail.is_some());
 
         server.abort();
         client.invalidate_proxies_snapshot();

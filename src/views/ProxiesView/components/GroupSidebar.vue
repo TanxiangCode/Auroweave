@@ -11,6 +11,7 @@ import SvgIcon from "@/components/common/SvgIcon.vue";
 import type { ProxyGroup } from "@/types";
 import { useProxyStore } from "@/stores/proxy.store";
 import { regionName as regionDisplayName, groupDisplayName } from "@/utils/region";
+import { dualLatencyText, explainOutcomeText } from "@/views/ProxiesView/utils/proxy-page";
 
 const props = defineProps<{
   /** 系统分组列表 */
@@ -44,10 +45,29 @@ const groupSearch = ref("");
 const proxyStore = useProxyStore();
 const pipelineStatus = computed(() => proxyStore.pipelineStatus);
 
-/** 自动优选诊断徽标文案（候选池规模 + 守卫观测） */
+/** 自动优选诊断徽标文案（最近决策 + 候选池规模 + 守卫观测） */
 const autoHealthTitle = computed(() => {
   const s = pipelineStatus.value;
   if (!s) return "";
+  const lines: string[] = [];
+  const sel = s.selection;
+  if (sel) {
+    const outcome = explainOutcomeText(sel);
+    if (outcome) lines.push(`自动选点：${outcome}`);
+    if (sel.target && sel.target !== sel.current) {
+      lines.push(`已切到 ${sel.target}`);
+    }
+    if (sel.current) {
+      lines.push(
+        `当前 ${sel.current}${dualLatencyText(sel.current_light_ms, sel.current_hot_ms)}`
+      );
+    }
+    if (sel.best && sel.best.tag !== sel.current) {
+      lines.push(
+        `最优候选 ${sel.best.tag}${dualLatencyText(sel.best.light_ms, sel.best.hot_ms)}`
+      );
+    }
+  }
   const parts: string[] = [];
   if (!s.managing_effective && s.guard_host_group) {
     parts.push(`当前出口经「${s.guard_host_group}」组，不受自动优选管理`);
@@ -59,7 +79,8 @@ const autoHealthTitle = computed(() => {
   if (s.window_fail_ratio > 0) {
     parts.push(`30s 窗口失败率 ${(s.window_fail_ratio * 100).toFixed(0)}%`);
   }
-  return parts.join(" · ");
+  lines.push(parts.join(" · "));
+  return lines.join("\n");
 });
 
 const filteredSystemGroups = computed(() => {

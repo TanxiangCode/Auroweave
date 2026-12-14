@@ -37,6 +37,54 @@ export async function selectGroupNode(
   return invokeWithTimeout<ApiResponse<void>>("proxy_select_node", { groupTag, nodeTag });
 }
 
+/** 自动选点解释层：候选节点快照 */
+export interface SelectionCandidate {
+  tag: string;
+  /** 轻平面测试延迟（节点卡片默认展示口径） */
+  light_ms: number | null;
+  /** 主实例真实路径延迟（守卫/预检实测） */
+  hot_ms: number | null;
+  score: number;
+}
+
+/** 自动选点结果分类（与后端 SelectionOutcome 一一对应） */
+export type SelectionOutcome =
+  | "switched"
+  | "switched_emergency"
+  | "switched_fast"
+  | "hold_suspended"
+  | "hold_just_released"
+  | "hold_no_members"
+  | "hold_kernel_unavailable"
+  | "hold_taken_over"
+  | "hold_empty_selectable"
+  | "hold_no_candidate"
+  | "hold_pinned"
+  | "hold_window"
+  | "hold_insufficient_gain"
+  | "hold_already_optimal"
+  | "hold_preflight_failed"
+  | "hold_preflight_kernel_unavailable"
+  | "hold_switch_failed"
+  | "hold";
+
+/** 最近一轮自动选点的决策解释（后端 SelectionExplain） */
+export interface SelectionExplain {
+  at: number;
+  group: string;
+  current: string | null;
+  current_light_ms: number | null;
+  current_hot_ms: number | null;
+  current_score: number | null;
+  current_failed: boolean;
+  best: SelectionCandidate | null;
+  target: string | null;
+  outcome: SelectionOutcome;
+  hold_remaining_ms: number | null;
+  required_gain_ms: number | null;
+  detail: string | null;
+}
+
 /** 优选管线状态快照（后端 proxy_get_pipeline_status） */
 export interface PipelineStatus {
   /** 探测面健康节点数（新鲜且成功） */
@@ -55,6 +103,8 @@ export interface PipelineStatus {
   consecutive_fails: number;
   /** 守卫窗口失败率（0.0 ~ 1.0） */
   window_fail_ratio: number;
+  /** 最近一轮自动选点解释（未跑过一轮时为 null） */
+  selection: SelectionExplain | null;
 }
 
 /**

@@ -434,12 +434,31 @@ pub struct NodeProbe {
     /// 最近一次吞吐测速时间戳（毫秒；用于计算时间衰减）
     #[serde(default)]
     pub speed_tested_at: Option<i64>,
-    /// 近期故障转移时间戳列表（毫秒，仅内存态，用于计算不稳定度惩罚）
+    /// 节点在线可靠性估计 p(成功)（仅内存态，0..1；新节点从先验起步）
+    ///
+    /// 每次探测成功/失败都按 EWMA 更新，并按时间向先验衰减。相比「每次故障
+    /// 转移 +80ms」的加性记账，它同时表达「失败频率」与「恢复程度」：偶发
+    /// 超时只造成小幅下降，连续成功会自然回升；订阅整批换新后新节点直接
+    /// 从先验起步，不依赖任何历史。
     #[serde(skip)]
-    pub recent_failovers: Vec<i64>,
+    pub p_ok: f32,
+    /// p_ok 最近一次更新时间（毫秒）
+    #[serde(skip)]
+    pub p_ok_at: Option<i64>,
     /// 节点协议类型（小写，如 "hysteria2" / "vless" / "anytls"，仅内存态用于协议级连续翻车退避）
     #[serde(skip)]
     pub protocol: Option<String>,
+    /// 主实例真实路径 RTT 的 EWMA（毫秒，仅内存态）
+    ///
+    /// 与 `rtt_samples`（轻平面复用连接样本）分开记账：轻平面测的是测试内核里
+    /// 的热连接，主实例测的是用户真实内核里新建连接的延迟，两者可能差数倍
+    /// （实测：轻平面 90ms 的节点在主实例上 400ms+）。评分取两者较大值，避免
+    /// 「测试面很快、真实路径很慢」的节点持续压过真实可用的候选。
+    #[serde(skip)]
+    pub hot_rtt_ms: Option<f32>,
+    /// 主实例真实路径 RTT 最近一次更新时间（毫秒）
+    #[serde(skip)]
+    pub hot_rtt_at: Option<i64>,
 }
 
 /// 测速权重有效期（7 天）：超过该时长后权重完全衰减回中性 1.0，避免陈旧测速长期绑架选点
@@ -453,15 +472,15 @@ const SPEED_NEUTRAL_MBPS: f64 = 5.0;
 /// 测速折扣封顶带宽（Mbps）：100 Mbps（12.5 MB/s）即取得最大折扣 `SPEED_MIN_FACTOR`
 const SPEED_CAP_MBPS: f64 = 100.0;
 
-/// 近期故障转移观察窗口（30 分钟）：窗口内发生过故障转移的节点会被临时降权，随时间线性衰减至 0
-pub const UNSTABLE_WINDOW_MS: i64 = 30 * 60 * 1000;
-/// 单次近期故障转移基础惩罚（等效延迟 +80ms）
-pub const UNSTABLE_PENALTY_PER_FAILOVER_MS: u16 = 80;
-/// 近期故障转移累计惩罚上限（等效延迟 +400ms）
-pub const UNSTABLE_PENALTY_CAP_MS: u16 = 400;
-/// 同一节点故障转移记账去重窗口（5 秒），避免 guard 与 selector 同轮次重复计数
-const FAILOVER_DEDUP_MS: i64 = 5_000;
-const RECENT_FAILOVER_CAP: usize = 16;
+/// 在线可靠性模型的先验成功率与先验强度（新节点/长期无观测节点从这里起步）
+pub const RELIABILITY_PRIOR: f32 = 0.95;
+/// 可靠性估计向先验衰减的半衰期（20 分钟）：节点长期不被观测时逐渐回到中性先验
+pub const RELIABILITY_HALF_LIFE_MS: i64 = 20 * 60 * 1000;
+/// 单次成功/失败对 p_ok 的更新步长（失败步长更大：故障证据更重）
+const RELIABILITY_ALPHA_SUCCESS: f32 = 0.05;
+const RELIABILITY_ALPHA_FAILURE: f32 = 0.15;
+/// 失败概率折算成等效延迟的代价（500ms）：一次失败约等于用户感知一次可重试的卡顿
+pub const FAILURE_EQUIV_COST_MS: f32 = 500.0;
 
 /// 协议级短期连续翻车统计窗口（5 分钟）：避免单类协议遇运营商 QoS 时在多节点间连环踩雷
 pub const PROTOCOL_FAILOVER_WINDOW_MS: i64 = 5 * 60 * 1000;
@@ -471,28 +490,6 @@ pub const PROTOCOL_FAILOVER_TRIGGER_NODES: usize = 2;
 pub const PROTOCOL_PENALTY_WINDOW_MS: i64 = 15 * 60 * 1000;
 /// 协议级退避基础等效延迟惩罚（+120ms，足够在拥塞期临时让位于稳定 TCP 兜底节点）
 pub const PROTOCOL_PENALTY_BASE_MS: u16 = 120;
-
-/// 计算近期故障转移带来的等效延迟惩罚（纯函数，便于单测）
-///
-/// 窗口内每条故障转移记录按剩余时间比例线性衰减：`80ms * (1 - age / 30min)`，
-/// 多条累加后封顶 `UNSTABLE_PENALTY_CAP_MS`（400ms）。
-pub fn instability_penalty_ms(failovers: &[i64], now: i64) -> u16 {
-    let total: f64 = failovers
-        .iter()
-        .filter_map(|&ts| {
-            let age = now - ts;
-            if (0..UNSTABLE_WINDOW_MS).contains(&age) {
-                let weight = 1.0 - (age as f64 / UNSTABLE_WINDOW_MS as f64);
-                Some((UNSTABLE_PENALTY_PER_FAILOVER_MS as f64) * weight)
-            } else {
-                None
-            }
-        })
-        .sum();
-    total
-        .round()
-        .clamp(0.0, UNSTABLE_PENALTY_CAP_MS as f64) as u16
-}
 
 /// 计算吞吐测速对延迟评分的乘数因子（纯函数，便于单测）
 ///
@@ -524,6 +521,17 @@ pub fn speed_weight_factor(download_bps: Option<u64>, tested_at: Option<i64>, no
     1.0 + (base_factor - 1.0) * freshness
 }
 
+/// 单节点评分明细（解释层：区分测试口径与真实路径口径）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScoreDetail {
+    /// 轻平面稳定延迟（复用热连接，节点卡片默认展示口径）
+    pub light_ms: Option<u16>,
+    /// 主实例真实路径 EWMA（新鲜期内）
+    pub hot_ms: Option<u16>,
+    /// 综合等效评分（速度权重 + 可靠性/协议惩罚后）
+    pub score: Option<u16>,
+}
+
 /// RTT 样本环形容量
 ///
 /// 取 32 而非 8：经验分位数的**分辨率**由样本数决定——8 个样本时 p95 的
@@ -536,6 +544,13 @@ pub const RTT_SAMPLE_CAP: usize = 32;
 
 /// 选点稳定延迟中位数窗口：取最近 N 次成功样本（奇数免插值，抗 1~2 次离群抖动且快速响应线路变化）
 pub const STABLE_RTT_WINDOW: usize = 5;
+
+/// 热路径 RTT 参与评分的有效期（5 分钟）：守卫每 10s 实测当前节点，正常远短于该值；
+/// 超过后说明主实例已长时间未观测该节点，退回轻平面口径
+pub const HOT_RTT_FRESH_MS: i64 = 5 * 60 * 1000;
+
+/// 热路径 RTT EWMA 平滑系数（新样本权重 0.4：两个样本后即明显偏向新观测，又能滤单次抖动）
+const HOT_RTT_EWMA_ALPHA: f32 = 0.4;
 
 impl NodeProbe {
     pub fn new(tag: &str, now: i64) -> Self {
@@ -558,8 +573,11 @@ impl NodeProbe {
             rtt_samples: Vec::with_capacity(RTT_SAMPLE_CAP),
             download_bps: None,
             speed_tested_at: None,
-            recent_failovers: Vec::new(),
+            p_ok: RELIABILITY_PRIOR,
+            p_ok_at: None,
             protocol: None,
+            hot_rtt_ms: None,
+            hot_rtt_at: None,
         }
     }
 
@@ -608,6 +626,7 @@ impl NodeProbe {
 
     /// 记录一次成功
     pub fn record_success(&mut self, rtt_ms: u16, now: i64) {
+        self.record_reliability(true, now);
         self.push_sample(rtt_ms);
         self.rtt_ms = Some(rtt_ms);
         self.last_ok_at = Some(now);
@@ -619,13 +638,14 @@ impl NodeProbe {
         self.schedule_next(now, None);
     }
 
-    /// 记录一次「主实例实测」延迟（健康守卫回写）
+    /// 记录一次「主实例实测」延迟（健康守卫/切换预检回写）
     ///
     /// 与 `record_success` 的区别：守卫经主实例测得的是冷连接延迟，而轻平面测的是
     /// 复用连接（热连接）延迟；若直接无条件写入 `rtt_samples`，会让当前活跃节点
     /// 携带偏高的冷连接样本与候选池里的热连接样本竞争，导致被误判「不够快」。
     ///
     /// 因此此处仅更新存活态（`last_ok_at`、`fail_streak=0`、`tier=Active`），
+    /// 延迟进入独立的 `hot_rtt_ms` EWMA（参与评分，见 [`Self::effective_score_ms`]）；
     /// 仅当节点尚无轻平面延迟基线（`rtt_ms.is_none()`，如冷启动或刚从失败恢复）时
     /// 才回填一次延迟作为保底基线，且不推迟 `next_due_at`，让轻平面按 60s Active
     /// 节奏继续提供同口径的热连接样本。
@@ -634,9 +654,66 @@ impl NodeProbe {
             self.push_sample(rtt_ms);
             self.rtt_ms = Some(rtt_ms);
         }
+        self.record_hot_rtt(rtt_ms, now);
+        self.tier = ProbeTier::Active;
+    }
+
+    /// 只记账主实例真实路径 RTT（切换前预检使用，不改变探测分层）
+    pub fn record_hot_rtt(&mut self, rtt_ms: u16, now: i64) {
+        self.record_reliability(true, now);
+        let prev_fresh = self
+            .hot_rtt_at
+            .is_some_and(|at| now - at <= HOT_RTT_FRESH_MS);
+        let ewma = match self.hot_rtt_ms {
+            Some(prev) if prev_fresh => prev + HOT_RTT_EWMA_ALPHA * (rtt_ms as f32 - prev),
+            _ => rtt_ms as f32,
+        };
+        self.hot_rtt_ms = Some(ewma.clamp(1.0, u16::MAX as f32));
+        self.hot_rtt_at = Some(now);
         self.last_ok_at = Some(now);
         self.fail_streak = 0;
-        self.tier = ProbeTier::Active;
+    }
+
+    /// 新鲜的热路径 RTT（四舍五入为毫秒）；无观测或已过期返回 `None`
+    pub fn hot_rtt(&self, now: i64) -> Option<u16> {
+        let at = self.hot_rtt_at?;
+        if now - at > HOT_RTT_FRESH_MS {
+            return None;
+        }
+        self.hot_rtt_ms
+            .map(|v| v.round().clamp(1.0, u16::MAX as f32) as u16)
+    }
+
+    /// 更新在线可靠性估计：先按半衰期向先验衰减，再按结果做一步 EWMA
+    fn record_reliability(&mut self, success: bool, now: i64) {
+        let decayed = self.decayed_p_ok(now);
+        let alpha = if success {
+            RELIABILITY_ALPHA_SUCCESS
+        } else {
+            RELIABILITY_ALPHA_FAILURE
+        };
+        let target = if success { 1.0 } else { 0.0 };
+        self.p_ok = (decayed + alpha * (target - decayed)).clamp(0.0, 1.0);
+        self.p_ok_at = Some(now);
+    }
+
+    fn decayed_p_ok(&self, now: i64) -> f32 {
+        match self.p_ok_at {
+            Some(at) if now > at => {
+                let keep = 0.5f64.powf((now - at) as f64 / RELIABILITY_HALF_LIFE_MS as f64);
+                (RELIABILITY_PRIOR as f64
+                    + (self.p_ok as f64 - RELIABILITY_PRIOR as f64) * keep) as f32
+            }
+            _ => self.p_ok,
+        }
+    }
+
+    /// 可靠性折算的等效延迟惩罚（毫秒）：`(1 - p_ok) × 失败代价`。
+    /// 偶发失败的代价随成功恢复与时间衰减自然下降，无需固定窗口。
+    pub fn reliability_penalty_ms(&self, now: i64) -> u16 {
+        ((1.0 - self.decayed_p_ok(now)) * FAILURE_EQUIV_COST_MS)
+            .round()
+            .clamp(0.0, u16::MAX as f32) as u16
     }
 
     /// 记录一次失败（按分类退避）
@@ -652,9 +729,12 @@ impl NodeProbe {
     /// **Active 层例外**：当前正在使用的节点失败时**不退避**（见
     /// [`Self::pin_active`]）——退避会让故障转移延迟随失败次数指数增长。
     pub fn record_failure(&mut self, class: FailureClass, now: i64) {
+        self.record_reliability(false, now);
         // 作废旧延迟：失败即视为「当前不可用」
         self.rtt_ms = None;
         self.last_ok_at = None;
+        self.hot_rtt_ms = None;
+        self.hot_rtt_at = None;
         // 显式记录「最近一次探测失败」——故障转移的判据。
         // 不能靠 rtt_ms.is_none() 推断：从未探测过的新节点同样是 None，
         // 会被误判为失效而触发无谓切换。
@@ -761,34 +841,23 @@ impl NodeProbe {
         self.speed_tested_at = Some(tested_at);
     }
 
-    /// 记录一次近期故障转移事件（5 秒内同节点去重，淘汰超窗记录并限制容量）
-    pub fn record_failover(&mut self, now: i64) {
-        self.recent_failovers
-            .retain(|&ts| now - ts >= 0 && now - ts < UNSTABLE_WINDOW_MS);
-        if self
-            .recent_failovers
-            .last()
-            .is_some_and(|&last| now - last < FAILOVER_DEDUP_MS)
-        {
-            return;
-        }
-        if self.recent_failovers.len() >= RECENT_FAILOVER_CAP {
-            self.recent_failovers.remove(0);
-        }
-        self.recent_failovers.push(now);
-    }
-
-    /// 计算带测速权重与近期不稳定度惩罚的等效延迟评分，返回 `(real_rtt_ms, weighted_score_ms)`
+    /// 计算带测速权重与在线可靠性惩罚的等效延迟评分，返回 `(real_rtt_ms, weighted_score_ms)`
     ///
     /// 仍以 `effective_rtt_stable` 为健康准入门槛：非新鲜/失效节点返回 `None`，
-    /// 测速再快的死节点也绝不参与优选。无测速记录或记录过期时 `weighted_score_ms == real_rtt_ms`（若无近期翻车）。
+    /// 测速再快的死节点也绝不参与优选。真实延迟取轻平面稳定值与主实例热路径
+    /// 观测（新鲜期内）的**较大者**：测试面很快但真实路径很慢的节点不应因此占优。
+    /// 评分 = 等效延迟 × 测速权重 + `(1 - p_ok) × 失败代价`，p_ok 由每次探测结果在线更新。
     pub fn effective_score_ms(&self, now: i64, max_age_ms: i64) -> Option<(u16, u16)> {
-        let real_rtt = self.effective_rtt_stable(now, max_age_ms)?;
+        let light_rtt = self.effective_rtt_stable(now, max_age_ms)?;
+        let real_rtt = match self.hot_rtt(now) {
+            Some(hot) => light_rtt.max(hot),
+            None => light_rtt,
+        };
         let factor = speed_weight_factor(self.download_bps, self.speed_tested_at, now);
         let base_score = ((real_rtt as f64) * factor)
             .round()
             .clamp(1.0, u16::MAX as f64) as u16;
-        let penalty = instability_penalty_ms(&self.recent_failovers, now);
+        let penalty = self.reliability_penalty_ms(now);
         Some((real_rtt, base_score.saturating_add(penalty)))
     }
 
@@ -810,8 +879,11 @@ impl NodeProbe {
     /// 只作废延迟并保留 last_failed_at（故障转移判据语义不变：当前节点
     /// 手测失败仍可触发 emergency 切换）。
     pub fn record_manual_failure(&mut self, now: i64) {
+        self.record_reliability(false, now);
         self.rtt_ms = None;
         self.last_ok_at = None;
+        self.hot_rtt_ms = None;
+        self.hot_rtt_at = None;
         self.last_failed_at = Some(now);
     }
 }
@@ -897,6 +969,27 @@ impl ProbeTable {
         let (real_rtt, score) = n.effective_score_ms(now, max_age_ms)?;
         let proto_penalty = self.protocol_penalty_ms(n.protocol.as_deref(), now);
         Some((real_rtt, score.saturating_add(proto_penalty)))
+    }
+
+    /// 单节点评分明细（解释层：区分轻平面口径与真实路径口径）
+    ///
+    /// `light_ms` 是卡片默认展示的测试延迟（复用热连接、稳定中位数），
+    /// `hot_ms` 是主实例真实路径 EWMA；`score` 是进入选点比较的综合等效分。
+    /// 节点不存在或非新鲜时对应字段为 None。
+    pub fn score_detail(&self, tag: &str, now: i64, max_age_ms: i64) -> ScoreDetail {
+        let Some(n) = self.nodes.get(tag) else {
+            return ScoreDetail::default();
+        };
+        let light_ms = n.effective_rtt_stable(now, max_age_ms);
+        ScoreDetail {
+            light_ms,
+            hot_ms: n.hot_rtt(now),
+            score: if light_ms.is_some() {
+                self.effective_score_for(tag, now, max_age_ms).map(|(_, s)| s)
+            } else {
+                None
+            },
+        }
     }
 
     /// 设置分层间隔（用户配置的 interval 入口）
@@ -1046,17 +1139,19 @@ impl ProbeTable {
         }
     }
 
-    /// 节点失效触发故障转移时调用：强制将该死节点从 Active 降级为 Cooling、作废当前延迟、记一次近期翻车并按失败分类施加退避
+    /// 节点失效触发故障转移时调用：强制将该死节点从 Active 降级为 Cooling、
+    /// 作废当前延迟并按失败分类施加退避（单节点可靠性已由 `record_failure` 记账）
     /// （注：调用前 record_failure 已累加过 fail_streak，此处仅用 max(1) 兜底，避免双重累加）
     pub fn demote_failed_active(&mut self, tag: &str, class: FailureClass, now: i64) {
         let mut proto = None;
         if let Some(n) = self.nodes.get_mut(tag) {
             n.rtt_ms = None;
             n.last_ok_at = None;
+            n.hot_rtt_ms = None;
+            n.hot_rtt_at = None;
             n.last_failed_at = Some(now);
             n.fail_streak = n.fail_streak.max(1);
             n.tier = ProbeTier::Cooling;
-            n.record_failover(now);
             n.schedule_next(now, Some(class));
             proto = n.protocol.clone();
         }
@@ -1065,13 +1160,10 @@ impl ProbeTable {
         }
     }
 
-    /// 显式记录一次节点近期故障转移（AutoSelector 应急切换成功时调用，5 秒内自动去重）
+    /// 记录一次已确认的故障转移，用于协议级相关性退避
+    /// （单节点可靠性由 p_ok 记账，这里只关心“同协议是否在多节点连环翻车”）
     pub fn record_failover(&mut self, tag: &str, now: i64) {
-        let mut proto = None;
-        if let Some(n) = self.nodes.get_mut(tag) {
-            n.record_failover(now);
-            proto = n.protocol.clone();
-        }
+        let proto = self.nodes.get(tag).and_then(|n| n.protocol.clone());
         if let Some(p) = proto {
             self.record_protocol_failover(tag, &p, now);
         }
@@ -1096,27 +1188,41 @@ impl ProbeTable {
         }
     }
 
-    /// 选出最优节点（含等效评分）：返回 `(tag, real_rtt_ms, weighted_score_ms)`
+    /// 按等效评分排序全部新鲜候选（含切换预检需要的前 N 名）
     ///
     /// 排序规则：等效评分 `weighted_score_ms` 最小优先 → 同分按真实延迟 `real_rtt_ms`
     /// 最小优先 → 仍同分按 `tag` 字典序取小者，保证结果稳定可复现。
+    pub fn ranked_scored(
+        &self,
+        members: &[String],
+        now: i64,
+        max_age_ms: i64,
+    ) -> Vec<(String, u16, u16)> {
+        let mut ranked: Vec<(String, u16, u16)> = members
+            .iter()
+            .filter_map(|tag| {
+                self.effective_score_for(tag, now, max_age_ms)
+                    .map(|(real_rtt, score)| (tag.clone(), real_rtt, score))
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            a.2.cmp(&b.2)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        ranked
+    }
+
+    /// 选出最优节点（含等效评分）：返回 `(tag, real_rtt_ms, weighted_score_ms)`
     pub fn best_of_scored(
         &self,
         members: &[String],
         now: i64,
         max_age_ms: i64,
     ) -> Option<(String, u16, u16)> {
-        members
-            .iter()
-            .filter_map(|tag| {
-                self.effective_score_for(tag, now, max_age_ms)
-                    .map(|(real_rtt, score)| (tag.clone(), real_rtt, score))
-            })
-            .min_by(|a, b| {
-                a.2.cmp(&b.2)
-                    .then_with(|| a.1.cmp(&b.1))
-                    .then_with(|| a.0.cmp(&b.0))
-            })
+        self.ranked_scored(members, now, max_age_ms)
+            .into_iter()
+            .next()
     }
 
     /// 选出最优节点：在成员中挑综合评分最优且结果新鲜的
@@ -2181,10 +2287,11 @@ mod empirical_timeout_tests {
         t.get_mut("slow-low").unwrap().record_success(100, now);
         t.update_speed("slow-low", 0, now);
 
-        // 应选出 fast-mid，且返回其真实延迟 150ms、等效评分 90
+        // 应选出 fast-mid，且返回其真实延迟 150ms、等效评分 90 + 可靠性惩罚
+        let expected = 90 + t.get("fast-mid").unwrap().reliability_penalty_ms(now);
         assert_eq!(
             t.best_of_scored(&members, now, 300_000),
-            Some(("fast-mid".to_string(), 150, 90))
+            Some(("fast-mid".to_string(), 150, expected))
         );
         assert_eq!(
             t.best_of(&members, now, 300_000),
@@ -2253,6 +2360,40 @@ mod empirical_timeout_tests {
     }
 
     #[test]
+    fn hot_path_rtt_raises_effective_score_and_smooths_ewma() {
+        let now = 1_000_000_000i64;
+        let mut n = NodeProbe::new("node", now);
+        n.record_success(90, now);
+        // 主实例实测 400ms：评分必须按真实路径取较大值，而不是轻平面 90ms
+        n.record_observed(400, now + 1000);
+        let (real, score) = n.effective_score_ms(now + 1000, 80_000).unwrap();
+        assert_eq!(real, 400);
+        assert_eq!(score, 400 + n.reliability_penalty_ms(now + 1000));
+        // 下一次实测 200ms：EWMA = 400 + 0.4*(200-400) = 320
+        n.record_observed(200, now + 2000);
+        assert_eq!(n.hot_rtt(now + 2000), Some(320));
+        let (real, score) = n.effective_score_ms(now + 2000, 80_000).unwrap();
+        assert_eq!(real, 320);
+        assert_eq!(score, 320 + n.reliability_penalty_ms(now + 2000));
+    }
+
+    #[test]
+    fn hot_path_rtt_expires_and_failure_clears_it() {
+        let now = 1_000_000_000i64;
+        let mut n = NodeProbe::new("node", now);
+        n.record_success(90, now);
+        n.record_observed(400, now);
+        // 超过热数据有效期后回退轻平面口径（轻平面基线仍新鲜）
+        let later = now + HOT_RTT_FRESH_MS + 1;
+        let (real, _) = n.effective_score_ms(later, 600_000).unwrap();
+        assert_eq!(real, 90);
+        // 主实例失败必须同时作废热数据与轻平面延迟
+        n.record_failure(FailureClass::Timeout, later);
+        assert!(n.hot_rtt(later).is_none());
+        assert!(n.effective_score_ms(later, 600_000).is_none());
+    }
+
+    #[test]
     fn stable_rtt_uses_recent_window_not_stale_history() {
         let now = 1_000_000_000i64;
         let mut n = NodeProbe::new("node", now);
@@ -2273,34 +2414,30 @@ mod empirical_timeout_tests {
     }
 
     #[test]
-    fn instability_penalty_decays_over_time_and_caps() {
+    fn reliability_penalty_drops_on_failure_and_recovers_with_success_and_time() {
         let now = 1_000_000_000i64;
-        assert_eq!(instability_penalty_ms(&[], now), 0);
-        // 刚刚翻车 1 次 -> +80ms；半衰期 15 分钟 -> +40ms；超过 30 分钟 -> 0ms
-        assert_eq!(
-            instability_penalty_ms(&[now], now),
-            UNSTABLE_PENALTY_PER_FAILOVER_MS
+        let mut n = NodeProbe::new("node", now);
+        assert_eq!(n.reliability_penalty_ms(now), 25, "新节点按 0.95 先验起步");
+        n.record_success(100, now);
+        // 一次失败：p ≈ 0.9525×0.85 = 0.8096 -> (1-p)×500 ≈ 95ms
+        n.record_failure(FailureClass::Timeout, now + 1000);
+        assert_eq!(n.reliability_penalty_ms(now + 1000), 95);
+        // 连续成功逐步恢复
+        for i in 1..=10 {
+            n.record_success(100, now + 1000 + i * 1000);
+        }
+        assert!(
+            n.reliability_penalty_ms(now + 11_000) < 60,
+            "连续成功应让可靠性惩罚明显回落"
         );
-        assert_eq!(
-            instability_penalty_ms(&[now - UNSTABLE_WINDOW_MS / 2], now),
-            UNSTABLE_PENALTY_PER_FAILOVER_MS / 2
+        // 长时间无观测：向先验衰减
+        let later = now + 4 * RELIABILITY_HALF_LIFE_MS;
+        let p = n.reliability_penalty_ms(later);
+        assert!(
+            (p as i32 - 25).abs() <= 2,
+            "长期无观测应回到先验附近，实际 {}",
+            p
         );
-        assert_eq!(
-            instability_penalty_ms(&[now - UNSTABLE_WINDOW_MS], now),
-            0
-        );
-
-        // 高频翻车封顶 UNSTABLE_PENALTY_CAP_MS (400ms)
-        let many = vec![now; 10];
-        assert_eq!(instability_penalty_ms(&many, now), UNSTABLE_PENALTY_CAP_MS);
-
-        // record_failover 5 秒内去重
-        let mut n = NodeProbe::new("hy2", now);
-        n.record_failover(now);
-        n.record_failover(now + 2_000);
-        assert_eq!(n.recent_failovers.len(), 1, "5 秒内重复记账应去重");
-        n.record_failover(now + 10_000);
-        assert_eq!(n.recent_failovers.len(), 2);
     }
 
     #[test]
@@ -2310,27 +2447,31 @@ mod empirical_timeout_tests {
         let members = vec!["flaky-hy2".to_string(), "steady-reality".to_string()];
         t.reset_to(&members, now);
 
-        // flaky-hy2 延迟 140ms、但近期翻车 2 次（+160ms -> score = 300）
-        t.get_mut("flaky-hy2").unwrap().record_success(140, now);
-        t.record_failover("flaky-hy2", now - 60_000);
-        t.record_failover("flaky-hy2", now - 10_000);
-        // steady-reality 延迟 180ms、零翻车（score = 180）
+        // flaky-hy2 延迟 140ms，但连续失败两次（可靠性惩罚约 +150ms）
+        {
+            let n = t.get_mut("flaky-hy2").unwrap();
+            n.record_success(140, now - 3000);
+            n.record_failure(FailureClass::Timeout, now - 2000);
+            n.record_failure(FailureClass::Timeout, now - 1000);
+            n.record_success(140, now);
+        }
+        // steady-reality 延迟 180ms、无失败记录（score ≈ 204）
         t.get_mut("steady-reality").unwrap().record_success(180, now);
 
         assert_eq!(
             t.best_of(&members, now, 300_000),
             Some(("steady-reality".to_string(), 180)),
-            "频繁翻车的低延迟节点应让位于稳定节点"
+            "频繁失败的节点应让位于稳定节点"
         );
 
-        // 30 分钟窗口衰减过后，若 flaky-hy2 重新保持健康则自动恢复优先
-        let later = now + UNSTABLE_WINDOW_MS + 1000;
+        // 长时间健康后（4 个半衰期）可靠性惩罚衰减，低延迟重新占优
+        let later = now + 4 * RELIABILITY_HALF_LIFE_MS;
         t.get_mut("flaky-hy2").unwrap().record_success(140, later);
         t.get_mut("steady-reality").unwrap().record_success(180, later);
         assert_eq!(
             t.best_of(&members, later, 300_000),
             Some(("flaky-hy2".to_string(), 140)),
-            "翻车惩罚衰减归零后应允许恢复优先"
+            "可靠性恢复后应允许低延迟节点重新优先"
         );
     }
 
@@ -2354,12 +2495,12 @@ mod empirical_timeout_tests {
         t.get_mut("hy2-2").unwrap().record_success(125, now);
         t.get_mut("tcp-reality").unwrap().record_success(180, now);
 
-        // 仅 1 个 hy2 节点翻车：不应触发全协议惩罚，未翻车的 hy2-2 依然优先
+        // 仅 1 个 hy2 节点翻车：不应触发全协议惩罚，最快的 hy2-1 依然优先
         t.record_failover("hy2-1", now - 60_000);
         assert_eq!(t.protocol_penalty_ms(Some("hysteria2"), now), 0);
         assert_eq!(
             t.best_of(&members, now, 300_000),
-            Some(("hy2-2".to_string(), 125))
+            Some(("hy2-1".to_string(), 120))
         );
 
         // 5 分钟内第 2 个不同 hy2 节点也翻车（刚恢复或另有其他 hy2）：触发协议级短期退避 (+120ms -> 125+120=245 > 180)
@@ -2376,8 +2517,9 @@ mod empirical_timeout_tests {
             "触发协议级退避后应优先切到稳定的 TCP 节点兜底"
         );
 
-        // 15 分钟窗口过去后，协议级退避与单节点 30 分钟内已衰减，hy2 恢复正常优先
-        let later = now + UNSTABLE_WINDOW_MS + 1000;
+        // 15 分钟窗口过去后，协议级退避与单节点可靠性惩罚均已衰减，hy2 恢复正常优先
+        // （hy2-1 在 later 时刻已超 5 分钟新鲜窗口被排除，只剩 hy2-2 有新鲜样本）
+        let later = now + PROTOCOL_PENALTY_WINDOW_MS + 1000;
         t.get_mut("hy2-2").unwrap().record_success(125, later);
         t.get_mut("tcp-reality").unwrap().record_success(180, later);
         assert_eq!(t.protocol_penalty_ms(Some("hysteria2"), later), 0);

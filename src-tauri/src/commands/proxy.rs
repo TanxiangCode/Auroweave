@@ -150,6 +150,8 @@ pub struct PipelineStatus {
     pub consecutive_fails: u32,
     /// 守卫窗口失败率（0.0 ~ 1.0）
     pub window_fail_ratio: f32,
+    /// 最近一轮自动选点的决策解释（selector 未挂载或尚未跑过时为 None）
+    pub selection: Option<crate::probe::selector::SelectionExplain>,
 }
 
 #[tauri::command]
@@ -168,6 +170,11 @@ pub async fn proxy_get_pipeline_status(
     let (healthy, total) = {
         let t = table.read().await;
         t.health_summary(now, fresh_ms)
+    };
+    // 最近一轮选点解释（无网络请求；selector 未挂载时为空）
+    let selection = match sch.selector_arc().await {
+        Some(sel) => sel.last_explain().await,
+        None => None,
     };
 
     // 守卫状态（未挂载时为 None——管线尚未建立）
@@ -210,6 +217,7 @@ pub async fn proxy_get_pipeline_status(
         managing_effective,
         consecutive_fails,
         window_fail_ratio,
+        selection,
     }))
 }
 
