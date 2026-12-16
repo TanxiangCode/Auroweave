@@ -24,7 +24,7 @@ export const CUSTOM_RULE_PRESET_CATEGORIES: Array<{
   { id: "media", label: "流媒体" },
   { id: "social", label: "社交通讯" },
   { id: "gaming", label: "游戏平台" },
-  { id: "productivity", label: "谷歌与办公" },
+  { id: "productivity", label: "效率与办公" },
 ];
 
 export interface CustomRulePreset {
@@ -65,9 +65,16 @@ export const CUSTOM_RULE_PRESETS: CustomRulePreset[] = [
       "cloudcode-pa.googleapis.com",
       "jetski-webchannel.googleapis.com",
       "aicode.googleapis.com",
+      "businessaicode.googleapis.com",
+      "robinfrontend-pa.googleapis.com",
+      "robin-pa.googleapis.com",
+      "signaler-pa.googleapis.com",
+      "signaler-pa.clients6.google.com",
       "play.googleapis.com",
       "proactivebackend-pa.googleapis.com",
       "geller-pa.googleapis.com",
+      "antigravity.google",
+      "antigravity.google.com",
     ],
     description: "Google Gemini 网页端、AI Studio、NotebookLM、API 与 Antigravity 接口域名组",
   },
@@ -133,6 +140,45 @@ export const CUSTOM_RULE_PRESETS: CustomRulePreset[] = [
     ],
     description: "Cursor 与 Windsurf / Codeium 编辑器 AI 补全与对话域名组",
   },
+  {
+    id: "xai",
+    category: "ai",
+    label: "xAI / Grok",
+    name: "xAI 域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "x.ai",
+      "grok.com",
+    ],
+    description: "Grok 对话、xAI API 与官网域名组",
+  },
+  {
+    id: "microsoft-copilot",
+    category: "ai",
+    label: "Microsoft Copilot",
+    name: "Microsoft Copilot 域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "copilot.microsoft.com",
+      "copilot.com",
+    ],
+    description: "Microsoft Copilot 网页端与客户端域名组",
+  },
+  {
+    id: "ai-others",
+    category: "ai",
+    label: "其他 AI 平台",
+    name: "其他 AI 平台域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "meta.ai",
+      "mistral.ai",
+      "poe.com",
+      "openrouter.ai",
+      "midjourney.com",
+    ],
+    description: "Meta AI、Mistral、Poe、OpenRouter 与 Midjourney 域名组",
+  },
 
   // ---- 开发与云 ----
   {
@@ -166,20 +212,22 @@ export const CUSTOM_RULE_PRESETS: CustomRulePreset[] = [
       "docker.com",
       "docker.io",
       "dockerhub.com",
-      "ghcr.io",
+      "dockerstatic.com",
       "gcr.io",
       "pkg.dev",
       "quay.io",
       "mcr.microsoft.com",
       "nvcr.io",
+      "cgr.dev",
+      "public.ecr.aws",
       "k8s.io",
     ],
-    description: "Docker Hub、GHCR、GCR、MCR、Quay 与 Kubernetes 镜像拉取域名组",
+    description: "Docker Hub、GCR、MCR、Quay、Chainguard 与 ECR 公共镜像域名组（GHCR 见 GitHub 组）",
   },
   {
     id: "pkg-registries",
     category: "dev",
-    label: "NPM / PyPI / Crates 包源",
+    label: "开发包仓库",
     name: "开发包仓库域名组",
     rule_type: "domain_suffix",
     payloads: [
@@ -190,6 +238,7 @@ export const CUSTOM_RULE_PRESETS: CustomRulePreset[] = [
       "jsr.io",
       "deno.land",
       "bun.sh",
+      "nodejs.org",
       "pypi.org",
       "pythonhosted.org",
       "crates.io",
@@ -197,8 +246,16 @@ export const CUSTOM_RULE_PRESETS: CustomRulePreset[] = [
       "rustup.rs",
       "golang.org",
       "go.dev",
+      "repo1.maven.org",
+      "gradle.org",
+      "nuget.org",
+      "rubygems.org",
+      "packagist.org",
+      "unpkg.com",
+      "cdn.jsdelivr.net",
+      "esm.sh",
     ],
-    description: "Node.js、Deno、Bun、Python、Rust 与 Go 官方包管理与依赖拉取域名组",
+    description: "Node.js / Deno / Bun、Python、Rust、Go、Maven、NuGet、Ruby、Composer 与前端 CDN 域名组",
   },
   {
     id: "huggingface",
@@ -217,7 +274,7 @@ export const CUSTOM_RULE_PRESETS: CustomRulePreset[] = [
   {
     id: "cloudflare-vercel",
     category: "dev",
-    label: "Cloudflare / Vercel",
+    label: "Cloudflare / Vercel / Netlify",
     name: "Cloudflare & Vercel 域名组",
     rule_type: "domain_suffix",
     payloads: [
@@ -225,12 +282,52 @@ export const CUSTOM_RULE_PRESETS: CustomRulePreset[] = [
       "workers.dev",
       "pages.dev",
       "r2.dev",
+      "cloudflarestorage.com",
+      "trycloudflare.com",
       "vercel.com",
       "vercel.app",
       "netlify.com",
       "netlify.app",
     ],
-    description: "Cloudflare Workers/Pages/R2、Vercel 与 Netlify 云部署平台域名组",
+    description: "Cloudflare Workers / Pages / R2 存储、Vercel 与 Netlify 云部署平台域名组",
+  },
+  {
+    id: "gitlab-bitbucket",
+    category: "dev",
+    label: "GitLab / Bitbucket",
+    name: "GitLab & Bitbucket 域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "gitlab.com",
+      "gitlab.io",
+      "bitbucket.org",
+    ],
+    description: "GitLab / GitLab Pages 与 Bitbucket 代码托管域名组",
+  },
+  {
+    id: "stackoverflow",
+    category: "dev",
+    label: "Stack Overflow",
+    name: "Stack Overflow 域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "stackoverflow.com",
+      "stackexchange.com",
+      "sstatic.net",
+    ],
+    description: "Stack Overflow、Stack Exchange 社区与静态资源域名组",
+  },
+  {
+    id: "jetbrains",
+    category: "dev",
+    label: "JetBrains",
+    name: "JetBrains 域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "jetbrains.com",
+      "jetbrains.net",
+    ],
+    description: "IntelliJ IDEA、PyCharm 等 IDE 下载、插件市场、账号与 Toolbox 域名组",
   },
 
   // ---- 流媒体 ----
@@ -248,10 +345,12 @@ export const CUSTOM_RULE_PRESETS: CustomRulePreset[] = [
       "ytimg.com",
       "ggpht.com",
       "youtubei.googleapis.com",
+      "youtube.googleapis.com",
+      "youtubeanalytics.googleapis.com",
       "youtube-nocookie.com",
       "youtubekids.com",
     ],
-    description: "YouTube 视频流、频道头像、封面图与播放器接口域名组",
+    description: "YouTube 视频流、频道头像、封面图、播放器接口与 Data API 域名组",
   },
   {
     id: "netflix",
@@ -303,6 +402,59 @@ export const CUSTOM_RULE_PRESETS: CustomRulePreset[] = [
       "pscdn.co",
     ],
     description: "Spotify 音频流、短链、专辑封面与客户端登录域名组",
+  },
+  {
+    id: "twitch",
+    category: "media",
+    label: "Twitch",
+    name: "Twitch 域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "twitch.tv",
+      "ttvnw.net",
+      "jtvnw.net",
+      "twitchcdn.net",
+    ],
+    description: "Twitch 直播站点与视频分发 CDN 域名组",
+  },
+  {
+    id: "tiktok",
+    category: "media",
+    label: "TikTok",
+    name: "TikTok 域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "tiktok.com",
+      "tiktokv.com",
+      "tiktokcdn.com",
+      "tiktokcdn-us.com",
+    ],
+    description: "TikTok 主站、接口与视频 CDN 域名组",
+  },
+  {
+    id: "prime-video",
+    category: "media",
+    label: "Prime Video",
+    name: "Prime Video 域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "primevideo.com",
+      "amazonvideo.com",
+      "aiv-cdn.net",
+    ],
+    description: "Amazon Prime Video 播放页与视频分发 CDN 域名组",
+  },
+  {
+    id: "max",
+    category: "media",
+    label: "HBO Max / Max",
+    name: "Max 域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "max.com",
+      "hbomax.com",
+    ],
+    description: "HBO Max（现 Max）播放页面与接口域名组",
   },
 
   // ---- 社交通讯 ----
@@ -360,6 +512,66 @@ export const CUSTOM_RULE_PRESETS: CustomRulePreset[] = [
     ],
     description: "X / Twitter 主站、媒体图片与短链域名组",
   },
+  {
+    id: "reddit",
+    category: "social",
+    label: "Reddit",
+    name: "Reddit 域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "reddit.com",
+      "redd.it",
+      "redditmedia.com",
+      "redditstatic.com",
+    ],
+    description: "Reddit 主站、媒体托管、短链与静态资源域名组",
+  },
+  {
+    id: "meta",
+    category: "social",
+    label: "Meta（Facebook / Instagram / WhatsApp）",
+    name: "Meta 域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "facebook.com",
+      "fb.com",
+      "fbcdn.net",
+      "instagram.com",
+      "cdninstagram.com",
+      "whatsapp.com",
+      "whatsapp.net",
+      "threads.com",
+      "threads.net",
+      "meta.com",
+    ],
+    description: "Facebook、Instagram、WhatsApp 与 Threads 域名组",
+  },
+  {
+    id: "linkedin",
+    category: "social",
+    label: "LinkedIn",
+    name: "LinkedIn 域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "linkedin.com",
+      "licdn.com",
+      "lnkd.in",
+    ],
+    description: "LinkedIn 主站、媒体 CDN 与短链域名组",
+  },
+  {
+    id: "bluesky-mastodon",
+    category: "social",
+    label: "Bluesky / Mastodon",
+    name: "Bluesky & Mastodon 域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "bsky.app",
+      "bsky.social",
+      "mastodon.social",
+    ],
+    description: "Bluesky 与 Mastodon 去中心化社交域名组",
+  },
 
   // ---- 游戏平台 ----
   {
@@ -394,8 +606,88 @@ export const CUSTOM_RULE_PRESETS: CustomRulePreset[] = [
     ],
     description: "Epic Games 商城与虚幻引擎资源域名组",
   },
+  {
+    id: "playstation",
+    category: "gaming",
+    label: "PlayStation",
+    name: "PlayStation 域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "playstation.com",
+      "playstation.net",
+      "sonyentertainmentnetwork.com",
+    ],
+    description: "PlayStation 商店、PSN 账号与联机服务域名组",
+  },
+  {
+    id: "xbox",
+    category: "gaming",
+    label: "Xbox",
+    name: "Xbox 域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "xbox.com",
+      "xboxlive.com",
+    ],
+    description: "Xbox 商店、Xbox Live 账号与云服务域名组",
+  },
+  {
+    id: "nintendo",
+    category: "gaming",
+    label: "Nintendo",
+    name: "Nintendo 域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "nintendo.com",
+      "nintendo.net",
+      "nintendo-europe.com",
+    ],
+    description: "Nintendo eShop、账号与联机服务域名组",
+  },
+  {
+    id: "riot",
+    category: "gaming",
+    label: "Riot Games",
+    name: "Riot Games 域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "riotgames.com",
+      "leagueoflegends.com",
+      "valorant.com",
+      "riotclient.com",
+      "riotcdn.net",
+    ],
+    description: "英雄联盟、Valorant 与 Riot Client 域名组",
+  },
+  {
+    id: "blizzard",
+    category: "gaming",
+    label: "Blizzard / Battle.net",
+    name: "暴雪战网域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "blizzard.com",
+      "battle.net",
+    ],
+    description: "暴雪官网与 Battle.net 战网客户端域名组",
+  },
+  {
+    id: "pc-launchers",
+    category: "gaming",
+    label: "EA / Ubisoft / GOG / itch.io",
+    name: "PC 游戏平台域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "ea.com",
+      "origin.com",
+      "ubisoft.com",
+      "gog.com",
+      "itch.io",
+    ],
+    description: "EA App、Origin、Ubisoft Connect、GOG 与 itch.io 域名组",
+  },
 
-  // ---- 谷歌与办公 ----
+  // ---- 效率与办公 ----
   {
     id: "google",
     category: "productivity",
@@ -407,15 +699,27 @@ export const CUSTOM_RULE_PRESETS: CustomRulePreset[] = [
       "googleapis.com",
       "gstatic.com",
       "googleusercontent.com",
-      "ggpht.com",
       "gmail.com",
+      "googlemail.com",
       "google.dev",
       "g.co",
       "goo.gl",
       "gvt1.com",
       "gvt2.com",
+      "google.com.hk",
+      "google.com.tw",
+      "google.co.jp",
+      "google.co.kr",
+      "google.com.sg",
+      "google.co.uk",
+      "google.de",
+      "google.fr",
+      "google.ca",
+      "google.com.au",
+      "google.co.in",
+      "google.ru",
     ],
-    description: "Google 搜索、Gmail、Drive、公共 API 与更新分发 CDN 域名组",
+    description: "Google 搜索、Gmail、Drive、公共 API、更新分发 CDN 与各地区域名组",
   },
   {
     id: "microsoft",
@@ -429,13 +733,139 @@ export const CUSTOM_RULE_PRESETS: CustomRulePreset[] = [
       "sharepoint.com",
       "office.com",
       "office365.com",
+      "office.net",
       "microsoft.com",
       "microsoftonline.com",
+      "microsoft365.com",
       "live.com",
+      "outlook.com",
+      "hotmail.com",
+      "aka.ms",
+      "onenote.com",
     ],
-    description: "OneDrive、SharePoint 与 Microsoft 365 国际云办公域名组",
+    description: "OneDrive、SharePoint、Microsoft 365 与 Outlook / Hotmail 邮箱域名组",
+  },
+  {
+    id: "notion",
+    category: "productivity",
+    label: "Notion",
+    name: "Notion 域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "notion.so",
+      "notion.site",
+      "notion.com",
+    ],
+    description: "Notion 工作区、公开页面与官网域名组",
+  },
+  {
+    id: "slack",
+    category: "productivity",
+    label: "Slack",
+    name: "Slack 域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "slack.com",
+      "slack-edge.com",
+      "slack-msgs.com",
+    ],
+    description: "Slack 工作区、消息推送与边缘资源域名组",
+  },
+  {
+    id: "zoom",
+    category: "productivity",
+    label: "Zoom",
+    name: "Zoom 域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "zoom.us",
+      "zoom.com",
+      "zoomcdn.com",
+    ],
+    description: "Zoom 会议、官网与静态资源 CDN 域名组",
+  },
+  {
+    id: "atlassian",
+    category: "productivity",
+    label: "Atlassian / Trello",
+    name: "Atlassian 域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "atlassian.net",
+      "atlassian.com",
+      "jira.com",
+      "trello.com",
+    ],
+    description: "Jira、Confluence、Atlassian 账号与 Trello 域名组",
+  },
+  {
+    id: "dropbox",
+    category: "productivity",
+    label: "Dropbox",
+    name: "Dropbox 域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "dropbox.com",
+      "dropboxusercontent.com",
+      "dropboxapi.com",
+      "dropboxstatic.com",
+    ],
+    description: "Dropbox 网盘、预览资源、API 与静态资源域名组",
+  },
+  {
+    id: "apple",
+    category: "productivity",
+    label: "Apple / iCloud",
+    name: "Apple 域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "apple.com",
+      "icloud.com",
+      "mzstatic.com",
+      "cdn-apple.com",
+      "apple-cloudkit.com",
+    ],
+    description: "Apple 官网、iCloud 云服务、App Store 资源与推送域名组",
+  },
+  {
+    id: "adobe",
+    category: "productivity",
+    label: "Adobe",
+    name: "Adobe 域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "adobe.com",
+      "adobe.io",
+      "typekit.net",
+    ],
+    description: "Adobe 官网、Creative Cloud API 与字体服务域名组",
+  },
+  {
+    id: "design-tools",
+    category: "productivity",
+    label: "Figma / Canva / Miro",
+    name: "设计协作域名组",
+    rule_type: "domain_suffix",
+    payloads: [
+      "figma.com",
+      "canva.com",
+      "miro.com",
+    ],
+    description: "Figma、Canva 与 Miro 在线设计协作域名组",
   },
 ];
+
+/**
+ * 校验单条域名后缀/完整域名条目格式：
+ * 必须全小写、无协议头/路径/通配符/首尾点，且每段仅含字母数字与连字符
+ */
+export function isValidDomainEntry(entry: string): boolean {
+  if (!entry || entry !== entry.trim() || entry !== entry.toLowerCase()) return false;
+  if (entry.startsWith(".") || entry.startsWith("*.") || entry.includes("/") || entry.includes(":")) {
+    return false;
+  }
+  return /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(entry);
+}
 
 /**
  * 解析规则 payload 中的多个匹配项（保序去重）
@@ -495,4 +925,75 @@ export function getCustomRuleDisplayTitle(rule: {
   if (items.length === 0) return rule.payload.trim();
   if (items.length === 1) return items[0];
   return `${items[0]} 等 ${items.length} 项`;
+}
+
+/** 已有自定义规则的最小结构（预设库判定“已添加”与重叠提示用） */
+export interface ExistingCustomRuleLike {
+  name?: string;
+  rule_type: string;
+  payload: string;
+  enabled?: boolean;
+}
+
+/** 预设与某条已有规则的重叠详情 */
+export interface PresetOverlapInfo {
+  ruleName: string;
+  ruleType: string;
+  count: number;
+  sample: string[];
+}
+
+function ruleItemCoversPresetItem(ruleType: string, ruleItem: string, presetItem: string): boolean {
+  if (ruleType === "domain") return presetItem === ruleItem;
+  if (ruleType === "domain_suffix") {
+    return presetItem === ruleItem || presetItem.endsWith(`.${ruleItem}`);
+  }
+  if (ruleType === "domain_keyword") return presetItem.includes(ruleItem);
+  return false;
+}
+
+/**
+ * 找出预设条目已被哪些现有规则命中（仅针对域名类预设与域名/后缀/关键字规则）
+ * 后端按列表顺序逐条匹配，已有规则均排在新添加的预设组之前，因此重叠项会先被已有规则命中
+ */
+export function computePresetOverlaps(
+  preset: Pick<CustomRulePreset, "rule_type" | "payloads">,
+  rules: ExistingCustomRuleLike[]
+): PresetOverlapInfo[] {
+  if (preset.rule_type !== "domain_suffix" && preset.rule_type !== "domain") return [];
+  const result: PresetOverlapInfo[] = [];
+  for (const rule of rules) {
+    if (rule.enabled === false) continue;
+    if (rule.rule_type !== "domain" && rule.rule_type !== "domain_suffix" && rule.rule_type !== "domain_keyword") {
+      continue;
+    }
+    const items = parseCustomRulePayloads(rule.rule_type, rule.payload);
+    if (items.length === 0) continue;
+    const hit = preset.payloads.filter((presetItem) =>
+      items.some((ruleItem) => ruleItemCoversPresetItem(rule.rule_type, ruleItem, presetItem))
+    );
+    if (hit.length === 0) continue;
+    const ruleName = (rule.name || "").trim() || getCustomRuleDisplayTitle(rule as any);
+    result.push({
+      ruleName,
+      ruleType: rule.rule_type,
+      count: hit.length,
+      sample: hit.slice(0, 3),
+    });
+  }
+  return result;
+}
+
+/**
+ * 判断预设是否已完整存在于自定义规则中（同类型且已有规则包含预设的全部条目）
+ */
+export function isPresetAdded(
+  preset: Pick<CustomRulePreset, "rule_type" | "payloads">,
+  rules: ExistingCustomRuleLike[]
+): boolean {
+  return rules.some((rule) => {
+    if (rule.rule_type !== preset.rule_type) return false;
+    const items = new Set(parseCustomRulePayloads(rule.rule_type, rule.payload));
+    return preset.payloads.every((p) => items.has(p));
+  });
 }
