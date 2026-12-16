@@ -370,6 +370,7 @@ import {
   parseCustomRulePayloads,
   normalizeCustomRulePayload,
   getCustomRuleDisplayTitle,
+  isValidCidrEntry,
 } from "@/utils/custom-rule-payload";
 
 const rules = ref<CustomRuleItem[]>([]);
@@ -698,6 +699,15 @@ async function submitRule() {
     formRule.value.payload
   );
   if (!normalizedPayload) return;
+
+  // IP 网段规则先做本地格式校验，坏条目会让内核拒载整份配置
+  if (formRule.value.rule_type === "ip_cidr") {
+    const invalid = normalizedPayload.split("\n").find((item) => !isValidCidrEntry(item));
+    if (invalid) {
+      toast.error("IP 网段格式无效", `[${invalid}] 应为 地址/前缀，如 91.108.4.0/22 或 2001:b28:f23d::/48`);
+      return;
+    }
+  }
 
   const trimmedName = (formRule.value.name || "").trim();
   const payloadToSave: CustomRuleItem = {

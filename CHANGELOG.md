@@ -45,6 +45,8 @@
   - 新增 `ip_cidr` 类型预设「Telegram IP 段」（官方 14 条 IPv4/IPv6 网段，
     来源 `https://core.telegram.org/resources/cidr.txt`），覆盖按 IP 直连的 MTProto 流量。
   - 新增 `isValidCidrEntry` 校验函数与单测；`computePresetOverlaps` 支持 `ip_cidr` 规则按条目精确重叠统计。
+  - `ip_cidr` 规则补保存/导入校验：前端提交前提示首个非法条目，后端 `validate_custom_rule`
+    逐条校验 CIDR（与内核 `netip.ParsePrefix` 一致），避免坏网段进入 `config.json` 导致内核拒载整份配置。
 - **预设库交互**：卡片支持展开查看全部域名、显示与已有规则的重叠项数与命中规则名、
   多选/全选当前列表后批量添加（一次 `routing_save_custom_rules` 落盘，只重建与重载一次内核）；
   “已添加”改为按同类型且包含预设全部条目判定，不再只看名称；添加按钮防重复点击。

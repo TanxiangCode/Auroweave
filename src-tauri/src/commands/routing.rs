@@ -137,7 +137,39 @@ fn validate_custom_rule(rule: &CustomRuleItem) -> Result<(), AppError> {
             }
         }
     }
+    // ip_cidr 类型保存前逐条校验地址与前缀长度，坏网段同样会让内核拒载整份配置
+    if rule.rule_type == "ip_cidr" {
+        for item in &payloads {
+            if !is_valid_cidr(item) {
+                return Err(AppError::Validation(format!(
+                    "ip_cidr 条目 [{}] 无效: 应为 地址/前缀 形式（如 91.108.4.0/22 或 2001:b28:f23d::/48）",
+                    item
+                )));
+            }
+        }
+    }
     Ok(())
+}
+
+/// 校验单个 ip_cidr 条目：合法 IPv4/IPv6 地址 + 十进制前缀长度（必须带 `/`，与内核 netip.ParsePrefix 一致）
+fn is_valid_cidr(entry: &str) -> bool {
+    let Some((addr, prefix)) = entry.split_once('/') else {
+        return false;
+    };
+    if prefix.is_empty()
+        || !prefix.chars().all(|c| c.is_ascii_digit())
+        || (prefix.len() > 1 && prefix.starts_with('0'))
+    {
+        return false;
+    }
+    let Ok(prefix) = prefix.parse::<u8>() else {
+        return false;
+    };
+    match addr.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(_)) => prefix <= 32,
+        Ok(std::net::IpAddr::V6(_)) => prefix <= 128,
+        Err(_) => false,
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -501,4 +533,48 @@ pub async fn routing_import_rules(
 pub fn routing_extract_parent_domain(domain: String) -> ApiResponse<Option<String>> {
     let suffix = crate::core::config_builder::extract_registrable_parent_suffix(&domain);
     ApiResponse::ok(suffix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cidr_rule(payload: &str) -> CustomRuleItem {
+        CustomRuleItem {
+            id: "t".to_string(),
+            name: None,
+            rule_type: "ip_cidr".to_string(),
+            payload: payload.to_string(),
+            // direct 属于基础出站白名单，校验不依赖磁盘上的 config.json
+            outbound_tag: "direct".to_string(),
+            enabled: true,
+            description: None,
+        }
+    }
+
+    #[test]
+    fn is_valid_cidr_accepts_telegram_and_bad_inputs_are_rejected() {
+        assert!(is_valid_cidr("91.108.4.0/22"));
+        assert!(is_valid_cidr("0.0.0.0/0"));
+        assert!(is_valid_cidr("2001:b28:f23d::/48"));
+        assert!(is_valid_cidr("2001:db8::1/128"));
+
+        assert!(!is_valid_cidr("91.108.4.0"));
+        assert!(!is_valid_cidr("91.108.4.0/33"));
+        assert!(!is_valid_cidr("91.108.4.0/022"));
+        assert!(!is_valid_cidr("91.108.4.0/-1"));
+        assert!(!is_valid_cidr("91.108.4.0/"));
+        assert!(!is_valid_cidr("91.108.4.0/22/1"));
+        assert!(!is_valid_cidr("256.1.1.1/24"));
+        assert!(!is_valid_cidr("2001:b28:f23d::/129"));
+        assert!(!is_valid_cidr("not-an-ip/24"));
+        assert!(!is_valid_cidr("91.108.4.0 /22"));
+    }
+
+    #[test]
+    fn validate_custom_rule_blocks_bad_cidr_and_allows_valid_group() {
+        assert!(validate_custom_rule(&cidr_rule("91.108.4.0/22\n2001:b28:f23d::/48")).is_ok());
+        assert!(validate_custom_rule(&cidr_rule("91.108.4.0/22\n# 注释\n91.108.4.0/40")).is_err());
+        assert!(validate_custom_rule(&cidr_rule("   ")).is_err());
+    }
 }
