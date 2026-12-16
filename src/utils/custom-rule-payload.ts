@@ -973,7 +973,7 @@ export function computePresetOverlaps(
       items.some((ruleItem) => ruleItemCoversPresetItem(rule.rule_type, ruleItem, presetItem))
     );
     if (hit.length === 0) continue;
-    const ruleName = (rule.name || "").trim() || getCustomRuleDisplayTitle(rule as any);
+    const ruleName = (rule.name || "").trim() || getCustomRuleDisplayTitle(rule);
     result.push({
       ruleName,
       ruleType: rule.rule_type,

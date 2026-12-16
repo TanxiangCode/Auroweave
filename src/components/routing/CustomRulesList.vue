@@ -93,7 +93,9 @@
           </button>
         </div>
 
-        <span class="filter-count-hint">共 {{ filteredRules.length }} 条</span>
+        <span class="filter-count-hint" title="规则自上而下逐条匹配，越靠前优先级越高">
+          共 {{ filteredRules.length }} 条 · 按列表顺序匹配，靠前优先
+        </span>
       </div>
     </div>
 
@@ -185,6 +187,24 @@
                 @change="toggleRuleEnabled(rule)"
               />
             </label>
+
+            <!-- 上移 / 下移（调整匹配优先级） -->
+            <button
+              class="btn-reorder"
+              :disabled="!canReorder || rules.findIndex(r => r.id === rule.id) <= 0"
+              :title="canReorder ? '上移（提高匹配优先级）' : '清除搜索与筛选后可调整顺序'"
+              @click="moveRule(rule, -1)"
+            >
+              <BaseIcon name="ChevronUp" :size="14" />
+            </button>
+            <button
+              class="btn-reorder"
+              :disabled="!canReorder || rules.findIndex(r => r.id === rule.id) >= rules.length - 1"
+              :title="canReorder ? '下移（降低匹配优先级）' : '清除搜索与筛选后可调整顺序'"
+              @click="moveRule(rule, 1)"
+            >
+              <BaseIcon name="ChevronDown" :size="14" />
+            </button>
 
             <!-- 编辑按钮 -->
             <button
@@ -319,10 +339,12 @@
     <!-- 独立常用规则组预设库弹窗 -->
     <RulePresetLibraryModal
       :visible="showPresetModal"
-      :existing-rule-names="existingRuleNames"
+      :existing-rules="rules"
+      :busy-keys="pendingPresetKeys"
       @close="showPresetModal = false"
       @quick-add="handlePresetQuickAdd"
       @load-to-editor="handlePresetLoadToEditor"
+      @bulk-add="handlePresetBulkAdd"
     />
   </div>
 </template>
@@ -334,6 +356,7 @@ import {
   getCustomRules,
   addCustomRule,
   deleteCustomRule,
+  saveCustomRules,
   exportRoutingRules,
   importRoutingRules,
   type CustomRuleItem,
@@ -359,15 +382,36 @@ const isEditing = ref(false);
 const toast = useToast();
 const importFileInput = ref<HTMLInputElement | null>(null);
 
-/** 已添加到列表中的规则组名称集合（用于预设库标记“已添加”） */
-const existingRuleNames = computed(
-  () =>
-    new Set(
-      rules.value
-        .map((r) => (r.name || "").trim())
-        .filter(Boolean)
-    )
+/** 进行中的预设添加任务 key：单条用 preset.id，批量用 "bulk"，防止重复点击 */
+const pendingPresetKeys = ref<Set<string>>(new Set());
+
+function setPresetBusy(key: string, busy: boolean) {
+  const next = new Set(pendingPresetKeys.value);
+  if (busy) next.add(key);
+  else next.delete(key);
+  pendingPresetKeys.value = next;
+}
+
+/** 仅在未搜索、未筛选时允许调整规则顺序，避免列表展示顺序与真实顺序不一致 */
+const canReorder = computed(
+  () => typeFilter.value === "all" && !searchQuery.value.trim()
 );
+
+async function moveRule(rule: CustomRuleItem, delta: -1 | 1) {
+  if (!canReorder.value) return;
+  const from = rules.value.findIndex((r) => r.id === rule.id);
+  const to = from + delta;
+  if (from < 0 || to < 0 || to >= rules.value.length) return;
+  const next = [...rules.value];
+  [next[from], next[to]] = [next[to], next[from]];
+  const res = await saveCustomRules(next);
+  if (res.success) {
+    rules.value = next;
+    toast.success("规则顺序已更新", `[${getCustomRuleDisplayTitle(rule)}] 优先级已${delta < 0 ? "提高" : "降低"}`);
+  } else {
+    toast.error("调整顺序失败", res.error || "未知异常");
+  }
+}
 
 /** 导出全部规则：落盘到用户选择的文件（应用内拼 JSON，经 Blob 下载） */
 async function handleExport() {
@@ -532,21 +576,82 @@ async function handlePresetQuickAdd(payload: {
   outboundTag: string;
 }) {
   const { preset, outboundTag } = payload;
-  const item: CustomRuleItem = {
-    id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
-    name: preset.name,
-    rule_type: preset.rule_type,
-    payload: preset.payloads.join("\n"),
-    outbound_tag: outboundTag,
-    enabled: true,
-    description: preset.description,
-  };
-  const res = await addCustomRule(item);
-  if (res.success) {
-    toast.success("预设规则组已添加", `[${preset.name}] → ${groupDisplayName(outboundTag)}`);
-    await fetchData();
-  } else {
-    toast.error("添加预设失败", res.error || "未知异常");
+  if (pendingPresetKeys.value.has(preset.id)) return;
+  setPresetBusy(preset.id, true);
+  try {
+    const item: CustomRuleItem = {
+      id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+      name: preset.name,
+      rule_type: preset.rule_type,
+      payload: preset.payloads.join("\n"),
+      outbound_tag: outboundTag,
+      enabled: true,
+      description: preset.description,
+    };
+    const res = await addCustomRule(item);
+    if (res.success) {
+      toast.success("预设规则组已添加", `[${preset.name}] → ${groupDisplayName(outboundTag)}`);
+      await fetchData();
+    } else {
+      toast.error("添加预设失败", res.error || "未知异常");
+    }
+  } finally {
+    setPresetBusy(preset.id, false);
+  }
+}
+
+/** 批量添加预设：一次性写入全部新规则，只触发一次配置重建与内核重载 */
+async function handlePresetBulkAdd(payload: {
+  presets: CustomRulePreset[];
+  outboundTag: string;
+}) {
+  const { presets, outboundTag } = payload;
+  if (presets.length === 0 || pendingPresetKeys.value.has("bulk")) return;
+  setPresetBusy("bulk", true);
+  try {
+    const latest = await getCustomRules();
+    if (!latest.success || !latest.data) {
+      toast.error("批量添加失败", latest.error || "读取现有规则失败");
+      return;
+    }
+    const existing = latest.data;
+    const stamp = Date.now().toString(36);
+    const additions: CustomRuleItem[] = presets
+      .filter((preset) => {
+        // 二次校验：避免弹窗打开期间其他操作已添加同组
+        const items = new Set(
+          existing
+            .filter((r) => r.rule_type === preset.rule_type)
+            .flatMap((r) => parseCustomRulePayloads(r.rule_type, r.payload))
+        );
+        return !preset.payloads.every((p) => items.has(p));
+      })
+      .map((preset, idx) => ({
+        id: `${stamp}${idx}${Math.random().toString(36).slice(2, 5)}`,
+        name: preset.name,
+        rule_type: preset.rule_type,
+        payload: preset.payloads.join("\n"),
+        outbound_tag: outboundTag,
+        enabled: true,
+        description: preset.description,
+      }));
+    if (additions.length === 0) {
+      toast.info("无需添加", "所选规则组已全部存在");
+      await fetchData();
+      return;
+    }
+    const res = await saveCustomRules([...existing, ...additions]);
+    if (res.success) {
+      toast.success(
+        "预设规则组已添加",
+        `${additions.length} 组 → ${groupDisplayName(outboundTag)}`
+      );
+      await fetchData();
+    } else {
+      toast.error("批量添加失败", res.error || "未知异常");
+    }
+  } finally {
+    setPresetBusy("bulk", false);
   }
 }
 
@@ -1000,7 +1105,8 @@ onActivated(() => {
 }
 
 .btn-edit,
-.btn-delete {
+.btn-delete,
+.btn-reorder {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1011,6 +1117,16 @@ onActivated(() => {
   cursor: pointer;
   opacity: 0.6;
   transition: opacity 0.15s, color 0.15s;
+}
+
+.btn-reorder:hover:not(:disabled) {
+  opacity: 1;
+  color: var(--accent-cyan-vivid, #00f2fe);
+}
+
+.btn-reorder:disabled {
+  opacity: 0.2;
+  cursor: not-allowed;
 }
 
 .btn-edit:hover {

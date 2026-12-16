@@ -26,6 +26,28 @@
 
 > 尚未发布的改动将在此累积。
 
+### Added（分流预设库与规则管理）
+
+- **域名规则预设库扩至 49 组 / 313 项**（原 21 组 / 175 项，`src/utils/custom-rule-payload.ts`）：
+  - 补齐遗漏：Gemini 组新增 Antigravity 相关 `antigravity.google`、`antigravity.google.com`、
+    `businessaicode.googleapis.com`、`robinfrontend-pa.googleapis.com`、`robin-pa.googleapis.com`、
+    `signaler-pa.googleapis.com`、`signaler-pa.clients6.google.com`；Google 组补各地区域名与
+    `googlemail.com`、`google.ru`；YouTube 组补 Data API；Docker 组补 `dockerstatic.com`、
+    `cgr.dev`、`public.ecr.aws`；Cloudflare 组补 `cloudflarestorage.com`、`trycloudflare.com`；
+    Microsoft 组补 `office.net`、`aka.ms`、`microsoft365.com`、`outlook.com`、`hotmail.com`、
+    `onenote.com`；包仓库组补 `nodejs.org`、`repo1.maven.org`、`nuget.org`、`rubygems.org`、
+    `packagist.org`、`gradle.org`、`unpkg.com`、`cdn.jsdelivr.net`、`esm.sh`。
+  - 新增分类预设：xAI / Copilot / 其他 AI 平台、GitLab & Bitbucket、Stack Overflow、JetBrains、
+    Twitch / TikTok / Prime Video / Max、Reddit / Meta / LinkedIn / Bluesky & Mastodon、
+    PlayStation / Xbox / Nintendo / Riot / 暴雪战网 / PC 游戏平台、Notion / Slack / Zoom /
+    Atlassian / Dropbox / Apple / Adobe / Figma & Canva & Miro。
+  - 去除跨预设完全重复条目：`ghcr.io` 仅留 GitHub 组，`ggpht.com` 仅留 YouTube 组。
+- **预设库交互**：卡片支持展开查看全部域名、显示与已有规则的重叠项数与命中规则名、
+  多选/全选当前列表后批量添加（一次 `routing_save_custom_rules` 落盘，只重建与重载一次内核）；
+  “已添加”改为按同类型且包含预设全部条目判定，不再只看名称；添加按钮防重复点击。
+- **自定义规则支持上移/下移调整匹配优先级**（未搜索/未筛选时可用，保存走 `routing_save_custom_rules`），
+  列表头部标注“按列表顺序匹配，靠前优先”。
+
 ### Fixed（探测与守卫）
 
 - **健康守卫降频与故障转移风暴熔断**（`probe::guard`）：稳态探测间隔 1s → 10s
