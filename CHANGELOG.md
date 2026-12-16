@@ -28,7 +28,7 @@
 
 ### Added（分流预设库与规则管理）
 
-- **域名规则预设库扩至 49 组 / 313 项**（原 21 组 / 175 项，`src/utils/custom-rule-payload.ts`）：
+- **分流规则预设库扩至 50 组 / 327 项**（原 21 组 / 175 项，`src/utils/custom-rule-payload.ts`）：
   - 补齐遗漏：Gemini 组新增 Antigravity 相关 `antigravity.google`、`antigravity.google.com`、
     `businessaicode.googleapis.com`、`robinfrontend-pa.googleapis.com`、`robin-pa.googleapis.com`、
     `signaler-pa.googleapis.com`、`signaler-pa.clients6.google.com`；Google 组补各地区域名与
@@ -42,6 +42,9 @@
     PlayStation / Xbox / Nintendo / Riot / 暴雪战网 / PC 游戏平台、Notion / Slack / Zoom /
     Atlassian / Dropbox / Apple / Adobe / Figma & Canva & Miro。
   - 去除跨预设完全重复条目：`ghcr.io` 仅留 GitHub 组，`ggpht.com` 仅留 YouTube 组。
+  - 新增 `ip_cidr` 类型预设「Telegram IP 段」（官方 14 条 IPv4/IPv6 网段，
+    来源 `https://core.telegram.org/resources/cidr.txt`），覆盖按 IP 直连的 MTProto 流量。
+  - 新增 `isValidCidrEntry` 校验函数与单测；`computePresetOverlaps` 支持 `ip_cidr` 规则按条目精确重叠统计。
 - **预设库交互**：卡片支持展开查看全部域名、显示与已有规则的重叠项数与命中规则名、
   多选/全选当前列表后批量添加（一次 `routing_save_custom_rules` 落盘，只重建与重载一次内核）；
   “已添加”改为按同类型且包含预设全部条目判定，不再只看名称；添加按钮防重复点击。

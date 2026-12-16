@@ -478,6 +478,31 @@ export const CUSTOM_RULE_PRESETS: CustomRulePreset[] = [
     description: "Telegram 客户端、短链、CDN 与 Telegraph 图文域名组",
   },
   {
+    id: "telegram-ip",
+    category: "social",
+    label: "Telegram IP 段",
+    name: "Telegram IP 段",
+    rule_type: "ip_cidr",
+    // 来源：https://core.telegram.org/resources/cidr.txt（官方直连网段，MTProto 常按 IP 直连，域名规则匹配不到）
+    payloads: [
+      "91.105.192.0/23",
+      "91.108.4.0/22",
+      "91.108.8.0/22",
+      "91.108.12.0/22",
+      "91.108.16.0/22",
+      "91.108.20.0/22",
+      "91.108.56.0/22",
+      "149.154.160.0/20",
+      "185.76.151.0/24",
+      "2001:67c:4e8::/48",
+      "2001:b28:f23c::/48",
+      "2001:b28:f23d::/48",
+      "2001:b28:f23f::/48",
+      "2a0a:f280::/32",
+    ],
+    description: "Telegram 官方 IP 网段（含 IPv4/IPv6），覆盖按 IP 直连的 MTProto 流量",
+  },
+  {
     id: "discord",
     category: "social",
     label: "Discord",
@@ -868,6 +893,36 @@ export function isValidDomainEntry(entry: string): boolean {
 }
 
 /**
+ * 校验单条 IP CIDR 条目格式：IPv4 或 IPv6 地址 + 合法的前缀长度
+ */
+export function isValidCidrEntry(entry: string): boolean {
+  if (!entry || entry !== entry.trim()) return false;
+  const parts = entry.split("/");
+  if (parts.length !== 2) return false;
+  const [addr, prefixStr] = parts;
+  if (!/^(0|[1-9]\d*)$/.test(prefixStr)) return false;
+  const prefix = Number(prefixStr);
+
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(addr)) {
+    const octets = addr.split(".").map(Number);
+    if (octets.some((n) => n < 0 || n > 255)) return false;
+    return prefix >= 0 && prefix <= 32;
+  }
+
+  if (!addr.includes(":") || !/^[0-9a-fA-F:]+$/.test(addr)) return false;
+  // IPv6 仅允许最多一次 "::" 压缩
+  if (addr.indexOf("::") !== addr.lastIndexOf("::")) return false;
+  const groups = addr.split(":");
+  const present = groups.filter((g) => g.length > 0);
+  if (present.some((g) => g.length > 4)) return false;
+  const hasCompression = addr.includes("::");
+  if (!hasCompression && present.length !== 8) return false;
+  // "::" 至少代表 1 组，压缩后总组数不得超过 8
+  if (hasCompression && 8 - present.length < 1) return false;
+  return prefix >= 0 && prefix <= 128;
+}
+
+/**
  * 解析规则 payload 中的多个匹配项（保序去重）
  */
 export function parseCustomRulePayloads(ruleType: string, payload: string): string[] {
@@ -949,17 +1004,34 @@ function ruleItemCoversPresetItem(ruleType: string, ruleItem: string, presetItem
     return presetItem === ruleItem || presetItem.endsWith(`.${ruleItem}`);
   }
   if (ruleType === "domain_keyword") return presetItem.includes(ruleItem);
+  if (ruleType === "ip_cidr") return presetItem === ruleItem;
   return false;
 }
 
 /**
- * 找出预设条目已被哪些现有规则命中（仅针对域名类预设与域名/后缀/关键字规则）
+ * 找出预设条目已被哪些现有规则命中（域名类预设对应域名/后缀/关键字规则，IP 类预设对应 ip_cidr 规则）
  * 后端按列表顺序逐条匹配，已有规则均排在新添加的预设组之前，因此重叠项会先被已有规则命中
  */
 export function computePresetOverlaps(
   preset: Pick<CustomRulePreset, "rule_type" | "payloads">,
   rules: ExistingCustomRuleLike[]
 ): PresetOverlapInfo[] {
+  if (preset.rule_type === "ip_cidr") {
+    const result: PresetOverlapInfo[] = [];
+    for (const rule of rules) {
+      if (rule.enabled === false || rule.rule_type !== "ip_cidr") continue;
+      const items = new Set(parseCustomRulePayloads(rule.rule_type, rule.payload));
+      const hit = preset.payloads.filter((presetItem) => items.has(presetItem));
+      if (hit.length === 0) continue;
+      result.push({
+        ruleName: (rule.name || "").trim() || getCustomRuleDisplayTitle(rule),
+        ruleType: rule.rule_type,
+        count: hit.length,
+        sample: hit.slice(0, 3),
+      });
+    }
+    return result;
+  }
   if (preset.rule_type !== "domain_suffix" && preset.rule_type !== "domain") return [];
   const result: PresetOverlapInfo[] = [];
   for (const rule of rules) {

@@ -9,6 +9,7 @@ import {
   normalizeCustomRulePayload,
   getCustomRuleDisplayTitle,
   isValidDomainEntry,
+  isValidCidrEntry,
   computePresetOverlaps,
   isPresetAdded,
 } from "@/utils/custom-rule-payload";
@@ -104,6 +105,12 @@ describe("normalizeCustomRulePayload & getCustomRuleDisplayTitle", () => {
           expect(hasParentInSameGroup, `${p.id}: ${d} 存在冗余父后缀`).toBe(false);
         }
       }
+
+      if (p.rule_type === "ip_cidr") {
+        for (const cidr of p.payloads) {
+          expect(isValidCidrEntry(cidr), `${p.id}: 非法 CIDR 条目 ${JSON.stringify(cidr)}`).toBe(true);
+        }
+      }
     }
 
     const gemini = CUSTOM_RULE_PRESETS.find((p) => p.id === "gemini")!;
@@ -146,6 +153,53 @@ describe("normalizeCustomRulePayload & getCustomRuleDisplayTitle", () => {
     expect(pkg.payloads).toContain("repo1.maven.org");
     expect(pkg.payloads).toContain("unpkg.com");
     expect(pkg.payloads).toContain("cdn.jsdelivr.net");
+
+    // Telegram 按 IP 直连的 MTProto 流量：官方 CIDR 网段预设（含 IPv4/IPv6）
+    const tgIp = CUSTOM_RULE_PRESETS.find((p) => p.id === "telegram-ip")!;
+    expect(tgIp.rule_type).toBe("ip_cidr");
+    expect(tgIp.payloads).toContain("91.108.56.0/22");
+    expect(tgIp.payloads).toContain("149.154.160.0/20");
+    expect(tgIp.payloads).toContain("2001:b28:f23d::/48");
+    expect(tgIp.payloads).toContain("2a0a:f280::/32");
+    expect(tgIp.payloads).toHaveLength(14);
+  });
+});
+
+describe("isValidCidrEntry（闸门反向自测：已知错误输入必须被拒绝）", () => {
+  it("拒绝缺失前缀、越界前缀、非法地址与多余字符", () => {
+    const badInputs = [
+      "91.108.56.0",
+      "91.108.56.0/33",
+      "91.108.56.0/-1",
+      "91.108.56.0/",
+      "91.108.56.0/22/1",
+      "91.108.56.256/24",
+      "91.108.56/24",
+      "91.108.56.0/024",
+      "2001:b28:f23d::/129",
+      "2001:b28:f23d:::/48",
+      "1:2:3:4:5:6:7:8:9/64",
+      "1:2:3:4:5:6:7/64",
+      "192.168.1.0/24 ",
+      "",
+    ];
+    for (const bad of badInputs) {
+      expect(isValidCidrEntry(bad), `错误输入未被拦截: ${JSON.stringify(bad)}`).toBe(false);
+    }
+  });
+
+  it("接受合法 IPv4/IPv6 CIDR 条目", () => {
+    for (const ok of [
+      "91.108.56.0/22",
+      "149.154.160.0/20",
+      "0.0.0.0/0",
+      "2001:67c:4e8::/48",
+      "1:2:3:4:5:6:7:8/128",
+      "::/0",
+      "::1/128",
+    ]) {
+      expect(isValidCidrEntry(ok), `合法输入被误判: ${ok}`).toBe(true);
+    }
   });
 });
 
@@ -211,5 +265,24 @@ describe("computePresetOverlaps & isPresetAdded", () => {
     expect(isPresetAdded(gemini, [
       { name: "只含一半", rule_type: "domain_suffix", payload: "gemini.google.com" },
     ])).toBe(false);
+
+    const tgIp = CUSTOM_RULE_PRESETS.find((p) => p.id === "telegram-ip")!;
+    expect(isPresetAdded(tgIp, [
+      { name: "Telegram IP 段", rule_type: "ip_cidr", payload: tgIp.payloads.join("\n") },
+    ])).toBe(true);
+    expect(isPresetAdded(tgIp, [
+      { name: "Telegram IP 段", rule_type: "domain_suffix", payload: tgIp.payloads.join("\n") },
+    ])).toBe(false);
+  });
+
+  it("ip_cidr 预设按条目精确重叠统计，不与非 ip_cidr 规则混淆", () => {
+    const tgIp = CUSTOM_RULE_PRESETS.find((p) => p.id === "telegram-ip")!;
+    const overlaps = computePresetOverlaps(tgIp, [
+      { name: "我的 Telegram 段", rule_type: "ip_cidr", payload: "91.108.56.0/22\n149.154.160.0/20" },
+      { name: "域名组", rule_type: "domain_suffix", payload: "telegram.org" },
+    ]);
+    expect(overlaps).toHaveLength(1);
+    expect(overlaps[0].ruleName).toBe("我的 Telegram 段");
+    expect(overlaps[0].count).toBe(2);
   });
 });
