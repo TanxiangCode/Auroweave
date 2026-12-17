@@ -469,9 +469,9 @@ async function save() {
         </div>
 
         <div class="marker-hint">
-          三项留空即使用内置默认。判据基准同步自 beck-8/subs-check 与
-          sinspired/subs-check-pro（2026-10-24，含 Gemini 香港/澳门解封修正）；
-          若某服务再次全量异常（如 Google 再轮换混淆 ID），可从社区脚本同步最新特征到此更新。
+          三项留空即使用内置默认。当前检测判据已同步至 2026-12 最新官方地区政策与社区基准（含
+          Gemini 全球免费任务区放开、Claude 官方支持地区清单更新及流媒体/AI 防误判修正）；
+          若服务商改版导致检测异常，可在此临时覆盖回退特征。
         </div>
       </div>
     </div>

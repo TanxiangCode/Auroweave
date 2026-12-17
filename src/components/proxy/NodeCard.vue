@@ -105,7 +105,7 @@
           class="card-action-btn unlock-btn"
           :class="{ active: isUnlockChecking }"
           :disabled="isUnlockChecking || unlockBatchLocked"
-          title="AI 服务解锁检测（Gemini/Claude/ChatGPT + 出口 IP），在独立测试内核中进行，不影响当前网络"
+          title="服务解锁检测（AI 与流媒体 + 出口 IP），不影响当前网络"
           @click.stop="$emit('check-unlock', nodeTag)"
         >
           <span v-if="isUnlockChecking" class="spin-icon"><BaseIcon name="RefreshCw" :size="12" class="spin" /></span>

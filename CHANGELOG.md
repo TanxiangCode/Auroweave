@@ -26,6 +26,20 @@
 
 > 尚未发布的改动将在此累积。
 
+### Changed（解锁检测引擎同步 2026-12 官方政策与上游判据）
+
+- **Gemini 地区分级同步 2026-12 全球免费 Tasks 放开政策**（`src-tauri/src/core/unlock_check.rs`）：
+  - Google 于 2026-12-02/03 将免费 Gemini Tasks 放开至全球 190+ 支持地区，原 6 国白名单（US/JP/KR/CA/AU/IN）切换为「封禁区（7 国 → No）+ Tasks 合规排除区（EEA 30 国 + UK + CH + NG，共 33 国 → Risky）+ 其余支持地区（含 SG/TW/HK/MO 等 → Yes）」；
+  - 补齐 `viewer session` 转义引号匹配、封禁名单与 `edHLke` + `XgpeRd` 双正向标记矛盾时的 `Risky` 交叉验证，以及 `/sorry/` Bot 盾触发时联动 `policies.google.com` 核验出口是否落在封禁区。
+- **ChatGPT iOS 客户端探测修复 403 误降级**（`src-tauri/src/core/unlock_check.rs`）：
+  - 对齐 `sinspired/subs-check-pro`（2026-12-14 `b17ebb3`），识别 `ios.chat.openai.com/` 根路径返回的 `{"type":"dc","cf_details":"...request is not allowed. please try again later."}` 为预期正向信号（即使 HTTP 403 也不再误判为仅 Web 可用 `Risky`），并补齐移动端请求头及 `cookie_requirements` 的 HTTP 451 / 空体校验。
+- **Claude / YouTube / Netflix / Disney+ / Copilot 判据全面加固**（`src-tauri/src/core/unlock_check.rs`）：
+  - **Claude**：同步 Anthropic 2026-11-12 官方 Supported Regions 清单，清单外有效地区码（如 VE/XK）标为 `Risky`；`cdn-cgi/trace` 改为按行解析 `loc=` 避免子串误命中，并兼容 HTTP 451；
+  - **YouTube Premium**：移除过宽的 `youtube premium` 产品名匹配以消除未开通页假阳性，仅认 `ad-free` / `spunlimited` 能力标记，并校验 `final_url` 域名与 `google.cn` / `/sorry/` 跳转；
+  - **Netflix**：保留非自制剧（81280792）+ 自制剧（70143836）双探以区分全解锁与仅自制剧，叠加正文不可用文案（`Oh no!` 等）、片名关键字与 `/title/{id}` 落点校验消除 HTTP 200 假阳性；
+  - **Disney+**：区分 HTTP 451 / 明确地理封锁文案（`No`）与无地理标记的普通 403 WAF 拦截（`Risky`），补齐 `Accept` / `Accept-Language` 请求头；
+  - **Copilot**：改为 `/c/api/user` 优先探测（返回有效 `id` + 两位 `regionCode` 单请求直通 `Yes`），未直通时再回退主页并校验 Cloudflare 拦截页；通用 `BROWSER_UA` 升至 Chrome 131。
+
 ### Added（分流预设库与规则管理）
 
 - **分流规则预设库扩至 50 组 / 327 项**（原 21 组 / 175 项，`src/utils/custom-rule-payload.ts`）：
