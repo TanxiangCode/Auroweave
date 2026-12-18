@@ -124,7 +124,7 @@ const FRAGMENT_SHADER_SRC = `
   }
 
   void main() {
-    vec2 p = (vUv - 0.5) * 2.15;
+    vec2 p = (vUv - 0.5) * 1.92;
     float r = length(p);
     float a = atan(p.y, p.x);
 
@@ -139,21 +139,21 @@ const FRAGMENT_SHADER_SRC = `
       float ampScale = 0.55 + 0.45 * uIntensity;
       float wave = (sin(a * freq + uTime * speed + phase) * 0.048
                   + cos(a * (freq + 1.0) - uTime * speed * 0.7 + phase) * 0.022) * ampScale;
-      float ringR = 0.62 + wave;
+      float ringR = 0.66 + wave;
 
       float shimmer = 0.45 + 0.55 * pow(0.5 + 0.5 * sin(a - uTime * (0.9 + fi * 0.12) * dir + phase), 2.0);
       float dist = abs(r - ringR);
-      float glow = (0.0052 / (dist + 0.0042)) * shimmer;
+      float glow = (0.0058 / (dist + 0.0042)) * shimmer;
 
       vec3 strandCol = mix(uColorA, uColorB, fi / 5.0);
       if (i == 4 || i == 5) strandCol = mix(strandCol, uColorC, 0.45);
       acc += strandCol * glow * (0.14 + 0.22 * uIntensity);
     }
 
-    float softHalo = exp(-pow((r - 0.62) * 5.2, 2.0)) * (0.07 + 0.17 * uIntensity);
+    float softHalo = exp(-pow((r - 0.66) * 5.0, 2.0)) * (0.07 + 0.17 * uIntensity);
     acc += mix(uColorB, uColorA, 0.5 + 0.5 * sin(a - uTime * 0.6)) * softHalo;
 
-    float edgeFade = smoothstep(1.02, 0.76, r);
+    float edgeFade = smoothstep(0.96, 0.78, r);
     acc *= edgeFade;
 
     vec3 mapped = filmicTanh(acc * 1.15);
@@ -271,7 +271,7 @@ function initWebGL(): boolean {
   uColorCLoc = ctx.getUniformLocation(prog, "uColorC");
 
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const size = 280;
+  const size = 340;
   canvas.width = Math.round(size * dpr);
   canvas.height = Math.round(size * dpr);
   ctx.viewport(0, 0, canvas.width, canvas.height);
@@ -529,21 +529,21 @@ onBeforeUnmount(() => {
   display: flex;
   justify-content: center;
   align-items: center;
-  height: 276px;
+  height: 340px;
 }
 
 .energy-wing.full-center {
   flex-direction: column;
   height: auto;
-  gap: 32px;
+  gap: 28px;
   justify-content: center;
   align-items: center;
 }
 
 .energy-core {
   position: relative;
-  width: 280px;
-  height: 280px;
+  width: 340px;
+  height: 340px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -600,8 +600,8 @@ onBeforeUnmount(() => {
 .energy-hud {
   position: relative;
   z-index: 2;
-  width: 146px;
-  height: 146px;
+  width: 178px;
+  height: 178px;
   border-radius: 50%;
   background: radial-gradient(
     circle,
@@ -615,28 +615,28 @@ onBeforeUnmount(() => {
   justify-content: center;
   text-align: center;
   pointer-events: none;
-  padding: 12px;
+  padding: 14px;
 }
 
 .hud-mode-row {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  margin-bottom: 7px;
+  gap: 6px;
+  margin-bottom: 8px;
 }
 
 .hud-dot {
-  width: 5px;
-  height: 5px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: var(--core-accent);
   box-shadow: 0 0 8px var(--core-accent);
 }
 
 .hud-mode-label {
-  font-size: 9.5px;
+  font-size: 10.5px;
   font-weight: var(--weight-semibold);
-  letter-spacing: 1.8px;
+  letter-spacing: 2px;
   color: var(--text-secondary);
 }
 
@@ -645,7 +645,7 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   width: 100%;
 }
 
@@ -653,12 +653,12 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: baseline;
   justify-content: center;
-  gap: 4px;
+  gap: 5px;
   line-height: 1.05;
 }
 
 .hud-arrow {
-  font-size: 13px;
+  font-size: 14px;
   font-weight: var(--weight-semibold);
   opacity: 0.9;
 }
@@ -672,7 +672,7 @@ onBeforeUnmount(() => {
 }
 
 .hud-speed-val {
-  font-size: 20px;
+  font-size: 23px;
   font-weight: var(--weight-semibold);
   letter-spacing: -0.5px;
   font-variant-numeric: tabular-nums;
@@ -680,23 +680,23 @@ onBeforeUnmount(() => {
 }
 
 .hud-speed-unit {
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: var(--weight-medium);
   color: var(--text-secondary);
-  min-width: 28px;
+  min-width: 30px;
   text-align: left;
 }
 
 .hud-speed-divider {
-  width: 54px;
+  width: 66px;
   height: 1px;
   background: linear-gradient(90deg, transparent, var(--border-normal), transparent);
   opacity: 0.7;
 }
 
 .hud-icon {
-  width: 40px;
-  height: 40px;
+  width: 46px;
+  height: 46px;
   margin-bottom: 8px;
   transition: color 0.3s ease;
 }
