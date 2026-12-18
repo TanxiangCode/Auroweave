@@ -4,7 +4,7 @@
  *
  * 职责：WebSocket 订阅、精确 ID 状态跟踪、语义化转换、历史队列归档与流控
  */
-import { ref, computed, onActivated, onDeactivated } from "vue";
+import { ref, computed, onMounted, onUnmounted, onActivated, onDeactivated } from "vue";
 import { useConnectionStore } from "@/stores/connection.store";
 import { subscribeConnections } from "@/api/clash-ws";
 import { closeConnection, closeAllConnections } from "@/api/ipc/proxy";
@@ -120,7 +120,7 @@ export function useConnectionAudit() {
 
   let unsub: (() => void) | null = null;
 
-  onActivated(() => {
+  function activateAudit() {
     // 激活瞬间先用全局 store 已缓存的活跃连接快照立即回填，不等下一拍 WS 推帧
     if (!isPaused.value && connectionStore.connections.length > 0) {
       applyConnectionsSnapshot(connectionStore.connections);
@@ -130,14 +130,21 @@ export function useConnectionAudit() {
       if (isPaused.value) return;
       applyConnectionsSnapshot(payload.connections || []);
     });
-  });
+  }
 
-  onDeactivated(() => {
+  function deactivateAudit() {
     if (unsub) {
       unsub();
       unsub = null;
     }
-  });
+  }
+
+  // Vue 3.6 Vapor + RouterView KeepAlive 首次挂载未必触发 onActivated，
+  // 在 onMounted 与 onActivated 双钩子幂等订阅
+  onMounted(activateAudit);
+  onActivated(activateAudit);
+  onDeactivated(deactivateAudit);
+  onUnmounted(deactivateAudit);
 
   /** 关闭指定连接 */
   async function handleCloseConnection(id: string) {

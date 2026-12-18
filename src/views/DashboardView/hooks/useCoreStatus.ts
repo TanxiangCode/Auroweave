@@ -6,7 +6,7 @@
  * 当检测到内核从停止变为运行时，主动触发 WebSocket 重连以恢复实时数据流
  * 在应用启动时显示"启动中"中间状态，避免从灰色待机直接跳变为已连接
  */
-import { type Ref, onActivated, onDeactivated, onMounted } from "vue";
+import { type Ref, onActivated, onDeactivated, onMounted, onUnmounted } from "vue";
 import { useProxyStore } from "@/stores/proxy.store";
 import { useSettingsStore } from "@/stores/settings.store";
 import { invoke } from "@tauri-apps/api/core";
@@ -112,16 +112,17 @@ export function useCoreStatus(options: UseCoreStatusOptions) {
     }
   }
 
-  // 首次挂载：仅加载一次设置（已有其他入口加载过则跳过）
-  onMounted(async () => {
+  /** 防止同一激活周期内 onMounted 与 onActivated 重复触发 */
+  let isActive = false;
+
+  async function activate() {
+    if (isActive) return;
+    isActive = true;
+
     if (!settingsStore.loaded) {
       await settingsStore.fetchSettings();
     }
-  });
-
-  // 每次激活：同步状态、拉取分组、启动轮询
-  onActivated(async () => {
-    proxyStore.fetchGroups();
+    void proxyStore.fetchGroups();
 
     try {
       await checkRunningStatus();
@@ -137,17 +138,31 @@ export function useCoreStatus(options: UseCoreStatusOptions) {
       logError(`[DashboardView] 获取核心运行状态异常: ${e instanceof Error ? e.message : e}`);
     }
 
+    if (!isActive) return;
     if (statusTimer) clearInterval(statusTimer);
     statusTimer = setInterval(checkRunningStatus, 3000);
-  });
+  }
 
-  // 离开页面时停止轮询
-  onDeactivated(() => {
+  function deactivate() {
+    isActive = false;
     if (statusTimer) {
       clearInterval(statusTimer);
       statusTimer = null;
     }
+  }
+
+  // Vue 3.6 Vapor + RouterView KeepAlive 互操作下首次挂载未必触发 onActivated，
+  // 必须同时在 onMounted 与 onActivated 幂等激活
+  onMounted(() => {
+    void activate();
   });
+
+  onActivated(() => {
+    void activate();
+  });
+
+  onDeactivated(deactivate);
+  onUnmounted(deactivate);
 
   return { checkRunningStatus };
 }

@@ -6,7 +6,7 @@
  * 职责：布局拼装、状态绑定、Hook 协调
  * 业务逻辑全部委托至各子组件与 Hook
  */
-import { onMounted, onActivated, onDeactivated, ref, computed, watch } from "vue";
+import { onMounted, onUnmounted, onActivated, onDeactivated, ref, computed, watch } from "vue";
 import { useProxyStore } from "@/stores/proxy.store";
 import { useSpeedtestStore } from "@/stores/speedtest.store";
 import { useUnlockStore } from "@/stores/unlock.store";
@@ -292,11 +292,8 @@ async function onGroupSelect(groupTag: string) {
 
 /** 定期刷新分组状态（更新 URLTest 组的 now 字段）的定时器 */
 let groupRefreshTimer: ReturnType<typeof setInterval> | null = null;
-
-onMounted(() => {
-  proxyStore.loadCustomGroupRules();
-  void proxyStore.initEventListeners();
-});
+/** 防止同一激活周期内 onMounted 与 onActivated 重复执行 */
+let isProxiesActive = false;
 
 /** 手动刷新分组、节点池及解锁结果，保持自定义组与真实组最新同步 */
 async function handleManualRefresh() {
@@ -307,22 +304,17 @@ async function handleManualRefresh() {
   });
 }
 
-// KeepAlive 激活时：重新拉取分组与节点数据
-// 解决订阅刷新后 nodeMap 被清空但 ProxiesView 未重新挂载导致节点不显示的问题
-// 性能：原来五个 await 串行（mode→groups→speedtest→unlock→nodes），
-// 每次进入页面都叠加多轮 IPC 往返，路由切换动画期间阻塞渲染出现明显卡顿。
-// 现在：分组数据先行（渲染依赖它），测速/解锁 store 初始化与节点拉取并行，
-// 未完成的初始化不阻塞视图出现。
-onActivated(async () => {
-  // 事件监听注册型初始化（幂等，已有缓存直接返回）——后台并行，不阻塞渲染
+// 激活初始化：拉取分组与节点数据、初始化测速/解锁 store 并启动 15s 静默轮询。
+// 兼容 Vue 3.6 Vapor + RouterView KeepAlive 互操作下首次挂载不触发 onActivated 的情况。
+async function activateProxiesView() {
+  if (isProxiesActive) return;
+  isProxiesActive = true;
+
   const storesInit = Promise.all([
     speedtestStore.init(),
     unlockStore.init(),
   ]).catch(() => {});
 
-  // fetchGroups/initSelectedGroup 均可能因 IPC 超时 reject：必须逐个兜底，
-  // 否则异常会炸断整条激活链——后续 initSelectedGroup、storesInit 与
-  // **15s 轮询定时器的创建**全部被跳过，本次会话内组的 now 字段永不刷新。
   try {
     await proxyStore.fetchGroups();
   } catch (e) {
@@ -335,8 +327,7 @@ onActivated(async () => {
   }
   await storesInit;
 
-  // 定期刷新分组列表以更新 URLTest 组的 now 字段（当前选中节点）。
-  // 若首次进入时恰逢内核重启导致分组或节点未拉到，定时刷新成功后自动补初始化选中分组与节点
+  if (!isProxiesActive) return;
   if (groupRefreshTimer) clearInterval(groupRefreshTimer);
   groupRefreshTimer = setInterval(async () => {
     const ok = await proxyStore.refreshGroups();
@@ -346,6 +337,24 @@ onActivated(async () => {
       await initSelectedGroup().catch(() => {});
     }
   }, 15000);
+}
+
+function deactivateProxiesView() {
+  isProxiesActive = false;
+  if (groupRefreshTimer) {
+    clearInterval(groupRefreshTimer);
+    groupRefreshTimer = null;
+  }
+}
+
+onMounted(() => {
+  proxyStore.loadCustomGroupRules();
+  void proxyStore.initEventListeners();
+  void activateProxiesView();
+});
+
+onActivated(() => {
+  void activateProxiesView();
 });
 
 // 分组列表从空恢复（如内核重启后后台事件拉回分组）且尚未选中分组时，自动补全初始化
@@ -358,12 +367,8 @@ watch(
   }
 );
 
-onDeactivated(() => {
-  if (groupRefreshTimer) {
-    clearInterval(groupRefreshTimer);
-    groupRefreshTimer = null;
-  }
-});
+onDeactivated(deactivateProxiesView);
+onUnmounted(deactivateProxiesView);
 </script>
 
 <template>

@@ -6,7 +6,7 @@
  * 职责：布局拼装、状态绑定、Hook 协调
  */
 import { storeToRefs } from "pinia";
-import { computed, onActivated, watch } from "vue";
+import { computed, onActivated, onDeactivated, onMounted, watch } from "vue";
 import { useRouter } from "vue-router";
 import { useConnectionStore } from "@/stores/connection.store";
 import { useProxyStore } from "@/stores/proxy.store";
@@ -70,12 +70,21 @@ function navigate(path: string) {
   router.push(path);
 }
 
-// KeepAlive 激活时拉取订阅列表，供 IdleTipsPanel 判断是否显示订阅入口按钮
-// （避免 setup 顶层执行导致缓存后不再刷新）
-// 出口探测同样在激活时触发（代理开着才有意义；出口胶囊被关闭时跳过）
-onActivated(() => {
+let isDashboardActive = false;
+
+function activateDashboard() {
+  if (isDashboardActive) return;
+  isDashboardActive = true;
   subStore.fetchAll();
   if (proxyActive.value && showEgressIp.value) refreshEgress();
+}
+
+// Vue 3.6 Vapor + RouterView KeepAlive 首次挂载未必触发 onActivated，
+// 在 onMounted 与 onActivated 双钩子幂等执行
+onMounted(activateDashboard);
+onActivated(activateDashboard);
+onDeactivated(() => {
+  isDashboardActive = false;
 });
 
 // 代理从关到开时补一次探测（首次进入时 proxyActive 可能尚未就绪）
