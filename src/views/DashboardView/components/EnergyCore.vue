@@ -1,21 +1,13 @@
 <script setup lang="ts">
 /**
- * 中央能量核
+ * 中央能量核 — 多维声波光弦（WebGL GLSL 光学干涉 + 悬浮通透等大上下行 HUD）
  * 作者: TanXiang
  *
- * 视觉绝对重心：旋转圆环 + 呼吸动效 + 连接/待命状态图标
- *
- * 动画效果参考小米充电动画：
- *   圆环大部分暗淡，一段亮色"彗星"光带沿环旋转。
- *
- * 分层结构（z-index 从低到高）：
- *   .energy-ring            — 容器 + 暗色环底 + boxShadow 光晕
- *     .energy-rotor         — conic-gradient 彗星旋转层（仅 active 时存在）
- *     .energy-rotor::before — 模糊光晕（跟随彗星，营造泛光效果）
- *     .energy-inner         — 静止内容层（图标 + 文字）
+ * 采用零依赖原生 WebGL1 片段着色器渲染 6 道相位交错的激光丝绸波，
+ * 交叉处自然迸发 HDR 焦散高光；支持规则 / 全局 / 直连三套色板平滑过渡、
+ * 实时网速驱动律动、深浅主题自适应、鼠标 3D 视差以及 KeepAlive / 后台自动暂停。
  */
-import { computed, withDefaults } from "vue";
-import { CORE_GLOW_THEMES } from "../utils/core-glow-themes";
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from "vue";
 import IdleTipsPanel from "./IdleTipsPanel.vue";
 
 const props = withDefaults(
@@ -23,12 +15,17 @@ const props = withDefaults(
     proxyActive: boolean;
     coreStarting?: boolean;
     proxyMode: string;
-    rotationDeg: number;
+    downloadSpeed?: number;
+    uploadSpeed?: number;
+    /** 兼容保留字段 */
+    rotationDeg?: number;
   }>(),
   {
     proxyActive: false,
     coreStarting: false,
     proxyMode: "rule",
+    downloadSpeed: 0,
+    uploadSpeed: 0,
     rotationDeg: 0,
   }
 );
@@ -37,85 +34,486 @@ const emit = defineEmits<{
   toggle: [];
 }>();
 
-/** 当前主题（活跃 / 空闲 / 启动中） */
-const currentTheme = computed(() => {
-  if (props.coreStarting) return CORE_GLOW_THEMES["rule"]; // 启动中显示 rule 主题
-  if (!props.proxyActive) return null;
-  const mode = props.proxyMode as keyof typeof CORE_GLOW_THEMES;
-  return CORE_GLOW_THEMES[mode] || CORE_GLOW_THEMES.rule;
+interface ModePalette {
+  label: string;
+  accentCss: string;
+  glowCss: string;
+  colorA: [number, number, number];
+  colorB: [number, number, number];
+  colorC: [number, number, number];
+}
+
+const MODE_PALETTES: Record<string, ModePalette> = {
+  rule: {
+    label: "RULE",
+    accentCss: "#00f2fe",
+    glowCss: "rgba(0, 242, 254, 0.36)",
+    colorA: [0.0, 0.949, 0.996],
+    colorB: [0.31, 0.675, 0.996],
+    colorC: [0.506, 0.549, 0.973],
+  },
+  global: {
+    label: "GLOBAL",
+    accentCss: "#f093fb",
+    glowCss: "rgba(240, 147, 251, 0.38)",
+    colorA: [0.941, 0.576, 0.984],
+    colorB: [0.961, 0.341, 0.424],
+    colorC: [0.984, 0.573, 0.235],
+  },
+  direct: {
+    label: "DIRECT",
+    accentCss: "#43e97b",
+    glowCss: "rgba(67, 233, 123, 0.36)",
+    colorA: [0.263, 0.914, 0.482],
+    colorB: [0.22, 0.976, 0.843],
+    colorC: [0.22, 0.741, 0.973],
+  },
+};
+
+const IDLE_COLOR_A: [number, number, number] = [0.58, 0.64, 0.74];
+const IDLE_COLOR_B: [number, number, number] = [0.42, 0.48, 0.58];
+const IDLE_COLOR_C: [number, number, number] = [0.35, 0.41, 0.52];
+
+const activePalette = computed<ModePalette>(() => {
+  if (props.coreStarting) return MODE_PALETTES.rule;
+  return MODE_PALETTES[props.proxyMode] || MODE_PALETTES.rule;
 });
 
-/** 静止容器样式：暗色环底 + boxShadow 光晕 */
-const ringStyle = computed(() => {
-  if (!props.proxyActive) {
-    return { background: "var(--energy-idle)", boxShadow: "none" };
+/** 将字节/秒拆分为等宽数值与单位（1024 进制，1 位小数，保证上下行排版工整不抖动） */
+function splitSpeedParts(bytesPerSec: number): { value: string; unit: string } {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) {
+    return { value: "0.0", unit: "KB/s" };
   }
-  return {
-    background: currentTheme.value?.ring.ringBase ?? "transparent",
-    boxShadow: currentTheme.value?.ring.boxShadow,
+  const kb = bytesPerSec / 1024;
+  if (kb < 1024) {
+    return { value: kb.toFixed(1), unit: "KB/s" };
+  }
+  const mb = kb / 1024;
+  if (mb < 1024) {
+    return { value: mb.toFixed(1), unit: "MB/s" };
+  }
+  return { value: (mb / 1024).toFixed(2), unit: "GB/s" };
+}
+
+const downParts = computed(() => splitSpeedParts(props.downloadSpeed));
+const upParts = computed(() => splitSpeedParts(props.uploadSpeed));
+
+// === WebGL 着色器源码（与预览版方案 02 多维声波光弦保持完全一致的光学干涉算法） ===
+const VERTEX_SHADER_SRC = `
+  attribute vec2 aPos;
+  varying vec2 vUv;
+  void main() {
+    vUv = aPos * 0.5 + 0.5;
+    gl_Position = vec4(aPos, 0.0, 1.0);
+  }
+`;
+
+const FRAGMENT_SHADER_SRC = `
+  precision highp float;
+  uniform float uTime;
+  uniform float uIntensity;
+  uniform float uLightMode;
+  uniform vec3 uColorA;
+  uniform vec3 uColorB;
+  uniform vec3 uColorC;
+  varying vec2 vUv;
+
+  vec3 filmicTanh(vec3 x) {
+    vec3 e = exp(2.0 * clamp(x, -8.0, 8.0));
+    return (e - 1.0) / (e + 1.0);
+  }
+
+  void main() {
+    vec2 p = (vUv - 0.5) * 2.15;
+    float r = length(p);
+    float a = atan(p.y, p.x);
+
+    vec3 acc = vec3(0.0);
+    for (int i = 0; i < 6; i++) {
+      float fi = float(i);
+      float freq = 2.0 + mod(fi, 3.0);
+      float dir = (mod(fi, 2.0) < 0.5) ? 1.0 : -1.0;
+      float speed = (0.75 + fi * 0.16) * dir;
+      float phase = fi * 1.0472;
+
+      float ampScale = 0.55 + 0.45 * uIntensity;
+      float wave = (sin(a * freq + uTime * speed + phase) * 0.048
+                  + cos(a * (freq + 1.0) - uTime * speed * 0.7 + phase) * 0.022) * ampScale;
+      float ringR = 0.62 + wave;
+
+      float shimmer = 0.45 + 0.55 * pow(0.5 + 0.5 * sin(a - uTime * (0.9 + fi * 0.12) * dir + phase), 2.0);
+      float dist = abs(r - ringR);
+      float glow = (0.0052 / (dist + 0.0042)) * shimmer;
+
+      vec3 strandCol = mix(uColorA, uColorB, fi / 5.0);
+      if (i == 4 || i == 5) strandCol = mix(strandCol, uColorC, 0.45);
+      acc += strandCol * glow * (0.14 + 0.22 * uIntensity);
+    }
+
+    float softHalo = exp(-pow((r - 0.62) * 5.2, 2.0)) * (0.07 + 0.17 * uIntensity);
+    acc += mix(uColorB, uColorA, 0.5 + 0.5 * sin(a - uTime * 0.6)) * softHalo;
+
+    float edgeFade = smoothstep(1.02, 0.76, r);
+    acc *= edgeFade;
+
+    vec3 mapped = filmicTanh(acc * 1.15);
+    float lum = max(mapped.r, max(mapped.g, mapped.b));
+    float alpha = clamp(lum * 1.24, 0.0, 0.98) * edgeFade;
+
+    if (uLightMode > 0.5) {
+      mapped = mix(mapped, mix(uColorB, uColorA, 0.5) * 0.72, 0.28);
+    }
+    gl_FragColor = vec4(mapped, alpha);
+  }
+`;
+
+// === WebGL 运行时与视差状态 ===
+const canvasRef = ref<HTMLCanvasElement | null>(null);
+const coreStageRef = ref<HTMLDivElement | null>(null);
+const webglReady = ref(false);
+const tiltStyle = ref<Record<string, string>>({});
+
+let gl: WebGLRenderingContext | null = null;
+let program: WebGLProgram | null = null;
+let vertexBuf: WebGLBuffer | null = null;
+let uTimeLoc: WebGLUniformLocation | null = null;
+let uIntensityLoc: WebGLUniformLocation | null = null;
+let uLightModeLoc: WebGLUniformLocation | null = null;
+let uColorALoc: WebGLUniformLocation | null = null;
+let uColorBLoc: WebGLUniformLocation | null = null;
+let uColorCLoc: WebGLUniformLocation | null = null;
+
+let rafId = 0;
+let isComponentActive = true;
+let isLightTheme = false;
+let themeObserver: MutationObserver | null = null;
+
+let prevTime = 0;
+let shaderTime = 0;
+let curIntensity = 0.22;
+const curA: [number, number, number] = [0, 0.949, 0.996];
+const curB: [number, number, number] = [0.31, 0.675, 0.996];
+const curC: [number, number, number] = [0.506, 0.549, 0.973];
+
+let targetTiltX = 0;
+let targetTiltY = 0;
+let curTiltX = 0;
+let curTiltY = 0;
+
+function readIsLightTheme(): boolean {
+  if (typeof document === "undefined") return false;
+  return document.documentElement.getAttribute("data-theme") === "light";
+}
+
+function compileShader(ctx: WebGLRenderingContext, type: number, src: string): WebGLShader | null {
+  const sh = ctx.createShader(type);
+  if (!sh) return null;
+  ctx.shaderSource(sh, src);
+  ctx.compileShader(sh);
+  if (!ctx.getShaderParameter(sh, ctx.COMPILE_STATUS)) {
+    ctx.deleteShader(sh);
+    return null;
+  }
+  return sh;
+}
+
+function initWebGL(): boolean {
+  const canvas = canvasRef.value;
+  if (!canvas) return false;
+  const ctx = canvas.getContext("webgl", {
+    alpha: true,
+    antialias: true,
+    premultipliedAlpha: false,
+    powerPreference: "high-performance",
+  });
+  if (!ctx) return false;
+
+  const vs = compileShader(ctx, ctx.VERTEX_SHADER, VERTEX_SHADER_SRC);
+  const fs = compileShader(ctx, ctx.FRAGMENT_SHADER, FRAGMENT_SHADER_SRC);
+  if (!vs || !fs) return false;
+
+  const prog = ctx.createProgram();
+  if (!prog) return false;
+  ctx.attachShader(prog, vs);
+  ctx.attachShader(prog, fs);
+  ctx.linkProgram(prog);
+  ctx.deleteShader(vs);
+  ctx.deleteShader(fs);
+  if (!ctx.getProgramParameter(prog, ctx.LINK_STATUS)) {
+    ctx.deleteProgram(prog);
+    return false;
+  }
+
+  const buf = ctx.createBuffer();
+  if (!buf) {
+    ctx.deleteProgram(prog);
+    return false;
+  }
+  ctx.bindBuffer(ctx.ARRAY_BUFFER, buf);
+  ctx.bufferData(
+    ctx.ARRAY_BUFFER,
+    new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]),
+    ctx.STATIC_DRAW
+  );
+
+  const aPosLoc = ctx.getAttribLocation(prog, "aPos");
+  ctx.enableVertexAttribArray(aPosLoc);
+  ctx.vertexAttribPointer(aPosLoc, 2, ctx.FLOAT, false, 0, 0);
+
+  gl = ctx;
+  program = prog;
+  vertexBuf = buf;
+  uTimeLoc = ctx.getUniformLocation(prog, "uTime");
+  uIntensityLoc = ctx.getUniformLocation(prog, "uIntensity");
+  uLightModeLoc = ctx.getUniformLocation(prog, "uLightMode");
+  uColorALoc = ctx.getUniformLocation(prog, "uColorA");
+  uColorBLoc = ctx.getUniformLocation(prog, "uColorB");
+  uColorCLoc = ctx.getUniformLocation(prog, "uColorC");
+
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const size = 280;
+  canvas.width = Math.round(size * dpr);
+  canvas.height = Math.round(size * dpr);
+  ctx.viewport(0, 0, canvas.width, canvas.height);
+  ctx.clearColor(0, 0, 0, 0);
+
+  webglReady.value = true;
+  return true;
+}
+
+function lerpVec3(cur: [number, number, number], target: [number, number, number], t: number) {
+  cur[0] += (target[0] - cur[0]) * t;
+  cur[1] += (target[1] - cur[1]) * t;
+  cur[2] += (target[2] - cur[2]) * t;
+}
+
+function renderFrame(now: number) {
+  if (!isComponentActive || document.hidden) {
+    rafId = 0;
+    return;
+  }
+  rafId = requestAnimationFrame(renderFrame);
+
+  const dt = prevTime ? Math.min((now - prevTime) / 1000, 0.05) : 0.016;
+  prevTime = now;
+
+  const isActive = props.proxyActive;
+  const isStarting = props.coreStarting;
+  const totalMbps = ((props.downloadSpeed || 0) + (props.uploadSpeed || 0)) / (1024 * 1024);
+  const speedNorm = Math.min(1, Math.log1p(Math.max(0, totalMbps)) / Math.log1p(80));
+
+  const targetInt = isActive ? 0.78 + speedNorm * 0.34 : isStarting ? 0.88 : 0.24;
+  curIntensity += (targetInt - curIntensity) * Math.min(1, dt * 5.5);
+
+  const flowSpeed = isActive ? 0.95 + speedNorm * 1.15 : isStarting ? 1.65 : 0.32;
+  shaderTime += dt * flowSpeed;
+
+  const pal = activePalette.value;
+  const tgtA = isActive || isStarting ? pal.colorA : IDLE_COLOR_A;
+  const tgtB = isActive || isStarting ? pal.colorB : IDLE_COLOR_B;
+  const tgtC = isActive || isStarting ? pal.colorC : IDLE_COLOR_C;
+  const colorStep = Math.min(1, dt * 5.0);
+  lerpVec3(curA, tgtA, colorStep);
+  lerpVec3(curB, tgtB, colorStep);
+  lerpVec3(curC, tgtC, colorStep);
+
+  // 平滑 3D 视差倾斜
+  curTiltX += (targetTiltX - curTiltX) * Math.min(1, dt * 6.5);
+  curTiltY += (targetTiltY - curTiltY) * Math.min(1, dt * 6.5);
+  tiltStyle.value = {
+    transform: `rotateX(${curTiltX.toFixed(2)}deg) rotateY(${curTiltY.toFixed(2)}deg)`,
   };
-});
 
-/** 旋转层样式：conic-gradient 背景 */
-const rotorStyle = computed(() => {
-  if (!props.proxyActive) return {};
-  return { background: currentTheme.value?.ring.background };
-});
-
-/** 文字样式 */
-const textStyle = computed<{ color?: string; textShadow?: string }>(() => {
-  if (!props.proxyActive) {
-    return { color: "var(--text-secondary)", textShadow: "none" };
+  if (gl && program) {
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.useProgram(program);
+    gl.uniform1f(uTimeLoc, shaderTime);
+    gl.uniform1f(uIntensityLoc, curIntensity);
+    gl.uniform1f(uLightModeLoc, isLightTheme ? 1.0 : 0.0);
+    gl.uniform3f(uColorALoc, curA[0], curA[1], curA[2]);
+    gl.uniform3f(uColorBLoc, curB[0], curB[1], curB[2]);
+    gl.uniform3f(uColorCLoc, curC[0], curC[1], curC[2]);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
   }
-  return currentTheme.value?.text || { color: "var(--accent-cyan-vivid)" };
+}
+
+function startLoop() {
+  if (rafId || !isComponentActive || document.hidden) return;
+  prevTime = performance.now();
+  rafId = requestAnimationFrame(renderFrame);
+}
+
+function stopLoop() {
+  if (rafId) {
+    cancelAnimationFrame(rafId);
+    rafId = 0;
+  }
+}
+
+function handlePointerMove(e: MouseEvent) {
+  const el = coreStageRef.value;
+  if (!el) return;
+  const rect = el.getBoundingClientRect();
+  const cx = rect.left + rect.width / 2;
+  const cy = rect.top + rect.height / 2;
+  const nx = Math.max(-1, Math.min(1, (e.clientX - cx) / (window.innerWidth * 0.45)));
+  const ny = Math.max(-1, Math.min(1, (e.clientY - cy) / (window.innerHeight * 0.45)));
+  targetTiltY = nx * 9;
+  targetTiltX = -ny * 9;
+}
+
+function handlePointerLeave() {
+  targetTiltX = 0;
+  targetTiltY = 0;
+}
+
+function handleVisibilityChange() {
+  if (document.hidden) {
+    stopLoop();
+  } else if (isComponentActive) {
+    startLoop();
+  }
+}
+
+onMounted(() => {
+  isLightTheme = readIsLightTheme();
+  const pal = activePalette.value;
+  if (props.proxyActive || props.coreStarting) {
+    curA.splice(0, 3, ...pal.colorA);
+    curB.splice(0, 3, ...pal.colorB);
+    curC.splice(0, 3, ...pal.colorC);
+    curIntensity = 0.85;
+  } else {
+    curA.splice(0, 3, ...IDLE_COLOR_A);
+    curB.splice(0, 3, ...IDLE_COLOR_B);
+    curC.splice(0, 3, ...IDLE_COLOR_C);
+    curIntensity = 0.24;
+  }
+
+  initWebGL();
+
+  themeObserver = new MutationObserver(() => {
+    isLightTheme = readIsLightTheme();
+  });
+  themeObserver.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["data-theme", "class"],
+  });
+
+  window.addEventListener("mousemove", handlePointerMove, { passive: true });
+  window.addEventListener("mouseleave", handlePointerLeave);
+  document.addEventListener("visibilitychange", handleVisibilityChange);
+  startLoop();
 });
 
-/** 呼吸灯光晕颜色（配合 v-bind 实现动态关键帧） */
-const breathingGlowColor = computed(() => {
-  if (!props.proxyActive) return "var(--border-subtle)";
-  return currentTheme.value?.breathing || "color-mix(in srgb, var(--accent-cyan-vivid) 40%, transparent)";
+onActivated(() => {
+  isComponentActive = true;
+  isLightTheme = readIsLightTheme();
+  startLoop();
+});
+
+onDeactivated(() => {
+  isComponentActive = false;
+  stopLoop();
+});
+
+onBeforeUnmount(() => {
+  isComponentActive = false;
+  stopLoop();
+  themeObserver?.disconnect();
+  themeObserver = null;
+  window.removeEventListener("mousemove", handlePointerMove);
+  window.removeEventListener("mouseleave", handlePointerLeave);
+  document.removeEventListener("visibilitychange", handleVisibilityChange);
+  if (gl) {
+    if (vertexBuf) gl.deleteBuffer(vertexBuf);
+    if (program) gl.deleteProgram(program);
+    gl = null;
+  }
 });
 </script>
 
 <template>
   <div class="energy-wing" :class="{ 'full-center': !proxyActive }">
     <div
+      ref="coreStageRef"
       class="energy-core"
-      :class="{ connected: proxyActive }"
+      :class="{ connected: proxyActive, starting: coreStarting }"
+      :style="{
+        '--core-accent': activePalette.accentCss,
+        '--core-glow': activePalette.glowCss,
+      }"
+      role="button"
+      tabindex="0"
       @click="emit('toggle')"
+      @keydown.enter.prevent="emit('toggle')"
+      @keydown.space.prevent="emit('toggle')"
       :title="proxyActive ? '网络已接管，点击安全释放并休眠' : '核心已待命，点击唤醒并接管流量'"
     >
-      <div class="energy-ring" :style="ringStyle">
-        <!-- 旋转背景环（conic-gradient 光效层） -->
-        <div
-          v-if="proxyActive"
-          class="energy-rotor"
-          :style="[rotorStyle, { transform: 'rotate(' + rotationDeg + 'deg)' }]"
-        ></div>
-        <!-- 静止内容层（图标 + 文字不随环旋转） -->
-        <div class="energy-inner">
+      <div class="energy-stage-3d" :style="tiltStyle">
+        <!-- WebGL 多维声波光弦画布 -->
+        <canvas ref="canvasRef" class="energy-canvas" aria-hidden="true"></canvas>
+
+        <!-- WebGL 不可用时的纯 CSS 降级光环 -->
+        <div v-if="!webglReady" class="energy-fallback-ring" aria-hidden="true"></div>
+
+        <!-- 悬浮通透中心数据显示区 -->
+        <div class="energy-hud">
           <!-- 启动中状态 -->
           <template v-if="coreStarting">
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="core-starting-icon" :style="{ color: textStyle.color }">
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              class="hud-icon starting"
+            >
               <path d="M21 12a9 9 0 1 1-6.219-8.56"></path>
             </svg>
-            <span class="energy-status-text starting-badge" :style="textStyle">启动中...</span>
+            <span class="hud-state-text active">启动中...</span>
           </template>
 
-          <!-- 已连接状态 -->
+          <!-- 已连接状态：悬浮通透 + 等大上下行速率 -->
           <template v-else-if="proxyActive">
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="core-active-icon" :style="{ color: textStyle.color }">
-              <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
-            </svg>
-            <span class="energy-status-text active-badge" :style="textStyle">CONNECTED</span>
+            <div class="hud-mode-row">
+              <span class="hud-dot"></span>
+              <span class="hud-mode-label">{{ activePalette.label }}</span>
+            </div>
+
+            <div class="hud-speed-stack">
+              <div class="hud-speed-line">
+                <span class="hud-arrow down" aria-hidden="true">↓</span>
+                <span class="hud-speed-val">{{ downParts.value }}</span>
+                <span class="hud-speed-unit">{{ downParts.unit }}</span>
+              </div>
+              <div class="hud-speed-divider" aria-hidden="true"></div>
+              <div class="hud-speed-line">
+                <span class="hud-arrow up" aria-hidden="true">↑</span>
+                <span class="hud-speed-val">{{ upParts.value }}</span>
+                <span class="hud-speed-unit">{{ upParts.unit }}</span>
+              </div>
+            </div>
           </template>
+
           <!-- 待机状态 -->
           <template v-else>
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="core-idle-icon">
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              class="hud-icon idle"
+            >
               <path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path>
               <line x1="12" y1="2" x2="12" y2="12"></line>
             </svg>
-            <span class="energy-status-text idle">TAP TO CONNECT</span>
+            <span class="hud-state-text idle">TAP TO CONNECT</span>
           </template>
         </div>
       </div>
@@ -131,181 +529,213 @@ const breathingGlowColor = computed(() => {
   display: flex;
   justify-content: center;
   align-items: center;
-  height: 260px;
-}
-
-.energy-core {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  transition: transform var(--duration-fast) var(--ease-out);
-}
-
-.energy-core.connected {
-  animation: breathing-core 3s infinite ease-in-out;
-}
-
-.energy-core:hover {
-  transform: scale(1.02);
-}
-
-.energy-ring {
-  position: relative;
-  width: 240px;
-  height: 240px;
-  border-radius: 50%;
-  padding: 4px;
-  background: var(--energy-active);
-  box-shadow: var(--shadow-glow-cyan);
-  transition: background 0.6s ease-in-out, box-shadow 0.6s ease-in-out;
-  overflow: hidden;
-}
-
-/* 旋转层：承载 conic-gradient，不带 transition 避免 360° 回弹 */
-.energy-rotor {
-  position: absolute;
-  inset: 0;
-  border-radius: 50%;
-  z-index: 0;
-  pointer-events: none;
-}
-
-/* 旋转层彗星光晕：聚焦在亮色区域，营造头亮尾暗的泛光效果 */
-.energy-rotor::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  border-radius: 50%;
-  background: inherit;
-  filter: blur(20px);
-  opacity: 0.7;
-}
-
-.energy-core:not(.connected) .energy-ring::before {
-  opacity: 0;
-}
-
-.energy-core:hover .energy-ring {
-  box-shadow: 0 0 24px color-mix(in srgb, var(--accent-cyan-vivid) 45%, transparent), var(--shadow-glow-cyan);
-}
-
-.energy-core:not(.connected) .energy-ring {
-  background: var(--energy-idle);
-  box-shadow: none;
-}
-
-.energy-core:not(.connected):hover .energy-ring {
-  background: var(--surface-hover);
-  box-shadow: 0 0 12px var(--border-normal);
-}
-
-.energy-inner {
-  position: relative;
-  width: 100%;
-  height: 100%;
-  border-radius: 50%;
-  background: var(--layer-0);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
-  padding: 18px;
-  z-index: 1;
-}
-
-.energy-status-text {
-  font-size: var(--text-sm);
-  font-weight: var(--weight-bold);
-  letter-spacing: 2px;
-  transition: color 0.6s ease-in-out, text-shadow 0.6s ease-in-out;
-}
-
-.energy-status-text.active-badge {
-  font-size: var(--text-sm);
-  letter-spacing: 2px;
-  margin-top: 4px;
-}
-
-.core-starting-icon {
-  width: 48px;
-  height: 48px;
-  margin-bottom: 4px;
-  animation: core-spin 1.2s linear infinite;
-}
-
-@keyframes core-spin {
-  0% { transform: rotate(0deg); }
-  100% { transform: rotate(360deg); }
-}
-
-.energy-status-text.starting-badge {
-  font-size: var(--text-sm);
-  letter-spacing: 2px;
-  margin-top: 4px;
-  animation: pulse-opacity 1.5s infinite ease-in-out;
-}
-
-@keyframes pulse-opacity {
-  0%, 100% { opacity: 0.6; }
-  50% { opacity: 1; }
-}
-
-.core-active-icon {
-
-  width: 48px;
-  height: 48px;
-  margin-bottom: 4px;
-  opacity: 0.8;
-  animation: pulse-line 3s infinite ease-in-out;
-}
-
-@keyframes pulse-line {
-  0% { opacity: 0.4; transform: scaleY(0.95); }
-  50% { opacity: 1; transform: scaleY(1.05); filter: drop-shadow(0 0 8px currentColor); }
-  100% { opacity: 0.4; transform: scaleY(0.95); }
-}
-
-.energy-status-text.idle {
-  color: var(--text-secondary);
-  text-shadow: none;
-  transition: color 0.3s ease;
-}
-
-.core-idle-icon {
-  width: 48px;
-  height: 48px;
-  color: var(--text-secondary);
-  transition: color 0.3s ease;
-}
-
-.energy-core:hover .core-idle-icon,
-.energy-core:hover .energy-status-text.idle {
-  color: var(--text-primary);
+  height: 276px;
 }
 
 .energy-wing.full-center {
   flex-direction: column;
   height: auto;
-  gap: 36px;
+  gap: 32px;
   justify-content: center;
   align-items: center;
 }
 
-@keyframes breathing-core {
-  0% {
-    transform: scale(1);
-    filter: drop-shadow(0 0 8px v-bind(breathingGlowColor));
-  }
-  50% {
-    transform: scale(1.025);
-    filter: drop-shadow(0 0 20px v-bind(breathingGlowColor));
-  }
-  100% {
-    transform: scale(1);
-    filter: drop-shadow(0 0 8px v-bind(breathingGlowColor));
+.energy-core {
+  position: relative;
+  width: 280px;
+  height: 280px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  user-select: none;
+  perspective: 760px;
+  transition: transform var(--duration-fast) var(--ease-out);
+}
+
+.energy-core:hover {
+  transform: scale(1.03);
+}
+
+.energy-core:active {
+  transform: scale(0.985);
+}
+
+.energy-stage-3d {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  will-change: transform;
+}
+
+.energy-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+
+.energy-fallback-ring {
+  position: absolute;
+  inset: 22px;
+  border-radius: 50%;
+  border: 2px solid var(--core-accent);
+  box-shadow: 0 0 24px var(--core-glow), inset 0 0 18px var(--core-glow);
+  opacity: 0.75;
+  pointer-events: none;
+}
+
+.energy-core:not(.connected):not(.starting) .energy-fallback-ring {
+  border-color: var(--border-normal);
+  box-shadow: none;
+  opacity: 0.45;
+}
+
+/* 悬浮通透中心数据显示区（无硬边框，柔和中心遮罩确保数字清晰） */
+.energy-hud {
+  position: relative;
+  z-index: 2;
+  width: 146px;
+  height: 146px;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--layer-0) 76%, transparent) 0%,
+    color-mix(in srgb, var(--layer-0) 32%, transparent) 64%,
+    transparent 100%
+  );
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  pointer-events: none;
+  padding: 12px;
+}
+
+.hud-mode-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 7px;
+}
+
+.hud-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--core-accent);
+  box-shadow: 0 0 8px var(--core-accent);
+}
+
+.hud-mode-label {
+  font-size: 9.5px;
+  font-weight: var(--weight-semibold);
+  letter-spacing: 1.8px;
+  color: var(--text-secondary);
+}
+
+/* 等大上下行速率栈 */
+.hud-speed-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+}
+
+.hud-speed-line {
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 4px;
+  line-height: 1.05;
+}
+
+.hud-arrow {
+  font-size: 13px;
+  font-weight: var(--weight-semibold);
+  opacity: 0.9;
+}
+
+.hud-arrow.down {
+  color: var(--core-accent);
+}
+
+.hud-arrow.up {
+  color: var(--text-secondary);
+}
+
+.hud-speed-val {
+  font-size: 20px;
+  font-weight: var(--weight-semibold);
+  letter-spacing: -0.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+
+.hud-speed-unit {
+  font-size: 10.5px;
+  font-weight: var(--weight-medium);
+  color: var(--text-secondary);
+  min-width: 28px;
+  text-align: left;
+}
+
+.hud-speed-divider {
+  width: 54px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--border-normal), transparent);
+  opacity: 0.7;
+}
+
+.hud-icon {
+  width: 40px;
+  height: 40px;
+  margin-bottom: 8px;
+  transition: color 0.3s ease;
+}
+
+.hud-icon.starting {
+  color: var(--core-accent);
+  filter: drop-shadow(0 0 8px var(--core-glow));
+  animation: core-spin 1.15s linear infinite;
+}
+
+.hud-icon.idle {
+  color: var(--text-secondary);
+}
+
+.hud-state-text {
+  font-size: 11px;
+  font-weight: var(--weight-bold);
+  letter-spacing: 1.8px;
+  transition: color 0.3s ease;
+}
+
+.hud-state-text.active {
+  color: var(--core-accent);
+  text-shadow: 0 0 8px var(--core-glow);
+}
+
+.hud-state-text.idle {
+  color: var(--text-secondary);
+  letter-spacing: 1.4px;
+}
+
+.energy-core:hover .hud-icon.idle,
+.energy-core:hover .hud-state-text.idle {
+  color: var(--text-primary);
+}
+
+@keyframes core-spin {
+  to {
+    transform: rotate(360deg);
   }
 }
 </style>

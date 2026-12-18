@@ -13,7 +13,6 @@ import { useProxyStore } from "@/stores/proxy.store";
 import { useSubscriptionStore } from "@/stores/subscription.store";
 import { useSettingsStore } from "@/stores/settings.store";
 import { useSpeedtestStore } from "@/stores/speedtest.store";
-import { useFluidWave } from "@/composables/useFluidWave";
 
 import EnergyCore from "./components/EnergyCore.vue";
 import ControlWing from "./components/ControlWing.vue";
@@ -32,7 +31,7 @@ const subStore = useSubscriptionStore();
 const speedtestStore = useSpeedtestStore();
 const settingsStore = useSettingsStore();
 
-const { smoothDownloadSpeed, activeConnectionCount, totalDownload, totalUpload } =
+const { smoothDownloadSpeed, smoothUploadSpeed, activeConnectionCount, totalDownload, totalUpload } =
   storeToRefs(connectionStore);
 
 // === Hook 初始化 ===
@@ -64,10 +63,6 @@ const showConnections = computed(() => dash.value.dashboard_show_connections !==
 const showCurrentNode = computed(() => dash.value.dashboard_show_current_node !== false);
 const showEgressIp = computed(() => dash.value.dashboard_show_egress_ip !== false);
 const showTotalTraffic = computed(() => dash.value.dashboard_show_total_traffic !== false);
-
-// === 流体波浪旋转角度 ===
-
-const { rotationDeg } = useFluidWave({ speedBps: smoothDownloadSpeed });
 
 // === 导航 ===
 
@@ -110,7 +105,8 @@ watch(proxyActive, (active) => {
         :proxy-active="proxyActive"
         :core-starting="coreStarting"
         :proxy-mode="proxyStore.proxyMode"
-        :rotation-deg="rotationDeg"
+        :download-speed="smoothDownloadSpeed"
+        :upload-speed="smoothUploadSpeed"
         @toggle="toggleProxy"
       />
 
