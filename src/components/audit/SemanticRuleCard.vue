@@ -54,8 +54,12 @@
           >
             {{ b }}
           </span>
-          <span class="rule-badge" v-if="record.ruleMatched">
-            {{ record.ruleMatched }}
+          <span
+            class="rule-badge"
+            v-if="record.ruleMatched"
+            :title="ruleTooltip"
+          >
+            {{ ruleBadgeLabel }}
           </span>
           <!-- 实时速率徽章：活跃传输时展示，融入徽章流保持行高完全稳定 -->
           <span class="speed-badge" v-if="hasSpeed" title="当前连接实时传输速率">
@@ -135,6 +139,31 @@ const outboundTooltip = computed(() => {
     return `转发链路: ${ordered.map(groupDisplayName).join(" → ")}`;
   }
   return `出站节点: ${actualNodeName.value}`;
+});
+
+/** 完整规则提示（悬停查看未精简原文） */
+const ruleTooltip = computed(() => {
+  const raw = props.record.ruleMatched || "";
+  return props.record.rulePayload ? `${raw} (${props.record.rulePayload})` : raw;
+});
+
+/** 将冗长的 sing-box 规则精简为紧凑徽章文本（去掉重复的 => route(...) 并折叠多域名列表） */
+const ruleBadgeLabel = computed(() => {
+  const raw = (props.record.ruleMatched || "").trim();
+  if (!raw) return "";
+  // 去掉尾部已由出站胶囊展示的 => route(...)
+  const withoutRoute = raw.replace(/\s*=>\s*route\([^)]*\)\s*$/i, "").trim();
+  const bracketMatch = withoutRoute.match(/^([a-z0-9_.-]+)=\[(.+)\]$/i);
+  if (bracketMatch) {
+    const key = bracketMatch[1];
+    const body = bracketMatch[2].trim();
+    const hasMore = body.endsWith("...");
+    const cleanBody = hasMore ? body.slice(0, -3).trim() : body;
+    const parts = cleanBody.split(/\s+/).filter(Boolean);
+    if (parts.length === 0) return key;
+    return parts.length > 1 || hasMore ? `${key}: ${parts[0]}…` : `${key}: ${parts[0]}`;
+  }
+  return withoutRoute;
 });
 
 function getBadgeClass(badge: string): string {
@@ -290,6 +319,13 @@ function getBadgeClass(badge: string): string {
   background: var(--surface-raised);
   border: 1px solid var(--border-subtle);
   color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.rule-badge {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .node-badge {
