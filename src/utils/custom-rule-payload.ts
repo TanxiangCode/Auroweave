@@ -1071,3 +1071,49 @@ export function isPresetAdded(
     return preset.payloads.every((p) => items.has(p));
   });
 }
+
+/**
+ * 在已有自定义规则中查找与预设对应的规则（用于「载入编辑」时沿用原规则出站并合并条目，避免覆盖出站或产生重复规则）：
+ * 1. 优先匹配同类型且已包含预设全部条目的规则（同名优先）；
+ * 2. 其次匹配同类型且名称相同的规则（兼容预设新增域名后对旧版规则做增量更新）。
+ */
+export function findExistingRuleForPreset<T extends ExistingCustomRuleLike>(
+  preset: Pick<CustomRulePreset, "name" | "rule_type" | "payloads">,
+  rules: T[]
+): T | undefined {
+  const fullMatches = rules.filter((rule) => {
+    if (rule.rule_type !== preset.rule_type) return false;
+    const items = new Set(parseCustomRulePayloads(rule.rule_type, rule.payload));
+    return preset.payloads.every((p) => items.has(p));
+  });
+  if (fullMatches.length > 0) {
+    return (
+      fullMatches.find((r) => (r.name || "").trim() === preset.name) ??
+      fullMatches[0]
+    );
+  }
+  return rules.find(
+    (rule) =>
+      rule.rule_type === preset.rule_type &&
+      (rule.name || "").trim() === preset.name
+  );
+}
+
+/**
+ * 将预设条目保序去重合并到已有规则 payload 中：保留用户原有自定义条目，追加预设新增条目
+ */
+export function mergePresetPayloads(
+  ruleType: string,
+  existingPayload: string,
+  presetPayloads: string[]
+): string {
+  const merged = parseCustomRulePayloads(ruleType, existingPayload);
+  const seen = new Set(merged);
+  for (const item of presetPayloads) {
+    if (!seen.has(item)) {
+      seen.add(item);
+      merged.push(item);
+    }
+  }
+  return merged.join("\n");
+}

@@ -12,6 +12,8 @@ import {
   isValidCidrEntry,
   computePresetOverlaps,
   isPresetAdded,
+  findExistingRuleForPreset,
+  mergePresetPayloads,
 } from "@/utils/custom-rule-payload";
 
 describe("parseCustomRulePayloads", () => {
@@ -286,5 +288,34 @@ describe("computePresetOverlaps & isPresetAdded", () => {
     expect(overlaps).toHaveLength(1);
     expect(overlaps[0].ruleName).toBe("我的 Telegram 段");
     expect(overlaps[0].count).toBe(2);
+  });
+
+  it("载入编辑时优先匹配已有规则以沿用原出站，并在预设扩容后按同名同类型命中", () => {
+    const rules = [
+      {
+        id: "old-gemini",
+        name: "Gemini 域名组",
+        rule_type: "domain_suffix",
+        payload: "gemini.google.com\nmy-extra.internal",
+        outbound_tag: "custom-GoogleAI节点组",
+      },
+      {
+        id: "wrong-type",
+        name: "Gemini 域名组",
+        rule_type: "domain",
+        payload: "gemini.google.com",
+        outbound_tag: "proxy",
+      },
+    ];
+    const matched = findExistingRuleForPreset(gemini, rules);
+    expect(matched?.id).toBe("old-gemini");
+    expect(matched?.outbound_tag).toBe("custom-GoogleAI节点组");
+
+    const merged = mergePresetPayloads(gemini.rule_type, matched!.payload, gemini.payloads).split("\n");
+    expect(merged[0]).toBe("gemini.google.com");
+    expect(merged[1]).toBe("my-extra.internal");
+    expect(merged).toContain("oauth2.googleapis.com");
+    expect(merged).toContain("accounts.google.com");
+    expect(new Set(merged).size).toBe(merged.length);
   });
 });

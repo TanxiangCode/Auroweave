@@ -371,6 +371,8 @@ import {
   normalizeCustomRulePayload,
   getCustomRuleDisplayTitle,
   isValidCidrEntry,
+  findExistingRuleForPreset,
+  mergePresetPayloads,
 } from "@/utils/custom-rule-payload";
 
 const rules = ref<CustomRuleItem[]>([]);
@@ -553,22 +555,35 @@ function getMultiPlaceholder(type: string): string {
   }
 }
 
-function handlePresetLoadToEditor(payload: {
-  preset: CustomRulePreset;
-  outboundTag: string;
-}) {
-  const { preset, outboundTag } = payload;
+function handlePresetLoadToEditor(payload: { preset: CustomRulePreset }) {
+  const { preset } = payload;
   showPresetModal.value = false;
-  isEditing.value = false;
-  formRule.value = {
-    id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
-    name: preset.name,
-    rule_type: preset.rule_type,
-    payload: preset.payloads.join("\n"),
-    outbound_tag: outboundTag,
-    enabled: true,
-    description: preset.description,
-  };
+  const existing = findExistingRuleForPreset(preset, rules.value);
+  if (existing) {
+    // 已有对应规则：沿用其原出站与启用态，合并预设新增条目，避免被预设库顶部出站覆盖或产生重复规则
+    isEditing.value = true;
+    formRule.value = {
+      id: existing.id,
+      name: existing.name || preset.name,
+      rule_type: existing.rule_type,
+      payload: mergePresetPayloads(existing.rule_type, existing.payload, preset.payloads),
+      outbound_tag: existing.outbound_tag,
+      enabled: existing.enabled,
+      description: existing.description || preset.description,
+    };
+  } else {
+    // 全新规则：出站独立回退编辑器默认值，不与预设库顶部的「一键添加出站」耦合
+    isEditing.value = false;
+    formRule.value = {
+      id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+      name: preset.name,
+      rule_type: preset.rule_type,
+      payload: preset.payloads.join("\n"),
+      outbound_tag: "proxy",
+      enabled: true,
+      description: preset.description,
+    };
+  }
   showModal.value = true;
 }
 

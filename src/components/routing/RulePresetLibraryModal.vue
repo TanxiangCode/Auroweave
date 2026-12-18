@@ -7,7 +7,7 @@
           <BaseIcon name="Layers" :size="16" class="header-icon" />
           <div>
             <h3>常用规则组预设库</h3>
-            <p class="header-sub">选择目标出站策略或自定义节点组后，可一键添加或载入编辑微调</p>
+            <p class="header-sub">顶部出站用于一键/批量添加；「载入编辑」独立选择出站或沿用已有规则出站</p>
           </div>
         </div>
         <button class="btn-close" title="关闭" @click="$emit('close')">
@@ -30,7 +30,7 @@
         </div>
 
         <div class="target-outbound-wrap">
-          <span class="target-label">目标出站</span>
+          <span class="target-label">一键添加出站</span>
           <OutboundSelector
             :model-value="targetOutbound"
             @change="val => (targetOutbound = val)"
@@ -128,9 +128,9 @@
               <button
                 type="button"
                 class="btn-preset-edit"
-                title="带入规则编辑器中继续调整域名"
+                title="在规则编辑器中调整域名与出站（若已有同名规则将沿用原出站并合并新增条目）"
                 :disabled="isBusy('editor:' + preset.id)"
-                @click="$emit('load-to-editor', { preset, outboundTag: targetOutbound })"
+                @click="$emit('load-to-editor', { preset })"
               >
                 <BaseIcon name="Edit2" :size="12" /> 载入编辑
               </button>
@@ -196,7 +196,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: "close"): void;
   (e: "quick-add", payload: { preset: CustomRulePreset; outboundTag: string }): void;
-  (e: "load-to-editor", payload: { preset: CustomRulePreset; outboundTag: string }): void;
+  (e: "load-to-editor", payload: { preset: CustomRulePreset }): void;
   (e: "bulk-add", payload: { presets: CustomRulePreset[]; outboundTag: string }): void;
 }>();
 
