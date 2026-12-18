@@ -106,13 +106,13 @@ onMounted(async () => {
     <!-- 主内容区 -->
     <main class="app-main">
       <RouterView v-slot="{ Component }">
-        <Transition name="page" mode="out-in">
-          <!-- KeepAlive 按 name 匹配 include 时依赖各视图显式声明组件名，
-               故采用 :max 限制缓存数量上限（视图组件不足 8 个，效果等同全缓存但封顶内存） -->
-          <KeepAlive :max="8">
-            <component :is="Component" />
-          </KeepAlive>
-        </Transition>
+        <!-- KeepAlive 按 name 匹配 include 时依赖各视图显式声明组件名，
+             故采用 :max 限制缓存数量上限（视图组件不足 8 个，效果等同全缓存但封顶内存）。
+             移除外层 Transition mode="out-in" 阻塞式离场等待，避免 WebView2 下快速切页时
+             onActivated 延迟或丢帧卡白。 -->
+        <KeepAlive :max="8">
+          <component :is="Component" />
+        </KeepAlive>
       </RouterView>
     </main>
 

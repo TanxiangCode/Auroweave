@@ -6,7 +6,7 @@
  * 职责：布局拼装、状态绑定、Hook 协调
  * 业务逻辑全部委托至各子组件与 Hook
  */
-import { onMounted, onActivated, onDeactivated, ref, computed } from "vue";
+import { onMounted, onActivated, onDeactivated, ref, computed, watch } from "vue";
 import { useProxyStore } from "@/stores/proxy.store";
 import { useSpeedtestStore } from "@/stores/speedtest.store";
 import { useUnlockStore } from "@/stores/unlock.store";
@@ -336,13 +336,27 @@ onActivated(async () => {
   await storesInit;
 
   // 定期刷新分组列表以更新 URLTest 组的 now 字段（当前选中节点）。
-  // refreshGroups 内部已兜底 catch（返回布尔），回调不再裸 await
+  // 若首次进入时恰逢内核重启导致分组或节点未拉到，定时刷新成功后自动补初始化选中分组与节点
   if (groupRefreshTimer) clearInterval(groupRefreshTimer);
-  groupRefreshTimer = setInterval(() => {
-    // 静默刷新：不触发 loading 状态，避免 UI 闪烁
-    void proxyStore.refreshGroups();
+  groupRefreshTimer = setInterval(async () => {
+    const ok = await proxyStore.refreshGroups();
+    if (!ok || groups.value.length === 0) return;
+    const tag = selectedGroupTag.value;
+    if (!tag || (!tag.startsWith("custom:") && !proxyStore.nodeMap.has(tag))) {
+      await initSelectedGroup().catch(() => {});
+    }
   }, 15000);
 });
+
+// 分组列表从空恢复（如内核重启后后台事件拉回分组）且尚未选中分组时，自动补全初始化
+watch(
+  () => groups.value.length,
+  (len) => {
+    if (len > 0 && !selectedGroupTag.value) {
+      void initSelectedGroup().catch(() => {});
+    }
+  }
+);
 
 onDeactivated(() => {
   if (groupRefreshTimer) {

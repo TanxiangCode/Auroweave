@@ -77,52 +77,58 @@ export function useConnectionAudit() {
     return record;
   }
 
+  function applyConnectionsSnapshot(rawList: Connection[]) {
+    const currentIdSet = new Set<string>();
+    const currentActive: SemanticAuditRecord[] = [];
+
+    for (const conn of rawList) {
+      currentIdSet.add(conn.id);
+      const record = translateCached(conn);
+      currentActive.push(record);
+
+      // 首次发现的新连接，计入统计与历史流
+      if (!seenConnIds.has(conn.id)) {
+        seenConnIds.add(conn.id);
+        historyRecords.value.unshift(record);
+
+        if (record.type === "proxied") connectionStore.stats.today_proxied++;
+        else if (record.type === "direct") connectionStore.stats.today_direct++;
+        else if (record.type === "blocked") connectionStore.stats.today_blocked++;
+      }
+    }
+
+    activeRecords.value = currentActive;
+
+    // 缓存收敛：移除已关闭连接的条目（与 seenConnIds 同节奏防泄漏）
+    if (translateCache.size > 2000) {
+      for (const id of translateCache.keys()) {
+        if (!currentIdSet.has(id)) translateCache.delete(id);
+      }
+    }
+
+    // 限制历史流容量 (200 条)
+    if (historyRecords.value.length > 200) {
+      historyRecords.value = historyRecords.value.slice(0, 200);
+    }
+
+    // 定期清理已过期的 seenConnIds，防止内存无限累积
+    if (seenConnIds.size > 2000) {
+      seenConnIds.clear();
+      for (const c of rawList) seenConnIds.add(c.id);
+    }
+  }
+
   let unsub: (() => void) | null = null;
 
   onActivated(() => {
+    // 激活瞬间先用全局 store 已缓存的活跃连接快照立即回填，不等下一拍 WS 推帧
+    if (!isPaused.value && connectionStore.connections.length > 0) {
+      applyConnectionsSnapshot(connectionStore.connections);
+    }
     if (unsub) return;
     unsub = subscribeConnections((payload) => {
       if (isPaused.value) return;
-
-      const rawList: Connection[] = payload.connections || [];
-      const currentIdSet = new Set<string>();
-      const currentActive: SemanticAuditRecord[] = [];
-
-      for (const conn of rawList) {
-        currentIdSet.add(conn.id);
-        const record = translateCached(conn);
-        currentActive.push(record);
-
-        // 首次发现的新连接，计入统计与历史流
-        if (!seenConnIds.has(conn.id)) {
-          seenConnIds.add(conn.id);
-          historyRecords.value.unshift(record);
-
-          if (record.type === "proxied") connectionStore.stats.today_proxied++;
-          else if (record.type === "direct") connectionStore.stats.today_direct++;
-          else if (record.type === "blocked") connectionStore.stats.today_blocked++;
-        }
-      }
-
-      activeRecords.value = currentActive;
-
-      // 缓存收敛：移除已关闭连接的条目（与 seenConnIds 同节奏防泄漏）
-      if (translateCache.size > 2000) {
-        for (const id of translateCache.keys()) {
-          if (!currentIdSet.has(id)) translateCache.delete(id);
-        }
-      }
-
-      // 限制历史流容量 (200 条)
-      if (historyRecords.value.length > 200) {
-        historyRecords.value = historyRecords.value.slice(0, 200);
-      }
-
-      // 定期清理已过期的 seenConnIds，防止内存无限累积
-      if (seenConnIds.size > 2000) {
-        seenConnIds.clear();
-        for (const c of rawList) seenConnIds.add(c.id);
-      }
+      applyConnectionsSnapshot(payload.connections || []);
     });
   });
 

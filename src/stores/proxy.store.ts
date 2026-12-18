@@ -414,9 +414,16 @@ export const useProxyStore = defineStore("proxy", () => {
     return list.map((g) => `${g.tag}:${g.proxies.join(",")}`).join("|");
   }
 
+  /** 并发去重：切换主页↔代理页时避免两条 fetchGroups 互相覆盖 loading 状态 */
+  let fetchGroupsInFlight: Promise<boolean> | null = null;
+
   async function fetchGroups(
     options: { forceRefreshNodes?: boolean } = {}
   ): Promise<boolean> {
+    if (fetchGroupsInFlight && !options.forceRefreshNodes) {
+      return fetchGroupsInFlight;
+    }
+    const task = (async (): Promise<boolean> => {
     // mode 同步与分组拉取并行：串行时进入代理页要等两次 HTTP 往返
     // （/configs + /proxies）叠加完成才进入 loading，加剧路由切换卡顿
     const modeSync = syncProxyMode();
@@ -481,6 +488,17 @@ export const useProxyStore = defineStore("proxy", () => {
       // 等待并行的 mode 同步收尾（吞错：mode 失败不阻塞分组渲染，
       // syncProxyMode 内部已兜底 direct）
       modeSync.catch(() => {});
+    }
+    })();
+    if (!options.forceRefreshNodes) {
+      fetchGroupsInFlight = task;
+    }
+    try {
+      return await task;
+    } finally {
+      if (fetchGroupsInFlight === task) {
+        fetchGroupsInFlight = null;
+      }
     }
   }
 
@@ -621,7 +639,13 @@ export const useProxyStore = defineStore("proxy", () => {
     eventListenerInitPromise = (async () => {
       try {
         const { listen } = await import("@tauri-apps/api/event");
-        unlistenGroupsUpdated = await listen<string>("proxy-groups-updated", async () => {
+        unlistenGroupsUpdated = await listen<string>("proxy-groups-updated", async (event) => {
+          // 配置重建/设置保存可能伴随 sing-box 重启，联动检查并拉活三条 ClashAPI WebSocket
+          if (event.payload !== "config-unchanged") {
+            import("@/api/clash-ws")
+              .then(({ ensureAliveAll }) => ensureAliveAll())
+              .catch(() => {});
+          }
           await settingsStore.fetchSettings?.().catch(() => {});
           await refreshAfterAction({ refetchNodes: true, refreshUnlock: true });
         });

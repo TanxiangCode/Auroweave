@@ -85,12 +85,15 @@ export function useCoreStatus(options: UseCoreStatusOptions) {
           }
         }
 
-        // 检测到内核启动完成
-        if (isRunning && !wasRunning && !startupCompleted) {
-          startupCompleted = true;
-          coreStarting.value = false;
-          logInfo("[DashboardView] 检测到内核已启动，触发 WebSocket 重连");
+        // 检测到内核从停止变为运行（包含首次启动与后续重载重启），主动重连 WS 并同步分组
+        if (isRunning && !wasRunning) {
+          if (!startupCompleted) {
+            startupCompleted = true;
+            coreStarting.value = false;
+          }
+          logInfo("[DashboardView] 检测到内核已就绪，触发 WebSocket 重连");
           reconnectAll();
+          void proxyStore.fetchGroups();
         }
 
         // 乐观更新保护窗口：toggle 操作后 10 秒内，轮询结果不覆盖 proxyActive，

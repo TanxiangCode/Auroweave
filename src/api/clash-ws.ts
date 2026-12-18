@@ -23,6 +23,8 @@ class WsClient<T> {
   private retryCount = 0;
   private consecutiveFailures = 0;
   private consecutiveFailuresResetTime = 0;
+  private lastMessageAt = 0;
+  private connectStartedAt = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
   private resetTimer: ReturnType<typeof setInterval> | null = null;
@@ -60,6 +62,7 @@ class WsClient<T> {
 
     try {
       const targetUrl = typeof this.options.url === "function" ? this.options.url() : this.options.url;
+      this.connectStartedAt = Date.now();
       const ws = new WebSocket(targetUrl);
       this.ws = ws;
 
@@ -67,11 +70,13 @@ class WsClient<T> {
         if (this.ws !== ws) return; // 忽略旧连接事件
         this.retryCount = 0;
         this.consecutiveFailures = 0;
+        this.connectStartedAt = Date.now();
         this.options.onStatusChange?.("connected");
       };
 
       ws.onmessage = (event: MessageEvent) => {
         if (this.ws !== ws) return; // 忽略旧连接事件
+        this.lastMessageAt = Date.now();
         try {
           const raw = JSON.parse(event.data as string);
           this.options.onMessage(raw as T);
@@ -131,8 +136,29 @@ class WsClient<T> {
         }
       }, 60000);
     }
-    if (!this.ws || this.ws.readyState === WebSocket.CLOSED) {
+    if (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING) {
       this.connect();
+    }
+  }
+
+  /**
+   * 确保连接处于活跃状态：除已停止/已关闭外，若指定了 staleMs 且超过该时长未收到任何消息
+   * （典型场景：内核重启后 WebView2 残留半开 OPEN 或卡死 CONNECTING 套接字），主动重建连接。
+   */
+  ensureAlive(staleMs?: number): void {
+    if (this.stopped || !this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING) {
+      this.resume();
+      return;
+    }
+    if (staleMs && staleMs > 0) {
+      const now = Date.now();
+      const lastActivity = Math.max(this.lastMessageAt, this.connectStartedAt);
+      if (lastActivity > 0 && now - lastActivity > staleMs) {
+        this.stopped = false;
+        this.consecutiveFailures = 0;
+        this.retryCount = 0;
+        this.connect();
+      }
     }
   }
 
@@ -257,9 +283,7 @@ let isProxyActive = false;
 if (typeof document !== "undefined") {
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && isProxyActive) {
-      trafficClient?.resume();
-      connectionsClient?.resume();
-      logClient?.resume();
+      ensureAliveAll();
     }
   });
 }
@@ -268,10 +292,8 @@ if (typeof document !== "undefined") {
 export function setProxyActiveStatus(active: boolean) {
   isProxyActive = active;
   if (active) {
-    // 代理开启时主动唤醒与恢复 WebSocket 数据流
-    trafficClient?.resume();
-    connectionsClient?.resume();
-    logClient?.resume();
+    // 代理开启时主动唤醒与恢复 WebSocket 数据流（含半开僵尸连接自愈）
+    ensureAliveAll();
   } else {
     // 代理关闭时主动断开三条 WS：旧实现只推托盘 0 速——三条通道各自跑满
     // 15 次重连熔断，再被 60s 复活计时周期性唤醒，内核停止后永久空转
@@ -304,6 +326,9 @@ export function subscribeTraffic(cb: TrafficCallback): () => void {
       },
     });
     trafficClient.connect();
+  } else {
+    // 客户端已存在时检查是否因内核重启/熔断陷入断流，立即拉活
+    trafficClient.ensureAlive(8000);
   }
   return () => {
     trafficCallbacks = trafficCallbacks.filter((fn) => fn !== cb);
@@ -417,6 +442,9 @@ export function subscribeConnections(cb: ConnectionsCallback): () => void {
       },
     });
     connectionsClient.connect();
+  } else {
+    // 安全审计等页面重新订阅时，若全局连接流曾断流/半开，立即拉活
+    connectionsClient.ensureAlive(8000);
   }
   return () => {
     connectionsCallbacks = connectionsCallbacks.filter((fn) => fn !== cb);
@@ -433,6 +461,8 @@ export function subscribeLog(cb: LogCallback): () => void {
       onMessage: (data) => logCallbacks.forEach((fn) => fn(`${data.type.toUpperCase()} ${data.payload}`)),
     });
     logClient.connect();
+  } else {
+    logClient.ensureAlive();
   }
   return () => {
     logCallbacks = logCallbacks.filter((fn) => fn !== cb);
@@ -449,6 +479,13 @@ export function resumeAll(): void {
   trafficClient?.resume();
   connectionsClient?.resume();
   logClient?.resume();
+}
+
+/** 检查三条通道存活性：/traffic 与 /connections 每秒推帧，超过 8s 无帧即视作半开僵尸重连 */
+export function ensureAliveAll(): void {
+  trafficClient?.ensureAlive(8000);
+  connectionsClient?.ensureAlive(8000);
+  logClient?.ensureAlive();
 }
 
 export function reconnectAll(): void {
