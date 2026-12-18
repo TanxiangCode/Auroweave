@@ -42,9 +42,10 @@
 
 ### Added（分流预设库与规则管理）
 
-- **分流规则预设库扩至 50 组 / 327 项**（原 21 组 / 175 项，`src/utils/custom-rule-payload.ts`）：
-  - 补齐遗漏：Gemini 组新增 Antigravity 相关 `antigravity.google`、`antigravity.google.com`、
-    `businessaicode.googleapis.com`、`robinfrontend-pa.googleapis.com`、`robin-pa.googleapis.com`、
+- **分流规则预设库扩至 50 组 / 329 项**（原 21 组 / 175 项，`src/utils/custom-rule-payload.ts`）：
+  - 补齐遗漏：Gemini 组新增 Antigravity 与登录认证相关 `antigravity.google`、`antigravity.google.com`、
+    `oauth2.googleapis.com`、`accounts.google.com`、`businessaicode.googleapis.com`、
+    `robinfrontend-pa.googleapis.com`、`robin-pa.googleapis.com`、
     `signaler-pa.googleapis.com`、`signaler-pa.clients6.google.com`；Google 组补各地区域名与
     `googlemail.com`、`google.ru`；YouTube 组补 Data API；Docker 组补 `dockerstatic.com`、
     `cgr.dev`、`public.ecr.aws`；Cloudflare 组补 `cloudflarestorage.com`、`trycloudflare.com`；

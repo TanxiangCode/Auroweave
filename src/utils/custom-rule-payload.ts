@@ -75,8 +75,10 @@ export const CUSTOM_RULE_PRESETS: CustomRulePreset[] = [
       "geller-pa.googleapis.com",
       "antigravity.google",
       "antigravity.google.com",
+      "oauth2.googleapis.com",
+      "accounts.google.com",
     ],
-    description: "Google Gemini 网页端、AI Studio、NotebookLM、API 与 Antigravity 接口域名组",
+    description: "Google Gemini 网页端、AI Studio、NotebookLM、API、Antigravity 与登录认证域名组",
   },
   {
     id: "openai",

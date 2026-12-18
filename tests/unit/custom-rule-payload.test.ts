@@ -124,6 +124,8 @@ describe("normalizeCustomRulePayload & getCustomRuleDisplayTitle", () => {
     expect(gemini.payloads).toContain("businessaicode.googleapis.com");
     expect(gemini.payloads).toContain("robinfrontend-pa.googleapis.com");
     expect(gemini.payloads).toContain("signaler-pa.clients6.google.com");
+    expect(gemini.payloads).toContain("oauth2.googleapis.com");
+    expect(gemini.payloads).toContain("accounts.google.com");
 
     const google = CUSTOM_RULE_PRESETS.find((p) => p.id === "google")!;
     expect(google.payloads).toContain("google.com.hk");
