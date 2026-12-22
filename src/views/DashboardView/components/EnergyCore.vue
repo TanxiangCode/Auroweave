@@ -7,7 +7,9 @@
  * 交叉处自然迸发 HDR 焦散高光；支持规则 / 全局 / 直连三套色板平滑过渡、
  * 实时网速驱动律动、深浅主题自适应、鼠标 3D 视差以及 KeepAlive / 后台自动暂停。
  */
-import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from "vue";
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue";
+import { useReducedMotion } from "@/composables/useReducedMotion";
+import { useWindowVisibility } from "@/composables/useWindowVisibility";
 import IdleTipsPanel from "./IdleTipsPanel.vue";
 
 const props = withDefaults(
@@ -168,10 +170,16 @@ const FRAGMENT_SHADER_SRC = `
 `;
 
 // === WebGL 运行时与视差状态 ===
+const { shouldReduceMotion } = useReducedMotion();
+const { isWindowVisible } = useWindowVisibility();
+
 const canvasRef = ref<HTMLCanvasElement | null>(null);
 const coreStageRef = ref<HTMLDivElement | null>(null);
+const stage3dRef = ref<HTMLDivElement | null>(null);
 const webglReady = ref(false);
-const tiltStyle = ref<Record<string, string>>({});
+
+/** 限制装饰性 WebGL 光环为 30 FPS，避免高刷屏 120/144 FPS 满速刷 GPU/IPC 管道 */
+const TARGET_FRAME_INTERVAL_MS = 1000 / 30;
 
 let gl: WebGLRenderingContext | null = null;
 let program: WebGLProgram | null = null;
@@ -189,6 +197,7 @@ let isLightTheme = false;
 let themeObserver: MutationObserver | null = null;
 
 let prevTime = 0;
+let lastDrawTime = 0;
 let shaderTime = 0;
 let curIntensity = 0.22;
 const curA: [number, number, number] = [0, 0.949, 0.996];
@@ -224,7 +233,7 @@ function initWebGL(): boolean {
     alpha: true,
     antialias: true,
     premultipliedAlpha: false,
-    powerPreference: "high-performance",
+    powerPreference: "low-power",
   });
   if (!ctx) return false;
 
@@ -287,14 +296,57 @@ function lerpVec3(cur: [number, number, number], target: [number, number, number
   cur[2] += (target[2] - cur[2]) * t;
 }
 
+function drawWebGLFrame() {
+  if (!gl || !program) return;
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.useProgram(program);
+  gl.uniform1f(uTimeLoc, shaderTime);
+  gl.uniform1f(uIntensityLoc, curIntensity);
+  gl.uniform1f(uLightModeLoc, isLightTheme ? 1.0 : 0.0);
+  gl.uniform3f(uColorALoc, curA[0], curA[1], curA[2]);
+  gl.uniform3f(uColorBLoc, curB[0], curB[1], curB[2]);
+  gl.uniform3f(uColorCLoc, curC[0], curC[1], curC[2]);
+  gl.drawArrays(gl.TRIANGLES, 0, 6);
+}
+
+/** 性能模式 / 减弱动效时同步当前状态并仅绘制 1 帧静态画面 */
+function drawStaticFrame() {
+  const pal = activePalette.value;
+  if (props.proxyActive || props.coreStarting) {
+    curA.splice(0, 3, ...pal.colorA);
+    curB.splice(0, 3, ...pal.colorB);
+    curC.splice(0, 3, ...pal.colorC);
+    curIntensity = 0.82;
+  } else {
+    curA.splice(0, 3, ...IDLE_COLOR_A);
+    curB.splice(0, 3, ...IDLE_COLOR_B);
+    curC.splice(0, 3, ...IDLE_COLOR_C);
+    curIntensity = 0.24;
+  }
+  if (stage3dRef.value) {
+    stage3dRef.value.style.transform = "";
+  }
+  drawWebGLFrame();
+}
+
+function canRunLoop(): boolean {
+  return isComponentActive && isWindowVisible.value && !document.hidden && !shouldReduceMotion.value;
+}
+
 function renderFrame(now: number) {
-  if (!isComponentActive || document.hidden) {
+  if (!canRunLoop()) {
     rafId = 0;
     return;
   }
   rafId = requestAnimationFrame(renderFrame);
 
-  const dt = prevTime ? Math.min((now - prevTime) / 1000, 0.05) : 0.016;
+  // 30 FPS 节流：减少 WebGL 命令缓冲跨进程 IPC 与 GPU 占用
+  if (lastDrawTime && now - lastDrawTime < TARGET_FRAME_INTERVAL_MS) {
+    return;
+  }
+  lastDrawTime = now;
+
+  const dt = prevTime ? Math.min((now - prevTime) / 1000, 0.08) : 0.033;
   prevTime = now;
 
   const isActive = props.proxyActive;
@@ -317,29 +369,40 @@ function renderFrame(now: number) {
   lerpVec3(curB, tgtB, colorStep);
   lerpVec3(curC, tgtC, colorStep);
 
-  // 平滑 3D 视差倾斜
-  curTiltX += (targetTiltX - curTiltX) * Math.min(1, dt * 6.5);
-  curTiltY += (targetTiltY - curTiltY) * Math.min(1, dt * 6.5);
-  tiltStyle.value = {
-    transform: `rotateX(${curTiltX.toFixed(2)}deg) rotateY(${curTiltY.toFixed(2)}deg)`,
-  };
-
-  if (gl && program) {
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.useProgram(program);
-    gl.uniform1f(uTimeLoc, shaderTime);
-    gl.uniform1f(uIntensityLoc, curIntensity);
-    gl.uniform1f(uLightModeLoc, isLightTheme ? 1.0 : 0.0);
-    gl.uniform3f(uColorALoc, curA[0], curA[1], curA[2]);
-    gl.uniform3f(uColorBLoc, curB[0], curB[1], curB[2]);
-    gl.uniform3f(uColorCLoc, curC[0], curC[1], curC[2]);
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
+  // 平滑 3D 视差倾斜：直接操作 DOM style 且仅在倾角变化时写入，避免每帧触发 Vue 响应式更新
+  const dx = targetTiltX - curTiltX;
+  const dy = targetTiltY - curTiltY;
+  if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) {
+    curTiltX += dx * Math.min(1, dt * 6.5);
+    curTiltY += dy * Math.min(1, dt * 6.5);
+    if (stage3dRef.value) {
+      stage3dRef.value.style.transform = `rotateX(${curTiltX.toFixed(2)}deg) rotateY(${curTiltY.toFixed(2)}deg)`;
+    }
+  } else if (curTiltX !== targetTiltX || curTiltY !== targetTiltY) {
+    curTiltX = targetTiltX;
+    curTiltY = targetTiltY;
+    if (stage3dRef.value) {
+      stage3dRef.value.style.transform =
+        curTiltX === 0 && curTiltY === 0
+          ? ""
+          : `rotateX(${curTiltX.toFixed(2)}deg) rotateY(${curTiltY.toFixed(2)}deg)`;
+    }
   }
+
+  drawWebGLFrame();
 }
 
 function startLoop() {
-  if (rafId || !isComponentActive || document.hidden) return;
+  if (shouldReduceMotion.value) {
+    stopLoop();
+    if (isComponentActive && isWindowVisible.value) {
+      drawStaticFrame();
+    }
+    return;
+  }
+  if (rafId || !canRunLoop()) return;
   prevTime = performance.now();
+  lastDrawTime = 0;
   rafId = requestAnimationFrame(renderFrame);
 }
 
@@ -351,6 +414,7 @@ function stopLoop() {
 }
 
 function handlePointerMove(e: MouseEvent) {
+  if (!canRunLoop()) return;
   const el = coreStageRef.value;
   if (!el) return;
   const rect = el.getBoundingClientRect();
@@ -367,13 +431,25 @@ function handlePointerLeave() {
   targetTiltY = 0;
 }
 
-function handleVisibilityChange() {
-  if (document.hidden) {
+watch([isWindowVisible, shouldReduceMotion], ([visible, reduced]) => {
+  if (!visible || reduced) {
     stopLoop();
+    if (visible && reduced && isComponentActive) {
+      drawStaticFrame();
+    }
   } else if (isComponentActive) {
     startLoop();
   }
-}
+});
+
+watch(
+  () => [props.proxyActive, props.coreStarting, props.proxyMode],
+  () => {
+    if (shouldReduceMotion.value && isComponentActive && isWindowVisible.value) {
+      drawStaticFrame();
+    }
+  }
+);
 
 onMounted(() => {
   isLightTheme = readIsLightTheme();
@@ -394,6 +470,9 @@ onMounted(() => {
 
   themeObserver = new MutationObserver(() => {
     isLightTheme = readIsLightTheme();
+    if (shouldReduceMotion.value && isComponentActive && isWindowVisible.value) {
+      drawStaticFrame();
+    }
   });
   themeObserver.observe(document.documentElement, {
     attributes: true,
@@ -402,7 +481,6 @@ onMounted(() => {
 
   window.addEventListener("mousemove", handlePointerMove, { passive: true });
   window.addEventListener("mouseleave", handlePointerLeave);
-  document.addEventListener("visibilitychange", handleVisibilityChange);
   startLoop();
 });
 
@@ -424,7 +502,6 @@ onBeforeUnmount(() => {
   themeObserver = null;
   window.removeEventListener("mousemove", handlePointerMove);
   window.removeEventListener("mouseleave", handlePointerLeave);
-  document.removeEventListener("visibilitychange", handleVisibilityChange);
   if (gl) {
     if (vertexBuf) gl.deleteBuffer(vertexBuf);
     if (program) gl.deleteProgram(program);
@@ -450,7 +527,7 @@ onBeforeUnmount(() => {
       @keydown.space.prevent="emit('toggle')"
       :title="proxyActive ? '网络已接管，点击安全释放并休眠' : '核心已待命，点击唤醒并接管流量'"
     >
-      <div class="energy-stage-3d" :style="tiltStyle">
+      <div ref="stage3dRef" class="energy-stage-3d">
         <!-- WebGL 多维声波光弦画布 -->
         <canvas ref="canvasRef" class="energy-canvas" aria-hidden="true"></canvas>
 

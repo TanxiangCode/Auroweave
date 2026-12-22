@@ -2,7 +2,7 @@ use std::sync::Mutex;
 use tauri::{
     menu::{CheckMenuItem, CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager,
+    AppHandle, Emitter, Manager,
 };
 use tauri_plugin_opener::OpenerExt;
 use tracing::info;
@@ -460,15 +460,29 @@ pub fn show_main_window(app_handle: &AppHandle) {
     }
 
     if let Some(window) = app_handle.get_webview_window("main") {
+        // Windows WebView2 恢复合成器可见态（与 hide_main_window 配对，不冻结 JS/WebSocket）
+        #[cfg(target_os = "windows")]
+        let _ = window.with_webview(|wv| unsafe {
+            let _ = wv.controller().SetIsVisible(true);
+        });
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
+    let _ = app_handle.emit("app-window-visibility", true);
 }
 
 /// 隐藏主窗口（并根据设置决定是否隐藏 macOS 程序坞图标）
 pub fn hide_main_window(app_handle: &AppHandle) {
+    // 先通知前端暂停 WebGL/Canvas/CSS 动画，再隐藏窗口
+    let _ = app_handle.emit("app-window-visibility", false);
     if let Some(window) = app_handle.get_webview_window("main") {
+        // Windows 下 window.hide() 不一定触发 WebView2 的 document.hidden，
+        // 显式置 IsVisible(false) 可让 Chromium 合成器休眠（JS 与 WebSocket 保持运行）
+        #[cfg(target_os = "windows")]
+        let _ = window.with_webview(|wv| unsafe {
+            let _ = wv.controller().SetIsVisible(false);
+        });
         let _ = window.hide();
     }
 

@@ -14,7 +14,7 @@ use speedtest::scheduler::SpeedTestScheduler;
 use commands::unlock_check::UnlockCheckScheduler;
 use probe::scheduler::{ProbeConfig, ProbeScheduler};
 use std::sync::Arc;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 /// 获取统一数据根目录：Windows 为 C:\ProgramData\Auroweave，macOS 为 ~/Library/Application Support/Auroweave
 /// 服务、GUI 主程序共用此目录，SYSTEM 用户和普通用户均可访问。
@@ -77,10 +77,8 @@ pub fn run() {
         .manage(probe::LbSlot::default())
         // 注册单例插件，确保只运行一个实例
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            // 如果尝试启动新实例，将其聚焦（可以触发某些事件）
-            let _ = app.get_webview_window("main").map(|w| {
-                let _ = w.set_focus();
-            });
+            // 如果尝试启动新实例，统一走 show_main_window 恢复托盘隐藏态并聚焦
+            system::tray::show_main_window(app);
         }))
         // tauri-plugin-log：前端+后端统一写入同一日志文件（清除插件默认目标，防止双写 %LocalAppData% LogDir）
         .plugin({
@@ -265,15 +263,28 @@ pub fn run() {
                 log::error!("[autostart] 启动时同步自启状态失败: {}", e);
             }
 
-            // 监听窗口关闭事件：拦截右上角 X，改为最小化至托盘
+            // 监听窗口生命周期事件：关闭拦截至托盘 + 聚焦恢复 WebView2 可见态
             let handle_for_window = app.handle().clone();
             main_window.on_window_event(move |event| {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    let settings = commands::settings::settings_get_internal(&handle_for_window);
-                    if settings.minimize_to_tray {
-                        api.prevent_close();
-                        system::tray::hide_main_window(&handle_for_window);
+                match event {
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        let settings = commands::settings::settings_get_internal(&handle_for_window);
+                        if settings.minimize_to_tray {
+                            api.prevent_close();
+                            system::tray::hide_main_window(&handle_for_window);
+                        }
                     }
+                    tauri::WindowEvent::Focused(true) => {
+                        // 覆盖全局热键/任务栏等绕过 show_main_window 的唤醒路径
+                        #[cfg(target_os = "windows")]
+                        if let Some(window) = handle_for_window.get_webview_window("main") {
+                            let _ = window.with_webview(|wv| unsafe {
+                                let _ = wv.controller().SetIsVisible(true);
+                            });
+                        }
+                        let _ = handle_for_window.emit("app-window-visibility", true);
+                    }
+                    _ => {}
                 }
             });
 

@@ -25,8 +25,9 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, watch } from "vue";
+import { ref, onMounted, onUnmounted, onActivated, onDeactivated, watch } from "vue";
 import { useConnectionStore } from "@/stores/connection.store";
+import { useWindowVisibility } from "@/composables/useWindowVisibility";
 
 withDefaults(
   defineProps<{
@@ -38,10 +39,11 @@ withDefaults(
 );
 
 const connectionStore = useConnectionStore();
+const { isWindowVisible } = useWindowVisibility();
 const wrapperRef = ref<HTMLDivElement | null>(null);
 const canvasRef = ref<HTMLCanvasElement | null>(null);
 
-let animationFrameId: number | null = null;
+let isComponentActive = true;
 
 // Canvas 2D 的 strokeStyle/fillStyle 不支持 CSS 变量：赋值 "var(--x)" 会被静默忽略，
 // 保留上一次的颜色（初始为 #000 黑）。必须先用 getComputedStyle 取出真实色值再赋值。
@@ -86,6 +88,7 @@ let currentMaxDown = 1024 * 100;
 let currentMaxUp = 1024 * 50;
 
 const renderChart = () => {
+  if (!isComponentActive || !isWindowVisible.value || document.hidden) return;
   const canvas = canvasRef.value;
   const wrapper = wrapperRef.value;
   if (!canvas || !wrapper) return;
@@ -99,12 +102,17 @@ const renderChart = () => {
 
   if (width === 0 || height === 0) return;
 
-  canvas.width = width * dpr;
-  canvas.height = height * dpr;
-  canvas.style.width = `${width}px`;
-  canvas.style.height = `${height}px`;
+  // 仅在物理像素尺寸真正变化时才重设 canvas.width/height，避免每秒销毁并重建 GPU 纹理缓冲
+  const targetW = Math.round(width * dpr);
+  const targetH = Math.round(height * dpr);
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${height}px`;
+  }
 
-  ctx.scale(dpr, dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, width, height);
 
   // 获取并补齐 60 个采样点，确保折线平稳铺满画布
@@ -250,7 +258,14 @@ watch(
   }
 );
 
+watch(isWindowVisible, (visible) => {
+  if (visible && isComponentActive) {
+    renderChart();
+  }
+});
+
 onMounted(() => {
+  isComponentActive = true;
   renderChart();
   window.addEventListener("resize", renderChart);
 
@@ -265,9 +280,18 @@ onMounted(() => {
   });
 });
 
+onActivated(() => {
+  isComponentActive = true;
+  renderChart();
+});
+
+onDeactivated(() => {
+  isComponentActive = false;
+});
+
 onUnmounted(() => {
+  isComponentActive = false;
   window.removeEventListener("resize", renderChart);
-  if (animationFrameId) cancelAnimationFrame(animationFrameId);
   themeObserver?.disconnect();
   themeObserver = null;
 });

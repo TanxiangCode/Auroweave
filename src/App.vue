@@ -18,6 +18,7 @@ import ConfirmDialog from "@/components/common/ConfirmDialog.vue";
 import { WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT } from "@/constants";
 import { useGlobalHotkey } from "@/composables/useGlobalHotkey";
 import { useConfirm } from "@/composables/useConfirm";
+import { useWindowVisibility } from "@/composables/useWindowVisibility";
 
 const settingsStore = useSettingsStore();
 const coreUpdateStore = useCoreUpdateStore();
@@ -60,6 +61,9 @@ async function onGlobalHotkeyTriggered() {
 
 // 注册系统级全局热键（设置加载完成后按 command_palette_hotkey 生效）
 useGlobalHotkey(onGlobalHotkeyTriggered);
+
+// 全局窗口可见性追踪（同步托盘隐藏态到 html.window-hidden，暂停后台无限动画）
+useWindowVisibility();
 
 // 全局确认弹窗单例（替换原生 confirm）
 const confirm = useConfirm();
@@ -160,6 +164,13 @@ body,
   background: transparent;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+/* 窗口隐藏到托盘时一键暂停所有 CSS 无限动画，防止唤醒 WebView2/WebKit 合成器 */
+html.window-hidden *,
+html.window-hidden *::before,
+html.window-hidden *::after {
+  animation-play-state: paused !important;
 }
 
 /* 桌面客户端禁止误选文本 */
