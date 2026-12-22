@@ -27,7 +27,7 @@ use crate::core::clash_api::{ClashApiClient, DelayTestError};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use tokio::sync::RwLock;
 
 /// 紧急回退的陈旧数据宽限倍数：当前节点确认失效且无新鲜候选时，允许使用
@@ -39,11 +39,20 @@ const EMERGENCY_STALE_FACTOR: i64 = 10;
 /// 节点表并顺延到下一名，兼顾「避开只在测试面快的节点」与切换延迟预算。
 const PREFLIGHT_CANDIDATES: usize = 3;
 
-/// 自适应增益阈值：当前等效分超过该值后，所需增益随分数同比放大
-/// （500ms 以下保持固定下限，避免改变快节点之间的既有切换行为）
-const ADAPTIVE_GAIN_MIN_SCORE_MS: u16 = 500;
-/// 自适应增益比例（当前分数的 15%）：慢节点上 50ms 属噪声，按比例要求更大幅度
-const ADAPTIVE_GAIN_RATIO: f64 = 0.15;
+/// 自适应增益比例（当前分数的 20%）：全分段按 `max(min_gain_ms, cur * 20%)` 生效，
+/// 250ms 以下由 `min_gain_ms=50` 兜底，中高延迟段按比例提高门槛以滤除跨境抖动
+const ADAPTIVE_GAIN_RATIO: f64 = 0.20;
+/// 常规优选预检失败后的基础退避冷却（60s），连续失败指数退避至上限（300s）
+const PREFLIGHT_COOLDOWN_BASE_MS: i64 = 60_000;
+const PREFLIGHT_COOLDOWN_MAX_MS: i64 = 300_000;
+/// 同口径初筛放行阈值：当前节点热路径 RTT 达到该值（或显著劣于轻平面）视为明显劣化，
+/// 不再走轻平面初筛，允许直接拿真实路径做预检比对
+const ACTIVE_HOT_DEGRADED_FLOOR_MS: u16 = 650;
+
+/// 统一自适应增益门槛：常规决策与预检复核共用，消除两处阈值不一致
+pub(crate) fn required_gain_ms(cur_score: u16, min_gain_ms: u16) -> u16 {
+    min_gain_ms.max(((cur_score as f64) * ADAPTIVE_GAIN_RATIO).round() as u16)
+}
 
 /// 选点参数
 #[derive(Debug, Clone)]
@@ -79,9 +88,9 @@ impl Default for SelectorConfig {
             // 实测候选间延迟差异常在几十毫秒；50ms 阈值过滤噪声，
             // 又不至于让明显更快的节点（差 200ms+）被忽略
             min_gain_ms: 50,
-            // 5 分钟驻留：与旧 urltest 的 3 分钟 interval 同量级，
-            // 但因为只在「明显更优」时才切，实际切换频率远低于此
-            hold_ms: 300_000,
+            // 10 分钟驻留：避免长连接与跨境稳态时段因小幅抖动被频繁切走
+            // （故障转移与事件性收敛不受驻留期限制）
+            hold_ms: 600_000,
             fresh_ms: super::effective_fresh_ms(super::DEFAULT_STANDBY_INTERVAL_MS),
             probe_url: super::DEFAULT_PROBE_URL.to_string(),
             preflight_timeout_ms: 4_000,
@@ -337,15 +346,10 @@ pub(crate) fn decide_explained(
         }
     }
     // 常规优选的迟滞：增益不足（用 u32 避免 u16 加法溢出）。
-    // 阈值自适应：快节点保持固定下限，慢节点的噪声更大，按分数比例放大要求。
+    // 阈值自适应：全分段统一按 `max(min_gain_ms, cur * 20%)` 计算，滤除中高延迟噪声。
     match current_rtt {
         Some(cur) => {
-            let gain = if cur > ADAPTIVE_GAIN_MIN_SCORE_MS {
-                cfg.min_gain_ms
-                    .max((cur as f64 * ADAPTIVE_GAIN_RATIO).round() as u16)
-            } else {
-                cfg.min_gain_ms
-            };
+            let gain = required_gain_ms(cur, cfg.min_gain_ms);
             if (rtt as u32) + (gain as u32) > cur as u32 {
                 return (
                     Decision::Hold,
@@ -504,6 +508,10 @@ pub struct AutoSelector {
     active_group: RwLock<Option<String>>,
     /// 最近一轮决策的解释快照（无网络请求即可读取，供 UI/排障）
     last_explain: RwLock<Option<SelectionExplain>>,
+    /// 常规优选预检失败冷却截止时间（epoch ms，0 表示未冷却）；紧急故障转移与 fast 切换不受限
+    preflight_cooldown_until: AtomicI64,
+    /// 连续常规预检失败次数（用于指数退避 60s -> 120s -> 240s -> 300s）
+    preflight_fail_streak: AtomicU32,
 }
 
 /// 解析目标策略组状态时的 Hold 原因
@@ -518,8 +526,14 @@ enum TargetGroupHold {
 enum PreflightOutcome {
     /// 通过预检：实际切换目标与其主实例实测 RTT（可能不同于原评分第一名）
     Pass { tag: String, rtt: u16 },
-    /// 已实测的候选全部失败（失败已记入节点表），尝试次数用于日志
-    NoCandidate { tried: usize },
+    /// 候选存在真实路径获益不足（`unreachable > 0` 时说明同时存在不可达候选，需按 WARN 记录）
+    InsufficientGain {
+        tried: usize,
+        skipped: usize,
+        unreachable: usize,
+    },
+    /// 已实测的候选全部不可用（失败已记入节点表，按 WARN 记录）
+    AllUnreachable { tried: usize },
     /// 主实例不可达：无法区分节点故障与内核故障，本轮不得记录失败
     KernelUnavailable,
 }
@@ -541,7 +555,30 @@ impl AutoSelector {
             convergence_armed_at: AtomicI64::new(0),
             active_group: RwLock::new(None),
             last_explain: RwLock::new(None),
+            preflight_cooldown_until: AtomicI64::new(0),
+            preflight_fail_streak: AtomicU32::new(0),
         }
+    }
+
+    /// 清除常规预检冷却与失败连击计数
+    fn reset_preflight_cooldown(&self) {
+        self.preflight_cooldown_until.store(0, Ordering::Relaxed);
+        self.preflight_fail_streak.store(0, Ordering::Relaxed);
+    }
+
+    /// 常规预检未通过时按指数退避开启冷却窗口（60s -> 120s -> 240s -> 300s），返回本次冷却时长。
+    /// 若距上次冷却结束已超过 `PREFLIGHT_COOLDOWN_MAX_MS`，先将连击计数归零避免陈旧连击直跳高档。
+    fn arm_preflight_cooldown(&self, now: i64) -> i64 {
+        let prev_until = self.preflight_cooldown_until.load(Ordering::Relaxed);
+        if prev_until > 0 && now.saturating_sub(prev_until) >= PREFLIGHT_COOLDOWN_MAX_MS {
+            self.preflight_fail_streak.store(0, Ordering::Relaxed);
+        }
+        let streak = self.preflight_fail_streak.fetch_add(1, Ordering::Relaxed) + 1;
+        let shift = (streak.saturating_sub(1)).min(3);
+        let cooldown = (PREFLIGHT_COOLDOWN_BASE_MS << shift).min(PREFLIGHT_COOLDOWN_MAX_MS);
+        self.preflight_cooldown_until
+            .store(now.saturating_add(cooldown), Ordering::Relaxed);
+        cooldown
     }
 
     /// 注入自定义 ClashAPI（测试指向受控内核实例时使用）
@@ -553,6 +590,7 @@ impl AutoSelector {
     /// 更新选点参数（分组测速设置的 tolerance 变化时同步）
     pub async fn update_config(&self, cfg: SelectorConfig) {
         *self.cfg.write().await = cfg;
+        self.reset_preflight_cooldown();
     }
 
     /// 参数快照（内部使用：避免逐字段读锁）
@@ -568,6 +606,7 @@ impl AutoSelector {
         let changed = *self.members.read().await != members;
         if changed {
             self.convergence_armed_at.store(now_ms(), Ordering::Relaxed);
+            self.reset_preflight_cooldown();
         }
 
         // 清理幽灵 Pin：如果被 pin 的节点已不在新 members 中（且不是保留策略组如 auto/balance/地区组等），
@@ -672,6 +711,8 @@ impl AutoSelector {
             *self.last_switch_at.write().await = Some(now);
             // 手选后立即记录为当前选择，省一次 GET /proxies（内核已应用该选择）
             *self.last_current.write().await = Some(node_tag.to_string());
+            self.reset_preflight_cooldown();
+            self.table.write().await.clear_switch_out(node_tag);
         }
         log::info!(
             "[selector] 用户手选 {}@{}，{}ms 内常规优选不覆盖",
@@ -700,6 +741,8 @@ impl AutoSelector {
         let is_managed = is_active || self.is_managed_group(group_tag).await;
         if is_managed {
             *self.last_current.write().await = Some(to_node.to_string());
+            self.reset_preflight_cooldown();
+            self.table.write().await.clear_switch_out(to_node);
         }
     }
 
@@ -867,6 +910,9 @@ impl AutoSelector {
             }
             changed && had_prev
         };
+        if group_switched || returned_from_takeover {
+            self.reset_preflight_cooldown();
+        }
 
         // 可选集 = 探测面成员 ∩ 内核真实组成员。
         // 探测面 members 来自聚合解析结果，可能包含被 ConfigBuilder 排除出
@@ -899,11 +945,22 @@ impl AutoSelector {
 
         // 当前节点的新鲜等效评分 + 是否已被探测确认失效；候选按等效评分排名
         // （迟滞比较双方必须同口径，最终日志与 Decision 对外仍呈现真实 RTT）
-        let (current_score, current_failed, ranked, current_detail, best_detail) = {
+        let (
+            current_score,
+            current_light_score,
+            current_failed,
+            ranked,
+            current_detail,
+            best_detail,
+            best_light_score,
+        ) = {
             let t = self.table.read().await;
             let node = t.get(&current);
             let cur = t
-                .effective_score_for(&current, now, cfg.fresh_ms)
+                .effective_score_for_current(&current, now, cfg.fresh_ms)
+                .map(|(_, score)| score);
+            let cur_light = t
+                .light_score_for_current(&current, now, cfg.fresh_ms)
                 .map(|(_, score)| score);
             // 「最近一次探测失败」才是失效判据（last_probe_failed）。
             // 不能用 rtt.is_none()：从未探测过的新节点同样为 None。
@@ -924,7 +981,11 @@ impl AutoSelector {
             }
             let cur_detail = t.score_detail(&current, now, cfg.fresh_ms);
             let best_detail = r.first().map(|(tag, _, _)| t.score_detail(tag, now, cfg.fresh_ms));
-            (cur, failed, r, cur_detail, best_detail)
+            let best_light = r
+                .first()
+                .and_then(|(tag, _, _)| t.light_score_for(tag, now, cfg.fresh_ms))
+                .map(|(_, score)| score);
+            (cur, cur_light, failed, r, cur_detail, best_detail, best_light)
         };
         ex.current_light_ms = current_detail.light_ms;
         ex.current_hot_ms = current_detail.hot_ms;
@@ -989,11 +1050,38 @@ impl AutoSelector {
                 }
             };
 
+        // 同口径初筛：当活跃节点有热路径观测且未明显劣化、而候选仅有轻平面观测时，
+        // 若直接用 current.hot_ms 对阵 candidate.light_ms，会因「冷建连 vs 复用热连接」口径差异
+        // 反复触发无意义的预检；改用双方纯轻平面评分做常规初筛，明显劣化时仍直接走真实路径比对。
+        let current_hot_severely_degraded = current_detail.hot_ms.is_some_and(|hot| {
+            hot >= ACTIVE_HOT_DEGRADED_FLOOR_MS
+                || current_detail.light_ms.is_some_and(|light| {
+                    (hot as u32) > (light as u32) * 3 / 2 + 150
+                        || hot.saturating_sub(light) >= 300
+                })
+        });
+        let use_light_screening = !current_failed
+            && current_detail.hot_ms.is_some()
+            && current_detail.light_ms.is_some()
+            && current_light_score.is_some()
+            && !current_hot_severely_degraded
+            && best_detail.is_some_and(|d| d.hot_ms.is_none())
+            && best_light_score.is_some();
+        let (screen_current_score, screen_best_ref) = if use_light_screening {
+            let best_ref = match (best_score_ref, best_light_score) {
+                (Some((tag, _)), Some(ls)) => Some((tag, ls)),
+                (other, _) => other,
+            };
+            (current_light_score, best_ref)
+        } else {
+            (current_score, best_score_ref)
+        };
+
         let (raw, hold_reason) = decide_explained(
             &current,
-            current_score,
+            screen_current_score,
             current_failed,
-            best_score_ref,
+            screen_best_ref,
             &cfg,
             *self.last_switch_at.read().await,
             now,
@@ -1023,6 +1111,14 @@ impl AutoSelector {
                 }
                 Some(HoldReason::InsufficientGain { required_gain_ms }) => {
                     ex.required_gain_ms = Some(required_gain_ms);
+                    if use_light_screening {
+                        if let (Some(cl), Some(bl)) = (current_light_score, best_light_score) {
+                            ex.detail = Some(format!(
+                                "轻平面同口径初筛获益不足（当前 {}ms vs 候选 {}ms，需 ≥{}ms）",
+                                cl, bl, required_gain_ms
+                            ));
+                        }
+                    }
                     SelectionOutcome::HoldInsufficientGain
                 }
                 None => SelectionOutcome::Hold,
@@ -1040,11 +1136,22 @@ impl AutoSelector {
         // 预检把这类失败挡在切换之前，失败候选顺延到下一名。
         if let Decision::Switch { emergency, fast, .. } = &d {
             let require_gain = !emergency && !fast;
+            if require_gain {
+                let cooldown_until = self.preflight_cooldown_until.load(Ordering::Relaxed);
+                if now < cooldown_until {
+                    let rem = cooldown_until - now;
+                    ex.outcome = SelectionOutcome::HoldPreflightFailed;
+                    ex.hold_remaining_ms = Some(rem);
+                    ex.detail = Some(format!("预检冷却期内（剩余 {}s）", (rem + 999) / 1000));
+                    return (Decision::Hold, ex);
+                }
+            }
             match self
                 .preflight_candidates(&ranked, &current, require_gain, &cfg)
                 .await
             {
                 PreflightOutcome::Pass { tag, rtt } => {
+                    self.reset_preflight_cooldown();
                     if let Decision::Switch { to, rtt_ms, .. } = &mut d {
                         if *to != tag {
                             log::info!("[selector] 预检：原候选 {} 未通过，改切 {}", to, tag);
@@ -1057,14 +1164,68 @@ impl AutoSelector {
                         *rtt_ms = rtt;
                     }
                 }
-                PreflightOutcome::NoCandidate { tried } => {
+                PreflightOutcome::InsufficientGain {
+                    tried,
+                    skipped,
+                    unreachable,
+                } => {
+                    let cd_sec = if require_gain {
+                        Some(self.arm_preflight_cooldown(now_ms()) / 1000)
+                    } else {
+                        None
+                    };
+                    if unreachable > 0 {
+                        log::warn!(
+                            "[selector] 预检：{} 个候选中 {} 个获益不足、{} 个不可达，本轮保持当前 {}{}",
+                            tried,
+                            skipped,
+                            unreachable,
+                            current,
+                            cd_sec.map(|s| format!("（预检冷却 {}s）", s)).unwrap_or_default()
+                        );
+                        ex.detail = Some(format!(
+                            "{} 个候选中 {} 个获益不足、{} 个不可达{}",
+                            tried,
+                            skipped,
+                            unreachable,
+                            cd_sec.map(|s| format!("，预检冷却 {}s", s)).unwrap_or_default()
+                        ));
+                    } else {
+                        log::info!(
+                            "[selector] 预检：{} 个候选真实路径获益不足（跳过 {} 个），本轮保持当前 {}{}",
+                            tried,
+                            skipped,
+                            current,
+                            cd_sec.map(|s| format!("（预检冷却 {}s）", s)).unwrap_or_default()
+                        );
+                        ex.detail = Some(format!(
+                            "{} 个候选真实路径获益不足（已跳过 {} 个）{}",
+                            tried,
+                            skipped,
+                            cd_sec.map(|s| format!("，预检冷却 {}s", s)).unwrap_or_default()
+                        ));
+                    }
+                    ex.outcome = SelectionOutcome::HoldPreflightFailed;
+                    return (Decision::Hold, ex);
+                }
+                PreflightOutcome::AllUnreachable { tried } => {
+                    let cd_sec = if require_gain {
+                        Some(self.arm_preflight_cooldown(now_ms()) / 1000)
+                    } else {
+                        None
+                    };
                     log::warn!(
-                        "[selector] 预检：{} 个候选真实路径均不可用，本轮保持当前 {}",
+                        "[selector] 预检：{} 个候选真实路径均不可用，本轮保持当前 {}{}",
                         tried,
-                        current
+                        current,
+                        cd_sec.map(|s| format!("（预检冷却 {}s）", s)).unwrap_or_default()
                     );
                     ex.outcome = SelectionOutcome::HoldPreflightFailed;
-                    ex.detail = Some(format!("{} 个候选未通过真实路径预检", tried));
+                    ex.detail = Some(format!(
+                        "{} 个候选真实路径均不可用{}",
+                        tried,
+                        cd_sec.map(|s| format!("，预检冷却 {}s", s)).unwrap_or_default()
+                    ));
                     return (Decision::Hold, ex);
                 }
                 PreflightOutcome::KernelUnavailable => {
@@ -1087,6 +1248,7 @@ impl AutoSelector {
                     *self.last_current.write().await = Some(to.clone());
                     // 切换成功即作废该组的手选 pin（内核选择已变，pin 失去对象）
                     self.user_pins.write().await.remove(&target_group);
+                    self.table.write().await.clear_switch_out(to);
                     ex.target = Some(to.clone());
                     if *emergency {
                         // 仅在故障转移（当前节点已确认失效）时定向切断仍挂在旧节点上的连接；
@@ -1125,6 +1287,7 @@ impl AutoSelector {
                             rtt_ms
                         );
                     } else {
+                        self.table.write().await.record_switch_out(from, switch_at);
                         log::info!(
                             "[selector] {} 切换: {} -> {}（{}ms）",
                             target_group,
@@ -1179,7 +1342,7 @@ impl AutoSelector {
             .take(PREFLIGHT_CANDIDATES)
             .collect();
         if candidates.is_empty() {
-            return PreflightOutcome::NoCandidate { tried: 0 };
+            return PreflightOutcome::AllUnreachable { tried: 0 };
         }
 
         let mut set = tokio::task::JoinSet::new();
@@ -1213,6 +1376,8 @@ impl AutoSelector {
         results.sort_by_key(|(idx, _, _)| *idx);
         let tried = results.len();
         let mut node_answered = 0usize;
+        let mut skipped_gain = 0usize;
+        let mut unreachable = 0usize;
 
         for (_, tag, res) in results {
             match res {
@@ -1229,21 +1394,24 @@ impl AutoSelector {
                         let (cur_score, cand_score) = {
                             let t = self.table.read().await;
                             (
-                                t.effective_score_for(current, observed_at, cfg.fresh_ms)
+                                t.effective_score_for_current(current, observed_at, cfg.fresh_ms)
                                     .map(|(_, s)| s),
                                 t.effective_score_for(&tag, observed_at, cfg.fresh_ms)
                                     .map(|(_, s)| s),
                             )
                         };
                         if let (Some(cur), Some(cand)) = (cur_score, cand_score) {
-                            if (cand as u32) + (cfg.min_gain_ms as u32) > cur as u32 {
+                            let req_gain = required_gain_ms(cur, cfg.min_gain_ms);
+                            if (cand as u32) + (req_gain as u32) > cur as u32 {
+                                skipped_gain += 1;
                                 log::info!(
-                                    "[selector] 预检：{} 真实路径 {}ms（等效 {}ms），相对当前 {} 的 {}ms 获益不足，跳过",
+                                    "[selector] 预检：{} 真实路径 {}ms（等效 {}ms），相对当前 {} 的 {}ms 获益不足（需 ≥{}ms），跳过",
                                     tag,
                                     rtt,
                                     cand,
                                     current,
-                                    cur
+                                    cur,
+                                    req_gain
                                 );
                                 continue;
                             }
@@ -1253,6 +1421,7 @@ impl AutoSelector {
                 }
                 Err(DelayTestError::NodeFailure { status, .. }) => {
                     node_answered += 1;
+                    unreachable += 1;
                     let class = match status {
                         Some(504) => super::table::FailureClass::Timeout,
                         Some(503) => super::table::FailureClass::Unreachable,
@@ -1263,14 +1432,22 @@ impl AutoSelector {
                         n.record_failure(class, now_ms());
                     }
                 }
-                Err(DelayTestError::Transport(_)) => {}
+                Err(DelayTestError::Transport(_)) => {
+                    unreachable += 1;
+                }
             }
         }
 
         if tried > 0 && node_answered == 0 {
             PreflightOutcome::KernelUnavailable
+        } else if skipped_gain > 0 {
+            PreflightOutcome::InsufficientGain {
+                tried,
+                skipped: skipped_gain,
+                unreachable,
+            }
         } else {
-            PreflightOutcome::NoCandidate { tried }
+            PreflightOutcome::AllUnreachable { tried }
         }
     }
 }
@@ -1378,7 +1555,7 @@ mod tests {
         assert_eq!(
             r,
             Some(HoldReason::InsufficientGain {
-                required_gain_ms: 120
+                required_gain_ms: 160
             }),
             "增益不足 Hold 必须带所需阈值（慢节点的自适应值）"
         );
@@ -1386,11 +1563,16 @@ mod tests {
 
     #[test]
     fn slow_current_requires_proportional_gain() {
-        // cur=800：自适应阈值 max(50, 800×15%=120)，只快 50ms 不够
-        let d = decide("A", Some(800), false, Some(("B", 750)), &cfg(), None, NOW, false);
-        assert_eq!(d, Decision::Hold);
-        // 恰好快 120ms 达到自适应阈值
+        // cur=800：自适应阈值 max(50, 800×20%=160)，只快 120ms 不够
         let d = decide("A", Some(800), false, Some(("B", 680)), &cfg(), None, NOW, false);
+        assert_eq!(d, Decision::Hold);
+        // 恰好快 160ms 达到自适应阈值
+        let d = decide("A", Some(800), false, Some(("B", 640)), &cfg(), None, NOW, false);
+        assert!(matches!(d, Decision::Switch { .. }));
+        // 中等延迟 cur=400：max(50, 400×20%=80) 同样按比例生效
+        let d = decide("A", Some(400), false, Some(("B", 340)), &cfg(), None, NOW, false);
+        assert_eq!(d, Decision::Hold);
+        let d = decide("A", Some(400), false, Some(("B", 320)), &cfg(), None, NOW, false);
         assert!(matches!(d, Decision::Switch { .. }));
     }
 
@@ -1444,7 +1626,7 @@ mod tests {
 
     #[test]
     fn allows_switch_after_hold_window() {
-        let d = decide("B", Some(800), false, Some(("C", 100)), &cfg(), Some(NOW - 400_000), NOW, false);
+        let d = decide("B", Some(800), false, Some(("C", 100)), &cfg(), Some(NOW - 700_000), NOW, false);
         assert!(matches!(d, Decision::Switch { .. }));
     }
 
@@ -1726,8 +1908,11 @@ mod tests {
         assert!(sel.is_pinned("proxy", "X", now).await, "同组同节点必须 pin");
         assert!(!sel.is_pinned("SG-auto", "X", now).await, "pin 不得跨组");
         assert!(!sel.is_pinned("proxy", "Y", now).await, "pin 不得跨节点");
-        // 驻留窗口（默认 5min）后失效
-        assert!(!sel.is_pinned("proxy", "X", now + 300_001).await, "过期 pin 必须失效");
+        // 驻留窗口（默认 10min）后失效
+        assert!(
+            !sel.is_pinned("proxy", "X", now + cfg().hold_ms + 1).await,
+            "过期 pin 必须失效"
+        );
     }
 
     #[tokio::test]
@@ -2603,5 +2788,195 @@ mod tests {
 
         server.abort();
         client.invalidate_proxies_snapshot();
+    }
+
+    #[tokio::test]
+    async fn preflight_cooldown_suppresses_repeat_and_does_not_block_emergency() {
+        let now = now_ms();
+        let current_node = Arc::new(std::sync::Mutex::new("NodeA".to_string()));
+        let deleted_conns = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let delays = Arc::new(std::sync::Mutex::new(HashMap::from([
+            ("NodeA".to_string(), 400u16),
+            ("NodeB".to_string(), 360u16), // 400 需 80ms 增益，360 获益不足 -> 触发冷却
+        ])));
+        let (addr, server) =
+            spawn_mock_clash_server(current_node.clone(), deleted_conns, delays.clone()).await;
+
+        let mut t = ProbeTable::new();
+        let members = vec!["NodeA".to_string(), "NodeB".to_string()];
+        t.reset_to(&members, now);
+        t.get_mut("NodeA").unwrap().record_success(400, now);
+        t.get_mut("NodeB").unwrap().record_success(100, now);
+        let table = Arc::new(RwLock::new(t));
+
+        let client = Arc::new(ClashApiClient::new(Some(format!("http://{}", addr))));
+        client.invalidate_proxies_snapshot();
+        let sel = AutoSelector::new(cfg(), table.clone()).with_client(client.clone());
+        sel.set_members(members.clone()).await;
+        sel.disarm_convergence_for_test();
+
+        // 第 1 轮：预检发现 NodeB 真实路径 360ms 相对 400ms 获益不足（需 80ms），触发冷却
+        let d1 = sel.run_once().await;
+        assert_eq!(d1, Decision::Hold);
+        let ex1 = sel.last_explain().await.unwrap();
+        assert_eq!(ex1.outcome, SelectionOutcome::HoldPreflightFailed);
+        assert!(
+            ex1.detail.as_deref().unwrap_or_default().contains("获益不足"),
+            "获益不足需在 detail 中区分: {:?}",
+            ex1.detail
+        );
+
+        // 即使把 NodeB 的轻平面改得极快，冷却期内第 2 轮常规优选直接 HoldWindow，不再发预检
+        {
+            let mut tbl = table.write().await;
+            tbl.reset_to(&members, now);
+            tbl.get_mut("NodeA").unwrap().record_success(400, now);
+            tbl.get_mut("NodeB").unwrap().record_success(50, now);
+        }
+        let d2 = sel.run_once().await;
+        assert_eq!(d2, Decision::Hold);
+        let ex2 = sel.last_explain().await.unwrap();
+        assert_eq!(ex2.outcome, SelectionOutcome::HoldPreflightFailed);
+        assert!(ex2.hold_remaining_ms.is_some());
+        assert!(
+            ex2.detail.as_deref().unwrap_or_default().contains("预检冷却期"),
+            "冷却期拦截需可解释: {:?}",
+            ex2.detail
+        );
+
+        // 紧急故障转移绝不受预检冷却阻塞
+        {
+            let mut tbl = table.write().await;
+            tbl.get_mut("NodeA")
+                .unwrap()
+                .record_failure(FailureClass::Timeout, now_ms());
+        }
+        let d3 = sel.run_once().await;
+        assert!(
+            matches!(d3, Decision::Switch { to, emergency: true, .. } if to == "NodeB"),
+            "紧急故障转移必须穿透预检冷却，实际: {:?}",
+            d3
+        );
+        assert_eq!(
+            sel.preflight_cooldown_until.load(Ordering::Relaxed),
+            0,
+            "预检通过后必须重置冷却状态"
+        );
+
+        server.abort();
+        client.invalidate_proxies_snapshot();
+    }
+
+    #[tokio::test]
+    async fn light_screening_prevents_hot_vs_cold_false_preflight_but_allows_degraded_active() {
+        let now = now_ms();
+        let current_node = Arc::new(std::sync::Mutex::new("NodeA".to_string()));
+        let deleted_conns = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let delays = Arc::new(std::sync::Mutex::new(HashMap::from([
+            ("NodeA".to_string(), 320u16),
+            ("NodeB".to_string(), 320u16),
+        ])));
+        let (addr, server) =
+            spawn_mock_clash_server(current_node.clone(), deleted_conns, delays.clone()).await;
+
+        let mut t = ProbeTable::new();
+        let members = vec!["NodeA".to_string(), "NodeB".to_string()];
+        t.reset_to(&members, now);
+        // NodeA 轻平面 160ms，热路径 320ms（正常冷热差，未劣化）；NodeB 仅有轻平面 150ms
+        t.get_mut("NodeA").unwrap().record_success(160, now);
+        t.get_mut("NodeA").unwrap().record_hot_rtt(320, now);
+        t.get_mut("NodeB").unwrap().record_success(150, now);
+        let table = Arc::new(RwLock::new(t));
+
+        let client = Arc::new(ClashApiClient::new(Some(format!("http://{}", addr))));
+        client.invalidate_proxies_snapshot();
+        let sel = AutoSelector::new(cfg(), table.clone()).with_client(client.clone());
+        sel.set_members(members.clone()).await;
+        sel.disarm_convergence_for_test();
+
+        // 同口径初筛：160ms vs 150ms 差距仅 10ms，直接 HoldInsufficientGain，不触发预检
+        let d1 = sel.run_once().await;
+        assert_eq!(d1, Decision::Hold);
+        let ex1 = sel.last_explain().await.unwrap();
+        assert_eq!(ex1.outcome, SelectionOutcome::HoldInsufficientGain);
+        assert!(
+            ex1.detail.as_deref().unwrap_or_default().contains("轻平面同口径初筛"),
+            "轻平面初筛拦截需给出同口径说明: {:?}",
+            ex1.detail
+        );
+        assert!(
+            table.read().await.get("NodeB").unwrap().hot_rtt(now_ms()).is_none(),
+            "同口径初筛拦截时不得触发对 NodeB 的真实路径预检"
+        );
+
+        // 当 NodeA 热路径明显劣化（>= 800ms）且 NodeB 真实路径确实更快时，必须放行预检并切换
+        delays.lock().unwrap().insert("NodeB".to_string(), 180u16);
+        {
+            let mut tbl = table.write().await;
+            tbl.get_mut("NodeA").unwrap().record_hot_rtt(900, now_ms());
+            tbl.get_mut("NodeA").unwrap().record_hot_rtt(900, now_ms());
+            tbl.get_mut("NodeA").unwrap().record_hot_rtt(900, now_ms());
+        }
+        let d2 = sel.run_once().await;
+        assert!(
+            matches!(d2, Decision::Switch { to, emergency: false, .. } if to == "NodeB"),
+            "活跃节点热路径明显劣化时必须放行预检并切换，实际: {:?}",
+            d2
+        );
+
+        server.abort();
+        client.invalidate_proxies_snapshot();
+    }
+
+    #[tokio::test]
+    async fn regular_switch_records_switch_out_penalty_on_old_node() {
+        let now = now_ms();
+        let current_node = Arc::new(std::sync::Mutex::new("NodeA".to_string()));
+        let deleted_conns = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let delays = Arc::new(std::sync::Mutex::new(HashMap::from([
+            ("NodeA".to_string(), 350u16),
+            ("NodeB".to_string(), 120u16),
+        ])));
+        let (addr, server) =
+            spawn_mock_clash_server(current_node.clone(), deleted_conns, delays).await;
+
+        let mut t = ProbeTable::new();
+        let members = vec!["NodeA".to_string(), "NodeB".to_string()];
+        t.reset_to(&members, now);
+        t.get_mut("NodeA").unwrap().record_success(350, now);
+        t.get_mut("NodeB").unwrap().record_success(120, now);
+        let table = Arc::new(RwLock::new(t));
+
+        let client = Arc::new(ClashApiClient::new(Some(format!("http://{}", addr))));
+        client.invalidate_proxies_snapshot();
+        let sel = AutoSelector::new(cfg(), table.clone()).with_client(client.clone());
+        sel.set_members(members).await;
+        sel.disarm_convergence_for_test();
+
+        let d = sel.run_once().await;
+        assert!(matches!(d, Decision::Switch { from, to, emergency: false, .. } if from == "NodeA" && to == "NodeB"));
+        let penalty = table.read().await.switch_out_penalty_ms("NodeA", now_ms());
+        assert!(
+            penalty > 0,
+            "常规优选切出后旧节点必须立即带切出软惩罚以抑制乒乓，实际: {}",
+            penalty
+        );
+
+        server.abort();
+        client.invalidate_proxies_snapshot();
+    }
+
+    #[test]
+    fn preflight_cooldown_reaches_300s_cap_and_resets_after_quiet_period() {
+        let table = Arc::new(RwLock::new(ProbeTable::new()));
+        let sel = AutoSelector::new(cfg(), table);
+        let t0 = 1_000_000i64;
+        assert_eq!(sel.arm_preflight_cooldown(t0), 60_000);
+        assert_eq!(sel.arm_preflight_cooldown(t0 + 60_000), 120_000);
+        assert_eq!(sel.arm_preflight_cooldown(t0 + 180_000), 240_000);
+        assert_eq!(sel.arm_preflight_cooldown(t0 + 420_000), 300_000);
+        // 冷却结束后长时间平静（>= 300s），连击归零重新从 60s 起步
+        let quiet_later = t0 + 420_000 + 300_000 + PREFLIGHT_COOLDOWN_MAX_MS;
+        assert_eq!(sel.arm_preflight_cooldown(quiet_later), 60_000);
     }
 }

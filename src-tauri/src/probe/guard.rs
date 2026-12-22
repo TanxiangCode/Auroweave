@@ -45,7 +45,7 @@
 /// # 用户手选优先于自动策略（2026-10-19 修复）
 ///
 /// 手选 = 用户意图的显式表达。`proxy_select_node` 成功后按组记录 pin
-/// （selector 的 `user_pins`），驻留窗口（hold_ms，默认 5min）内：
+/// （selector 的 `user_pins`），驻留窗口（hold_ms，默认 10min，跟随 `SelectorConfig::hold_ms`）内：
 /// - 地区组内切换（4b）：仅间歇性失败不得覆盖手选；连续失败（确认死亡）
 ///   放行，但切换不离开用户选择的组；
 /// - 顶层回退被控组（4c）：**一律禁止**——「用户显式选的路」优先于
@@ -246,9 +246,12 @@ impl FailureCounter {
 
 
 
-/// 疑似失效后的复探间隔（毫秒）：固定 2s，不随稳态 `interval_ms` 放大，
+/// 疑似失效后的首轮复探间隔（毫秒）：固定 2s，不随稳态 `interval_ms` 放大，
 /// 确保真死节点的确认速度不被稳态降频拖累。
 const SUSPECT_RECHECK_MS: u64 = 2_000;
+/// 疑似失效后的二阶复探间隔（毫秒）：第 2 次及以上连续失败拉长至 3s，
+/// 给短时拥塞/跨境路由抖动多留恢复余量，降低瞬时抖动导致的误切。
+const SUSPECT_RECHECK_STEP2_MS: u64 = 3_000;
 
 /// 故障转移风暴熔断窗口（毫秒）
 const FAILOVER_STORM_WINDOW_MS: i64 = 60_000;
@@ -342,9 +345,9 @@ pub struct ActiveHealthGuard {
     /// 「无健康候选」告警去重：全池皆坏时每秒一条 error 日志纯属刷屏，
     /// 只在状态变化（进入/离开该状态）时记录
     no_candidate_logged: AtomicBool,
-    /// 若同一手选/无可切目标已落入 `UserPinned`，记录 `(leaf, pinned_at_ms)`，
-    /// 抑制后续每 2 秒一次的「当前节点探测失败 1/2」重复 INFO 刷屏
-    suspect_suppressed_for: std::sync::Mutex<Option<(String, i64)>>,
+    /// 疑似失败日志去重键 `(leaf, fails, status, logged_at_ms)`：
+    /// 仅抑制 60s 内同一节点、同一失败计数且同一状态码的重复刷屏，确保 `1/3 -> 2/3` 阶梯进度与状态变化完整可见
+    suspect_suppressed_for: std::sync::Mutex<Option<(String, Option<u32>, Option<u16>, i64)>>,
     /// 故障转移切换监听器（供负载均衡等组件协同感知）
     switch_listener: std::sync::RwLock<Option<Arc<dyn Fn(&str, &str) + Send + Sync>>>,
     /// 延迟增量同步监听器（与后台探测共用事件流，节流推送当前活跃节点的实测延迟）
@@ -353,6 +356,8 @@ pub struct ActiveHealthGuard {
     last_latency_sync_at: AtomicI64,
     /// 故障转移风暴熔断器：防止整组不健康时每几秒切换一次并切断用户连接
     storm: std::sync::Mutex<FailoverStormBreaker>,
+    /// 最近一次疑似失败的诊断明细 `(HTTP 状态码, 本次探测超时预算 ms)`，用于补充日志上下文
+    last_suspect_detail: std::sync::Mutex<Option<(Option<u16>, u64)>>,
 }
 
 /// 健康守卫稳态同步最小间隔（毫秒）：避免 1Hz 检测高频向前端发 IPC 事件
@@ -383,6 +388,7 @@ impl ActiveHealthGuard {
             latency_sync_listener: std::sync::Mutex::new(None),
             last_latency_sync_at: AtomicI64::new(0),
             storm: std::sync::Mutex::new(FailoverStormBreaker::default()),
+            last_suspect_detail: std::sync::Mutex::new(None),
         }
     }
 
@@ -396,6 +402,9 @@ impl ActiveHealthGuard {
         }
         if let Ok(mut s) = self.suspect_suppressed_for.lock() {
             *s = None;
+        }
+        if let Ok(mut d) = self.last_suspect_detail.lock() {
+            *d = None;
         }
         if let Ok(mut last) = LAST_MANUAL_WARN.lock() {
             *last = (String::new(), String::new(), 0);
@@ -549,6 +558,12 @@ impl ActiveHealthGuard {
             Ok(rtt) => {
                 self.fails.store(0, Ordering::Relaxed);
                 self.no_candidate_logged.store(false, Ordering::Relaxed);
+                if let Ok(mut d) = self.last_suspect_detail.lock() {
+                    *d = None;
+                }
+                if let Ok(mut s) = self.suspect_suppressed_for.lock() {
+                    *s = None;
+                }
                 {
                     let mut w = self.window.lock().unwrap_or_else(|e| e.into_inner());
                     w.prune(now, self.cfg.window_ms);
@@ -616,6 +631,9 @@ impl ActiveHealthGuard {
                                 current, n, fresh_ms / 1000, threshold
                             );
                         }
+                    }
+                    if let Ok(mut d) = self.last_suspect_detail.lock() {
+                        *d = Some((status, kernel_cut));
                     }
                     return GuardOutcome::Suspect {
                         node: current,
@@ -876,7 +894,7 @@ impl ActiveHealthGuard {
         }
         let now = now_ms();
         if let Ok(mut s) = self.suspect_suppressed_for.lock() {
-            *s = Some((from.clone(), now));
+            *s = Some((from.clone(), None, None, now));
         }
         if !should_throttle_manual_warn(&root_now, reason, now.max(0) as u64) {
             if is_system_group {
@@ -919,29 +937,60 @@ impl ActiveHealthGuard {
             // 疑似失败后固定 2s 复探（不随稳态 10s 间隔放大）：给 QUIC 会话瞬时重建
             // 留出窗口，同时保证真死节点的确认延迟不受稳态降频影响
             let suspect_tick = Duration::from_millis(SUSPECT_RECHECK_MS);
+            let suspect_tick_step2 = Duration::from_millis(SUSPECT_RECHECK_STEP2_MS);
             while !self.stopped.load(Ordering::Relaxed) {
                 let out = self.run_once().await;
                 let sleep_dur = match &out {
                     GuardOutcome::Suspect { node, fails } => {
                         let now = now_ms();
+                        let detail = self
+                            .last_suspect_detail
+                            .lock()
+                            .ok()
+                            .and_then(|mut d| d.take());
+                        let status_key = detail.and_then(|(st, _)| st);
                         let suppressed = {
                             let mut s = self.suspect_suppressed_for.lock().unwrap_or_else(|e| e.into_inner());
-                            let is_dup = s
-                                .as_ref()
-                                .is_some_and(|(n, ts)| n == node && now.saturating_sub(*ts) < 60_000);
+                            let is_dup = s.as_ref().is_some_and(|(n, f, st, ts)| {
+                                n == node
+                                    && now.saturating_sub(*ts) < 60_000
+                                    && (f.is_none() || (*f == Some(*fails) && *st == status_key))
+                            });
                             if !is_dup {
-                                *s = Some((node.clone(), now));
+                                *s = Some((node.clone(), Some(*fails), status_key, now));
                             }
                             is_dup
                         };
                         if !suppressed {
-                            log::info!(
-                                "[guard] 当前节点探测失败 {}/{}",
-                                fails,
-                                self.cfg.fail_threshold
-                            );
+                            if let Some((status, budget_ms)) = detail {
+                                let status_desc = match status {
+                                    Some(504) => "504 超时".to_string(),
+                                    Some(503) => "503 不可达".to_string(),
+                                    Some(code) => format!("HTTP {}", code),
+                                    None => "探测失败".to_string(),
+                                };
+                                log::info!(
+                                    "[guard] 当前节点 {} 探测失败 {}/{}（{}，预算 {}ms）",
+                                    node,
+                                    fails,
+                                    self.cfg.fail_threshold,
+                                    status_desc,
+                                    budget_ms
+                                );
+                            } else {
+                                log::info!(
+                                    "[guard] 当前节点 {} 探测失败 {}/{}",
+                                    node,
+                                    fails,
+                                    self.cfg.fail_threshold
+                                );
+                            }
                         }
-                        suspect_tick
+                        if *fails <= 1 {
+                            suspect_tick
+                        } else {
+                            suspect_tick_step2
+                        }
                     }
                     _ => tick,
                 };
@@ -2134,5 +2183,21 @@ mod tests {
 
         server.abort();
         client.invalidate_proxies_snapshot();
+    }
+
+    #[test]
+    fn suspect_step2_recheck_and_detail_reset_work() {
+        assert_eq!(SUSPECT_RECHECK_MS, 2_000);
+        assert_eq!(SUSPECT_RECHECK_STEP2_MS, 3_000);
+
+        let table = Arc::new(RwLock::new(ProbeTable::new()));
+        let selector = Arc::new(AutoSelector::new(SelectorConfig::default(), table.clone()));
+        let guard = ActiveHealthGuard::new(HealthGuardConfig::default(), table, selector);
+
+        *guard.last_suspect_detail.lock().unwrap() = Some((Some(504), 5_500));
+        assert_eq!(*guard.last_suspect_detail.lock().unwrap(), Some((Some(504), 5_500)));
+
+        guard.reset_observation();
+        assert_eq!(*guard.last_suspect_detail.lock().unwrap(), None);
     }
 }

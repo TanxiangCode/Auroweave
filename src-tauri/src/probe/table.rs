@@ -491,6 +491,11 @@ pub const PROTOCOL_PENALTY_WINDOW_MS: i64 = 15 * 60 * 1000;
 /// 协议级退避基础等效延迟惩罚（+120ms，足够在拥塞期临时让位于稳定 TCP 兜底节点）
 pub const PROTOCOL_PENALTY_BASE_MS: u16 = 120;
 
+/// 刚切出节点的软惩罚窗口（20 分钟线性衰减归零，抑制 A→B→A 往返乒乓）
+pub const SWITCH_OUT_PENALTY_WINDOW_MS: i64 = 20 * 60 * 1000;
+/// 刚切出节点的基础等效延迟惩罚（+80ms，足够阻止刚换出的旧节点因微小抖动立即回弹）
+pub const SWITCH_OUT_PENALTY_BASE_MS: u16 = 80;
+
 /// 计算吞吐测速对延迟评分的乘数因子（纯函数，便于单测）
 ///
 /// - 因子 `< 1.0` 表示高速加权（等效延迟更低、更优先）；
@@ -545,9 +550,17 @@ pub const RTT_SAMPLE_CAP: usize = 32;
 /// 选点稳定延迟中位数窗口：取最近 N 次成功样本（奇数免插值，抗 1~2 次离群抖动且快速响应线路变化）
 pub const STABLE_RTT_WINDOW: usize = 5;
 
-/// 热路径 RTT 参与评分的有效期（5 分钟）：守卫每 10s 实测当前节点，正常远短于该值；
-/// 超过后说明主实例已长时间未观测该节点，退回轻平面口径
-pub const HOT_RTT_FRESH_MS: i64 = 5 * 60 * 1000;
+/// 热路径 RTT 参与评分的有效期（20 分钟）：守卫每 10s 实测当前节点，正常远短于该值；
+/// 延长有效期可让预检写回的候选真实路径 RTT 持久生效，避免 5 分钟后过期又反复触发无效预检
+pub const HOT_RTT_FRESH_MS: i64 = 20 * 60 * 1000;
+
+/// 热路径 RTT 的 EWMA 连续混合窗口（5 分钟）：超过该间隔的新样本不再与旧样本做 EWMA 混合，
+/// 直接重置为新观测，避免 15~19 分钟前的晚高峰旧样本继续拖累当前评分
+pub const HOT_RTT_EWMA_CONTINUITY_MS: i64 = 5 * 60 * 1000;
+
+/// 热路径超出轻平面差值的全额保持期（5 分钟）：5 分钟内按 100% 计入 `max(light, hot)`，
+/// 5~20 分钟之间超出部分线性衰减回归轻平面，防止预检单次瞬时抖动雪藏好节点 20 分钟
+const HOT_RTT_EXCESS_FULL_HOLD_MS: i64 = 5 * 60 * 1000;
 
 /// 热路径 RTT EWMA 平滑系数（新样本权重 0.4：两个样本后即明显偏向新观测，又能滤单次抖动）
 const HOT_RTT_EWMA_ALPHA: f32 = 0.4;
@@ -663,7 +676,7 @@ impl NodeProbe {
         self.record_reliability(true, now);
         let prev_fresh = self
             .hot_rtt_at
-            .is_some_and(|at| now - at <= HOT_RTT_FRESH_MS);
+            .is_some_and(|at| (0..=HOT_RTT_EWMA_CONTINUITY_MS).contains(&(now - at)));
         let ewma = match self.hot_rtt_ms {
             Some(prev) if prev_fresh => prev + HOT_RTT_EWMA_ALPHA * (rtt_ms as f32 - prev),
             _ => rtt_ms as f32,
@@ -677,7 +690,8 @@ impl NodeProbe {
     /// 新鲜的热路径 RTT（四舍五入为毫秒）；无观测或已过期返回 `None`
     pub fn hot_rtt(&self, now: i64) -> Option<u16> {
         let at = self.hot_rtt_at?;
-        if now - at > HOT_RTT_FRESH_MS {
+        let age = now - at;
+        if !(0..=HOT_RTT_FRESH_MS).contains(&age) {
             return None;
         }
         self.hot_rtt_ms
@@ -849,9 +863,20 @@ impl NodeProbe {
     /// 评分 = 等效延迟 × 测速权重 + `(1 - p_ok) × 失败代价`，p_ok 由每次探测结果在线更新。
     pub fn effective_score_ms(&self, now: i64, max_age_ms: i64) -> Option<(u16, u16)> {
         let light_rtt = self.effective_rtt_stable(now, max_age_ms)?;
-        let real_rtt = match self.hot_rtt(now) {
-            Some(hot) => light_rtt.max(hot),
-            None => light_rtt,
+        let real_rtt = match (self.hot_rtt(now), self.hot_rtt_at) {
+            (Some(hot), Some(at)) if hot > light_rtt => {
+                let age = (now - at).max(0);
+                if age <= HOT_RTT_EXCESS_FULL_HOLD_MS {
+                    hot
+                } else {
+                    let decay_span = (HOT_RTT_FRESH_MS - HOT_RTT_EXCESS_FULL_HOLD_MS).max(1) as f64;
+                    let remain = ((HOT_RTT_FRESH_MS - age).max(0) as f64) / decay_span;
+                    let excess = ((hot - light_rtt) as f64 * remain).round() as u16;
+                    light_rtt.saturating_add(excess)
+                }
+            }
+            (Some(hot), _) => light_rtt.max(hot),
+            (None, _) => light_rtt,
         };
         let factor = speed_weight_factor(self.download_bps, self.speed_tested_at, now);
         let base_score = ((real_rtt as f64) * factor)
@@ -859,6 +884,18 @@ impl NodeProbe {
             .clamp(1.0, u16::MAX as f64) as u16;
         let penalty = self.reliability_penalty_ms(now);
         Some((real_rtt, base_score.saturating_add(penalty)))
+    }
+
+    /// 纯轻平面口径综合评分（不含热路径 RTT）：用于在当前节点热路径正常、
+    /// 候选尚无热路径观测时做同口径初筛，避免热路径冷建连基线与轻平面热连接基线直接比对引发误判
+    pub fn light_score_ms(&self, now: i64, max_age_ms: i64) -> Option<(u16, u16)> {
+        let light_rtt = self.effective_rtt_stable(now, max_age_ms)?;
+        let factor = speed_weight_factor(self.download_bps, self.speed_tested_at, now);
+        let base_score = ((light_rtt as f64) * factor)
+            .round()
+            .clamp(1.0, u16::MAX as f64) as u16;
+        let penalty = self.reliability_penalty_ms(now);
+        Some((light_rtt, base_score.saturating_add(penalty)))
     }
 
     /// 在 fresh 窗口内是否有过一次探测样本（成功或失败皆算）
@@ -899,6 +936,8 @@ pub struct ProbeTable {
     protocol_failovers: HashMap<String, Vec<(String, i64)>>,
     /// 各协议最近触发协议级退避的时间戳
     protocol_backoff_at: HashMap<String, i64>,
+    /// 近期常规优选切出的旧节点时间戳：node_tag -> switch_out_at_ms
+    recent_switch_outs: HashMap<String, i64>,
 }
 
 impl ProbeTable {
@@ -908,6 +947,7 @@ impl ProbeTable {
             intervals: TierIntervals::default(),
             protocol_failovers: HashMap::new(),
             protocol_backoff_at: HashMap::new(),
+            recent_switch_outs: HashMap::new(),
         }
     }
 
@@ -963,12 +1003,75 @@ impl ProbeTable {
         ((PROTOCOL_PENALTY_BASE_MS as f64) * ratio).round() as u16
     }
 
-    /// 计算节点综合评分（含测速权重、单节点近期翻车惩罚与协议级短期退避）
+    /// 记录一次常规优选切出，给旧节点施加短期软惩罚以抑制 A→B→A 往返乒乓
+    pub fn record_switch_out(&mut self, tag: &str, now: i64) {
+        self.recent_switch_outs.insert(tag.to_string(), now);
+        self.recent_switch_outs.retain(|_, ts| {
+            let age = now - *ts;
+            (0..SWITCH_OUT_PENALTY_WINDOW_MS).contains(&age)
+        });
+    }
+
+    /// 清除指定节点的切出软惩罚（当节点重新切入、手选或故障转移成为当前活跃节点时调用）
+    pub fn clear_switch_out(&mut self, tag: &str) {
+        self.recent_switch_outs.remove(tag);
+    }
+
+    /// 计算近期切出节点带来的软惩罚（在 `SWITCH_OUT_PENALTY_WINDOW_MS` 内线性衰减归零）
+    pub fn switch_out_penalty_ms(&self, tag: &str, now: i64) -> u16 {
+        let Some(&switched_at) = self.recent_switch_outs.get(tag) else {
+            return 0;
+        };
+        let age = now - switched_at;
+        if !(0..SWITCH_OUT_PENALTY_WINDOW_MS).contains(&age) {
+            return 0;
+        }
+        let remain = (SWITCH_OUT_PENALTY_WINDOW_MS - age) as f64 / SWITCH_OUT_PENALTY_WINDOW_MS as f64;
+        ((SWITCH_OUT_PENALTY_BASE_MS as f64) * remain).round() as u16
+    }
+
+    /// 计算节点综合评分（含测速权重、单节点近期翻车惩罚、协议级短期退避与切出软惩罚）
     pub fn effective_score_for(&self, tag: &str, now: i64, max_age_ms: i64) -> Option<(u16, u16)> {
         let n = self.nodes.get(tag)?;
         let (real_rtt, score) = n.effective_score_ms(now, max_age_ms)?;
         let proto_penalty = self.protocol_penalty_ms(n.protocol.as_deref(), now);
+        let switch_penalty = self.switch_out_penalty_ms(tag, now);
+        Some((real_rtt, score.saturating_add(proto_penalty).saturating_add(switch_penalty)))
+    }
+
+    /// 计算当前活跃节点的综合评分（不含切出软惩罚，避免节点经故障转移/手选回到 current 后自我虚高）
+    pub fn effective_score_for_current(
+        &self,
+        tag: &str,
+        now: i64,
+        max_age_ms: i64,
+    ) -> Option<(u16, u16)> {
+        let n = self.nodes.get(tag)?;
+        let (real_rtt, score) = n.effective_score_ms(now, max_age_ms)?;
+        let proto_penalty = self.protocol_penalty_ms(n.protocol.as_deref(), now);
         Some((real_rtt, score.saturating_add(proto_penalty)))
+    }
+
+    /// 计算节点纯轻平面口径综合评分（含测速权重、可靠性惩罚、协议退避与切出软惩罚，不含热路径 RTT）
+    pub fn light_score_for(&self, tag: &str, now: i64, max_age_ms: i64) -> Option<(u16, u16)> {
+        let n = self.nodes.get(tag)?;
+        let (light_rtt, score) = n.light_score_ms(now, max_age_ms)?;
+        let proto_penalty = self.protocol_penalty_ms(n.protocol.as_deref(), now);
+        let switch_penalty = self.switch_out_penalty_ms(tag, now);
+        Some((light_rtt, score.saturating_add(proto_penalty).saturating_add(switch_penalty)))
+    }
+
+    /// 计算当前活跃节点的纯轻平面口径综合评分（不含切出软惩罚与热路径 RTT）
+    pub fn light_score_for_current(
+        &self,
+        tag: &str,
+        now: i64,
+        max_age_ms: i64,
+    ) -> Option<(u16, u16)> {
+        let n = self.nodes.get(tag)?;
+        let (light_rtt, score) = n.light_score_ms(now, max_age_ms)?;
+        let proto_penalty = self.protocol_penalty_ms(n.protocol.as_deref(), now);
+        Some((light_rtt, score.saturating_add(proto_penalty)))
     }
 
     /// 单节点评分明细（解释层：区分轻平面口径与真实路径口径）
@@ -1013,8 +1116,10 @@ impl ProbeTable {
     /// 那会让启动瞬间 370 个节点同时成为待探测项——重新制造脉冲）。
     pub fn reset_to(&mut self, tags: &[String], now: i64) {
         let incoming: std::collections::HashSet<&str> = tags.iter().map(|s| s.as_str()).collect();
-        // 移除已消失的节点
+        // 移除已消失的节点及其残留切出惩罚
         self.nodes.retain(|tag, _| incoming.contains(tag.as_str()));
+        self.recent_switch_outs
+            .retain(|tag, _| incoming.contains(tag.as_str()));
         // 新增节点（已存在的保留原状态）
         for tag in tags {
             self.nodes
@@ -2385,12 +2490,13 @@ mod empirical_timeout_tests {
         n.record_observed(400, now);
         // 超过热数据有效期后回退轻平面口径（轻平面基线仍新鲜）
         let later = now + HOT_RTT_FRESH_MS + 1;
-        let (real, _) = n.effective_score_ms(later, 600_000).unwrap();
+        let max_age = HOT_RTT_FRESH_MS + 60_000;
+        let (real, _) = n.effective_score_ms(later, max_age).unwrap();
         assert_eq!(real, 90);
         // 主实例失败必须同时作废热数据与轻平面延迟
         n.record_failure(FailureClass::Timeout, later);
         assert!(n.hot_rtt(later).is_none());
-        assert!(n.effective_score_ms(later, 600_000).is_none());
+        assert!(n.effective_score_ms(later, max_age).is_none());
     }
 
     #[test]
@@ -2527,5 +2633,71 @@ mod empirical_timeout_tests {
             t.best_of(&members, later, 300_000),
             Some(("hy2-2".to_string(), 125))
         );
+    }
+
+    #[test]
+    fn switch_out_penalty_decays_linearly_and_light_score_excludes_hot_rtt() {
+        let now = 2_000_000_000i64;
+        let mut t = ProbeTable::new();
+        t.reset_to(&["A".to_string(), "B".to_string()], now);
+        t.get_mut("A").unwrap().record_success(120, now);
+        t.get_mut("A").unwrap().record_hot_rtt(360, now);
+        t.get_mut("B").unwrap().record_success(150, now);
+
+        // light_score_for 不受 hot_rtt 影响，effective_score_for 取 max(light, hot)
+        assert_eq!(t.light_score_for("A", now, 300_000), Some((120, 120)));
+        assert_eq!(t.effective_score_for("A", now, 300_000), Some((360, 360)));
+
+        // 记录 A 刚切出：立即施加基础软惩罚 (+80ms)
+        t.record_switch_out("A", now);
+        assert_eq!(t.switch_out_penalty_ms("A", now), SWITCH_OUT_PENALTY_BASE_MS);
+        assert_eq!(
+            t.light_score_for("A", now, 300_000),
+            Some((120, 120 + SWITCH_OUT_PENALTY_BASE_MS))
+        );
+        assert_eq!(
+            t.effective_score_for("A", now, 300_000),
+            Some((360, 360 + SWITCH_OUT_PENALTY_BASE_MS))
+        );
+
+        // 半程线性衰减至约 50%
+        let mid = now + SWITCH_OUT_PENALTY_WINDOW_MS / 2;
+        assert_eq!(t.switch_out_penalty_ms("A", mid), SWITCH_OUT_PENALTY_BASE_MS / 2);
+
+        // 满窗口归零
+        let end = now + SWITCH_OUT_PENALTY_WINDOW_MS;
+        assert_eq!(t.switch_out_penalty_ms("A", end), 0);
+
+        // current 口径方法绝不叠加切出惩罚，且 clear_switch_out / reset_to 必须清理
+        t.record_switch_out("A", now);
+        assert_eq!(t.effective_score_for_current("A", now, 300_000), Some((360, 360)));
+        assert_eq!(t.light_score_for_current("A", now, 300_000), Some((120, 120)));
+        t.clear_switch_out("A");
+        assert_eq!(t.switch_out_penalty_ms("A", now), 0);
+
+        t.record_switch_out("A", now);
+        t.reset_to(&["B".to_string()], now);
+        assert_eq!(t.switch_out_penalty_ms("A", now), 0);
+    }
+
+    #[test]
+    fn hot_rtt_excess_decays_after_5m_and_ewma_resets_after_continuity_window() {
+        let now = 3_000_000_000i64;
+        let mut n = NodeProbe::new("A", now);
+        n.record_success(100, now);
+        n.record_hot_rtt(500, now);
+
+        // 5 分钟内全额保持 500ms
+        let at_5m = now + HOT_RTT_EXCESS_FULL_HOLD_MS;
+        assert_eq!(n.effective_score_ms(at_5m, HOT_RTT_FRESH_MS).unwrap().0, 500);
+
+        // 12.5 分钟（衰减区间中点）：超出 400ms 衰减一半 -> 约 300ms
+        let at_mid = now + HOT_RTT_EXCESS_FULL_HOLD_MS + (HOT_RTT_FRESH_MS - HOT_RTT_EXCESS_FULL_HOLD_MS) / 2;
+        assert_eq!(n.effective_score_ms(at_mid, HOT_RTT_FRESH_MS).unwrap().0, 300);
+
+        // 超过 5 分钟 EWMA 连续性窗口后收到新样本 120ms，直接重置而非混合 500ms
+        let after_ewma = now + HOT_RTT_EWMA_CONTINUITY_MS + 1;
+        n.record_hot_rtt(120, after_ewma);
+        assert_eq!(n.hot_rtt(after_ewma), Some(120));
     }
 }
