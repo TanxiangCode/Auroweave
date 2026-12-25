@@ -173,17 +173,22 @@ const FRAGMENT_SHADER_SRC = `
 const { shouldReduceMotion } = useReducedMotion();
 const { isWindowVisible } = useWindowVisibility();
 
-const canvasRef = ref<HTMLCanvasElement | null>(null);
+const canvasHostRef = ref<HTMLDivElement | null>(null);
 const coreStageRef = ref<HTMLDivElement | null>(null);
 const stage3dRef = ref<HTMLDivElement | null>(null);
 const webglReady = ref(false);
 
 /** 限制装饰性 WebGL 光环为 30 FPS，避免高刷屏 120/144 FPS 满速刷 GPU/IPC 管道 */
 const TARGET_FRAME_INTERVAL_MS = 1000 / 30;
+/** WebView2 / WKWebView GPU 进程重启或系统休眠唤醒后的 WebGL 自动重建上限 */
+const MAX_RECOVERY_ATTEMPTS = 4;
 
+let activeCanvas: HTMLCanvasElement | null = null;
 let gl: WebGLRenderingContext | null = null;
 let program: WebGLProgram | null = null;
 let vertexBuf: WebGLBuffer | null = null;
+let recoveryTimer: ReturnType<typeof setTimeout> | null = null;
+let recoveryAttempts = 0;
 let uTimeLoc: WebGLUniformLocation | null = null;
 let uIntensityLoc: WebGLUniformLocation | null = null;
 let uLightModeLoc: WebGLUniformLocation | null = null;
@@ -226,23 +231,88 @@ function compileShader(ctx: WebGLRenderingContext, type: number, src: string): W
   return sh;
 }
 
-function initWebGL(): boolean {
-  const canvas = canvasRef.value;
+function clearRecoveryTimer() {
+  if (recoveryTimer) {
+    clearTimeout(recoveryTimer);
+    recoveryTimer = null;
+  }
+}
+
+function disposeWebGL(removeCanvas = false) {
+  if (gl) {
+    try {
+      if (!gl.isContextLost()) {
+        if (vertexBuf) gl.deleteBuffer(vertexBuf);
+        if (program) gl.deleteProgram(program);
+      }
+    } catch {
+      // 忽略已丢失上下文的清理异常
+    }
+  }
+  gl = null;
+  program = null;
+  vertexBuf = null;
+  uTimeLoc = null;
+  uIntensityLoc = null;
+  uLightModeLoc = null;
+  uColorALoc = null;
+  uColorBLoc = null;
+  uColorCLoc = null;
+
+  if (removeCanvas && activeCanvas) {
+    activeCanvas.removeEventListener("webglcontextlost", handleContextLost);
+    activeCanvas.removeEventListener("webglcontextrestored", handleContextRestored);
+    activeCanvas.remove();
+    activeCanvas = null;
+  }
+}
+
+function createFreshCanvas(): HTMLCanvasElement | null {
+  const host = canvasHostRef.value;
+  if (!host) return null;
+  disposeWebGL(true);
+  const canvas = document.createElement("canvas");
+  canvas.style.width = "100%";
+  canvas.style.height = "100%";
+  canvas.style.display = "block";
+  canvas.style.pointerEvents = "none";
+  canvas.setAttribute("aria-hidden", "true");
+  canvas.addEventListener("webglcontextlost", handleContextLost, false);
+  canvas.addEventListener("webglcontextrestored", handleContextRestored, false);
+  host.appendChild(canvas);
+  activeCanvas = canvas;
+  return canvas;
+}
+
+function initWebGL(recreateCanvas = false): boolean {
+  const canvas = recreateCanvas || !activeCanvas ? createFreshCanvas() : activeCanvas;
   if (!canvas) return false;
   const ctx = canvas.getContext("webgl", {
     alpha: true,
-    antialias: true,
+    // 全屏解析式片段着色器无多边形锯齿，关闭 MSAA 可降低 Windows ANGLE/D3D11 显存与上下文丢失概率
+    antialias: false,
     premultipliedAlpha: false,
     powerPreference: "low-power",
   });
-  if (!ctx) return false;
+  if (!ctx || ctx.isContextLost()) {
+    webglReady.value = false;
+    return false;
+  }
 
   const vs = compileShader(ctx, ctx.VERTEX_SHADER, VERTEX_SHADER_SRC);
   const fs = compileShader(ctx, ctx.FRAGMENT_SHADER, FRAGMENT_SHADER_SRC);
-  if (!vs || !fs) return false;
+  if (!vs || !fs) {
+    webglReady.value = false;
+    return false;
+  }
 
   const prog = ctx.createProgram();
-  if (!prog) return false;
+  if (!prog) {
+    ctx.deleteShader(vs);
+    ctx.deleteShader(fs);
+    webglReady.value = false;
+    return false;
+  }
   ctx.attachShader(prog, vs);
   ctx.attachShader(prog, fs);
   ctx.linkProgram(prog);
@@ -250,12 +320,14 @@ function initWebGL(): boolean {
   ctx.deleteShader(fs);
   if (!ctx.getProgramParameter(prog, ctx.LINK_STATUS)) {
     ctx.deleteProgram(prog);
+    webglReady.value = false;
     return false;
   }
 
   const buf = ctx.createBuffer();
   if (!buf) {
     ctx.deleteProgram(prog);
+    webglReady.value = false;
     return false;
   }
   ctx.bindBuffer(ctx.ARRAY_BUFFER, buf);
@@ -286,8 +358,62 @@ function initWebGL(): boolean {
   ctx.viewport(0, 0, canvas.width, canvas.height);
   ctx.clearColor(0, 0, 0, 0);
 
+  // 先绘制首帧再显示画布，避免切回时闪白；若首帧即丢失则保持隐藏走降级光环
+  drawWebGLFrame();
+  if (!gl || gl.isContextLost()) {
+    webglReady.value = false;
+    return false;
+  }
   webglReady.value = true;
   return true;
+}
+
+function handleContextLost(e?: Event) {
+  e?.preventDefault();
+  stopLoop();
+  // 立即隐藏并移除已崩溃的 WebGL 画布，避免 WKWebView 显示白色哭脸占位框
+  webglReady.value = false;
+  disposeWebGL(true);
+  scheduleRecovery();
+}
+
+function handleContextRestored() {
+  clearRecoveryTimer();
+  if (initWebGL(false)) {
+    recoveryAttempts = 0;
+    startLoop();
+  }
+}
+
+function scheduleRecovery() {
+  clearRecoveryTimer();
+  if (recoveryAttempts >= MAX_RECOVERY_ATTEMPTS) return;
+  if (!isComponentActive || !isWindowVisible.value || document.hidden) return;
+  recoveryAttempts += 1;
+  const delayMs = 350 * recoveryAttempts;
+  recoveryTimer = setTimeout(() => {
+    recoveryTimer = null;
+    if (!isComponentActive || !isWindowVisible.value || document.hidden) return;
+    if (initWebGL(true)) {
+      recoveryAttempts = 0;
+      startLoop();
+    } else {
+      scheduleRecovery();
+    }
+  }, delayMs);
+}
+
+function ensureWebGLHealthy() {
+  if (!isComponentActive || !isWindowVisible.value || document.hidden) return;
+  if (!webglReady.value || !gl || gl.isContextLost()) {
+    clearRecoveryTimer();
+    recoveryAttempts = 0;
+    if (initWebGL(true)) {
+      startLoop();
+    } else {
+      scheduleRecovery();
+    }
+  }
 }
 
 function lerpVec3(cur: [number, number, number], target: [number, number, number], t: number) {
@@ -298,6 +424,10 @@ function lerpVec3(cur: [number, number, number], target: [number, number, number
 
 function drawWebGLFrame() {
   if (!gl || !program) return;
+  if (gl.isContextLost()) {
+    handleContextLost();
+    return;
+  }
   gl.clear(gl.COLOR_BUFFER_BIT);
   gl.useProgram(program);
   gl.uniform1f(uTimeLoc, shaderTime);
@@ -432,9 +562,17 @@ function handlePointerLeave() {
 }
 
 watch([isWindowVisible, shouldReduceMotion], ([visible, reduced]) => {
-  if (!visible || reduced) {
+  if (!visible) {
     stopLoop();
-    if (visible && reduced && isComponentActive) {
+    clearRecoveryTimer();
+    return;
+  }
+  if (isComponentActive) {
+    ensureWebGLHealthy();
+  }
+  if (reduced) {
+    stopLoop();
+    if (isComponentActive) {
       drawStaticFrame();
     }
   } else if (isComponentActive) {
@@ -466,7 +604,7 @@ onMounted(() => {
     curIntensity = 0.24;
   }
 
-  initWebGL();
+  initWebGL(true);
 
   themeObserver = new MutationObserver(() => {
     isLightTheme = readIsLightTheme();
@@ -481,32 +619,33 @@ onMounted(() => {
 
   window.addEventListener("mousemove", handlePointerMove, { passive: true });
   window.addEventListener("mouseleave", handlePointerLeave);
+  window.addEventListener("focus", ensureWebGLHealthy);
   startLoop();
 });
 
 onActivated(() => {
   isComponentActive = true;
   isLightTheme = readIsLightTheme();
+  ensureWebGLHealthy();
   startLoop();
 });
 
 onDeactivated(() => {
   isComponentActive = false;
   stopLoop();
+  clearRecoveryTimer();
 });
 
 onBeforeUnmount(() => {
   isComponentActive = false;
   stopLoop();
+  clearRecoveryTimer();
   themeObserver?.disconnect();
   themeObserver = null;
   window.removeEventListener("mousemove", handlePointerMove);
   window.removeEventListener("mouseleave", handlePointerLeave);
-  if (gl) {
-    if (vertexBuf) gl.deleteBuffer(vertexBuf);
-    if (program) gl.deleteProgram(program);
-    gl = null;
-  }
+  window.removeEventListener("focus", ensureWebGLHealthy);
+  disposeWebGL(true);
 });
 </script>
 
@@ -528,10 +667,10 @@ onBeforeUnmount(() => {
       :title="proxyActive ? '网络已接管，点击安全释放并休眠' : '核心已待命，点击唤醒并接管流量'"
     >
       <div ref="stage3dRef" class="energy-stage-3d">
-        <!-- WebGL 多维声波光弦画布 -->
-        <canvas ref="canvasRef" class="energy-canvas" aria-hidden="true"></canvas>
+        <!-- WebGL 多维声波光弦画布宿主（上下文丢失时立即隐藏并重建，避免 WKWebView 白色哭脸占位） -->
+        <div ref="canvasHostRef" v-show="webglReady" class="energy-canvas" aria-hidden="true"></div>
 
-        <!-- WebGL 不可用时的纯 CSS 降级光环 -->
+        <!-- WebGL 不可用或重建期间的纯 CSS 降级光环 -->
         <div v-if="!webglReady" class="energy-fallback-ring" aria-hidden="true"></div>
 
         <!-- 悬浮通透中心数据显示区 -->
@@ -659,11 +798,11 @@ onBeforeUnmount(() => {
 
 .energy-fallback-ring {
   position: absolute;
-  inset: 22px;
+  inset: 46px;
   border-radius: 50%;
   border: 2px solid var(--core-accent);
-  box-shadow: 0 0 24px var(--core-glow), inset 0 0 18px var(--core-glow);
-  opacity: 0.75;
+  box-shadow: 0 0 28px var(--core-glow), inset 0 0 20px var(--core-glow);
+  opacity: 0.8;
   pointer-events: none;
 }
 
