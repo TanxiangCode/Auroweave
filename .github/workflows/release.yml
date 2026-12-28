@@ -1,17 +1,11 @@
-# Auroweave 自动发布
+# Auroweave 双平台自动打包与发布（macOS arm64 + Windows x64）
 #
-# 触发：推送 `v*` 形式的 git tag（如 v0.8.0），或手动 dispatch。
-# 产物：macOS arm64 的 .app / .dmg，以及 tauri-plugin-updater 所需的
-#      `latest.json` + 已签名更新包，全部作为 Release 附件上传。
-#
-# 为什么 tag 触发而不是 push main：
-# updater 端点指向 `releases/latest/download/latest.json`，GitHub 的
-# `latest` 指向"最新非预发布版本"，只有打了 tag 的 Release 才会被它选中。
-# 若在 main 上发布，`latest` 不会更新，线上用户永远拿不到新版本。
-#
-# 私钥安全：TAURI_SIGNING_PRIVATE_KEY 存在 GitHub Actions Secret，
-# 绝不入库。公钥在 src-tauri/tauri.conf.json 的 plugins.updater.pubkey，
-# 可公开。**私钥一旦泄露必须立即重签所有历史版本**，否则会有人伪造更新包。
+# 触发：推送 `v*` 形式的 git tag（如 v0.11.0），或手动 workflow_dispatch。
+# 产物：
+#   - macOS arm64：Auroweave.app.tar.gz + .dmg（统一采用 ad-hoc 签名，不使用个人 Apple 证书/信息）
+#   - Windows x64：Auroweave_<ver>_x64-setup.exe
+#   - 若配置了 TAURI_SIGNING_PRIVATE_KEY，额外产出 .sig 与统一更新清单 latest.json
+#     （同时包含 darwin-aarch64 与 windows-x86_64）
 
 name: Release
 
@@ -22,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "手动发布时的版本号（如 v0.8.0），留空则从 package.json 读取"
+        description: "手动发布时的版本号（如 v0.11.0），留空则从 package.json 读取"
         required: false
         type: string
 
@@ -30,14 +24,13 @@ permissions:
   contents: write
 
 concurrency:
-  # 同一分支只允许一个发布进行中，避免并发推送 tag 造成 Release 竞态
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   verify:
-    name: 版本号一致性校验
-    runs-on: macos-14
+    name: 版本号与变更日志校验
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -48,25 +41,19 @@ jobs:
 
       - run: npm ci
 
-      - name: 校验 8 处版本号与 CHANGELOG 一致
-        # 打包出错最常见的原因是版本号漂移（manifest 与 tag 不匹配导致
-        # updater 永远认为"已是最新"），这里提前失败并给出可读原因
+      - name: 校验真源与派生版本号一致
         run: npm run version:check
 
       - name: 校验 tag 版本与 package.json 一致
-        # tag 触发时 tag 应与 package.json 版本一致；手动 dispatch 时
-        # GITHUB_REF_NAME 是分支名，不适用此校验，直接跳过。
         run: |
           set -euo pipefail
           PKG=$(node -p "require('./package.json').version")
-          # workflow_dispatch 时 GITHUB_REF_NAME 可能未定义，
-          # `set -u` 下直接引用会 unbound variable 退出，故加 :- 兜底
           REF="${GITHUB_REF_NAME:-}"
           case "$REF" in
             v[0-9]*)
               if [ "${REF#v}" != "$PKG" ]; then
                 echo "::error::tag 版本 (${REF#v}) 与 package.json ($PKG) 不一致"
-                echo "先执行 npm run version:set -- ${REF#v} 再打 tag"
+                echo "先执行 npm run version:set -- ${REF#v} 并同步 lockfile 后再打 tag"
                 exit 1
               fi
               echo "✅ tag 版本一致：$REF"
@@ -76,7 +63,7 @@ jobs:
               ;;
           esac
 
-  build:
+  build-macos:
     name: 构建 macOS arm64
     needs: verify
     runs-on: macos-14
@@ -88,20 +75,17 @@ jobs:
           node-version: 22
           cache: npm
 
-      # Rust 工具链：1.94 为当前 stable，满足 tauri 2.12 的 MSRV 1.90
       - name: 安装 Rust
         uses: dtolnay/rust-toolchain@stable
 
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: . -> target
-          key: release
+          key: release-macos
 
       - run: npm ci
 
       - name: 下载 sing-box 内核
-        # sidecar-bin/ 在 .gitignore 中（仅 .gitkeep 入库），
-        # 必须由 CI 自行拉取，否则打出来的包没有代理内核
         run: npm run download:sing-box
 
       - name: 校验内核已就位
@@ -111,94 +95,140 @@ jobs:
           test -x "src-tauri/sidecar-bin/macos-arm64/sing-box" \
             || (echo "::error::内核不可执行，检查 download:sing-box"; exit 1)
 
-      - name: 校验版本号一致
-        run: npm run version:check
-
       - name: 单元测试
         run: npm run test:unit
 
       - name: Rust 测试
-        # 双平面、端口世代、分级挂起、解锁这些判据全在 Rust 侧，而发布流程此前
-        # 只跑 vitest——311 条用例完全不在闸门里，全靠开发者自觉。反例已经兑现过：
-        # src-tauri/tests/probe_plane_live.rs 整文件编译不过而无人察觉。
-        # 跑完整 workspace（不是只 --lib）：这样 src-tauri/tests/ 里的实机用例
-        # 至少被编译，腐坏当场暴露；它们带 #[ignore]，CI 上不会被执行。
         run: npm run test:rust
         timeout-minutes: 25
 
-      - name: 构建并签名
+      - name: 构建 macOS 产物（ad-hoc 签名，不使用个人 Apple 证书/信息）
         env:
-          # 从 Secret 读取私钥；此处不 echo，避免泄露到日志
+          # 严禁使用个人 Apple 开发者证书、Apple ID 或个人身份信息；强制 ad-hoc 签名 ("-")
+          APPLE_SIGNING_IDENTITY: "-"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        # 只打 app：updater 所需的 .app.tar.gz + .sig 由 app 打包阶段产出
-        # （已本地实测确认，`--bundles app` 会打印 "Finished 1 updater signature"）。
-        # dmg 走下面的独立步骤，因为它在 GitHub macOS runner 上会因
-        # hdiutil 偶发失败而阻塞整个发布——而 dmg 对自更新毫无作用。
         run: npx tauri build --bundles app
 
-      - name: 校验更新产物与签名
+      - name: 校验 macOS 产物
         run: |
           set -euo pipefail
           BUNDLE=target/release/bundle
-          echo "--- 产物 ---"
           find "$BUNDLE" -maxdepth 2 \( -name "*.app" -o -name "*.dmg" \
             -o -name "*.tar.gz" -o -name "*.sig" \) | sort
           test -d "$BUNDLE/macos/Auroweave.app" || (echo "::error::缺少 .app"; exit 1)
-          test -f "$BUNDLE/macos/Auroweave.app.tar.gz" || (echo "::error::缺少更新包"; exit 1)
-          test -f "$BUNDLE/macos/Auroweave.app.tar.gz.sig" || (echo "::error::缺少更新签名"; exit 1)
-          # 签名必须由 tauri 密钥生成，且 trusted comment 需带版本号——
-          # 否则 updater 端会因签名不匹配拒绝安装。
-          # 注意：.sig 是**单行无换行**的 base64，不能用 head -2 截行，
-          # 必须整份 base64 -d 后再解码。
-          base64 -d < "$BUNDLE/macos/Auroweave.app.tar.gz.sig" | grep -q "version:" \
-            || (echo "::error::签名格式异常或缺少版本号"; exit 1)
-          echo "--- 签名信息 ---"
-          base64 -d < "$BUNDLE/macos/Auroweave.app.tar.gz.sig" | grep -a "trusted comment"
+          if [ -f "$BUNDLE/macos/Auroweave.app.tar.gz.sig" ]; then
+            base64 -d < "$BUNDLE/macos/Auroweave.app.tar.gz.sig" | grep -q "version:" \
+              || (echo "::error::签名格式异常或缺少版本号"; exit 1)
+          else
+            echo "::warning::未配置 TAURI_SIGNING_PRIVATE_KEY，跳过 updater 签名校验"
+          fi
 
-      # DMG 必须排在上面的校验之后：`tauri bundle` 打完 dmg 会顺手删掉
-      # bundle/macos/Auroweave.app（只留 .app.tar.gz 与 .sig），若放在
-      # 校验之前，上面的 `test -d ... .app` 必然失败。
-      - name: 打包 DMG（可选，失败不阻塞发布）
+      - name: 打包 DMG（ad-hoc 签名，可选失败不阻塞发布）
         continue-on-error: true
-        # `tauri bundle` 复用上一步已编译好的二进制，不会重新编译 Rust。
+        env:
+          APPLE_SIGNING_IDENTITY: "-"
         run: |
           npx tauri bundle --bundles dmg || {
-            echo "::warning::DMG 打包失败（GitHub runner 上 hdiutil 偶发问题），继续发布；dmg 不影响自更新"
+            echo "::warning::DMG 打包失败（GitHub runner 上 hdiutil 偶发问题），继续发布"
           }
 
-      # 先把产物收拢到一个扁平目录再上传。
-      # upload-artifact 对多文件 path 会保留其相对目录层级
-      # （解包后变成 artifacts/target/release/...），导致下游按
-      # artifacts/Auroweave.app.tar.gz 取文件必然 not found。
-      - name: 收集产物到扁平目录
+      - name: 收集 macOS 产物到扁平目录
         run: |
           set -euo pipefail
-          STAGE=artifacts
+          STAGE=artifacts-macos
           rm -rf "$STAGE" && mkdir -p "$STAGE"
-          cp target/release/bundle/macos/Auroweave.app.tar.gz "$STAGE/"
-          cp target/release/bundle/macos/Auroweave.app.tar.gz.sig "$STAGE/"
-          # dmg 用通配避免没有匹配时 cp 报错（macOS-only 构建时本就没有）
           shopt -s nullglob
-          for f in target/release/bundle/dmg/*.dmg; do cp "$f" "$STAGE/"; done
-          echo "--- 收集结果 ---"
+          for f in target/release/bundle/macos/*.tar.gz target/release/bundle/macos/*.sig target/release/bundle/dmg/*.dmg; do
+            cp "$f" "$STAGE/"
+          done
+          # 若未生成 .tar.gz（如未配 updater 私钥且 dmg 失败），回退手动压缩 .app 保证有可分发产物
+          if [ -z "$(ls -A "$STAGE")" ] && [ -d target/release/bundle/macos/Auroweave.app ]; then
+            tar -czf "$STAGE/Auroweave-macos-arm64.app.tar.gz" -C target/release/bundle/macos Auroweave.app
+          fi
           ls -la "$STAGE"
 
       - uses: actions/upload-artifact@v4
         with:
           name: auroweave-macos-arm64
-          path: artifacts
+          path: artifacts-macos
+          retention-days: 7
+          if-no-files-found: error
+
+  build-windows:
+    name: 构建 Windows x64
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          key: release-windows
+
+      - run: npm ci
+
+      - name: 下载 sing-box 内核 (windows-x64)
+        run: npm run download:sing-box
+
+      - name: 校验 Windows 内核已就位
+        shell: pwsh
+        run: |
+          $bin = "src-tauri/sidecar-bin/windows-x64/sing-box.exe"
+          if (-not (Test-Path $bin)) {
+            Write-Error "缺少 Windows sing-box 内核：$bin"
+            exit 1
+          }
+          Get-Item $bin | Format-List Name, Length
+
+      - name: 构建 Windows 安装包 (NSIS)
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npx tauri build --bundles nsis
+
+      - name: 收集 Windows 产物到扁平目录
+        shell: pwsh
+        run: |
+          $stage = "artifacts-windows"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          $nsisDir = "target/release/bundle/nsis"
+          $exes = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe"
+          $sigs = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe.sig"
+          if ($exes.Count -eq 0) {
+            Write-Error "缺少 NSIS 安装包"
+            exit 1
+          }
+          Copy-Item $exes[0].FullName -Destination $stage
+          if ($sigs.Count -gt 0) {
+            Copy-Item $sigs[0].FullName -Destination $stage
+          } else {
+            Write-Warning "未生成 .sig（可能未配置 TAURI_SIGNING_PRIVATE_KEY），继续发布安装包"
+          }
+          Get-ChildItem $stage
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: auroweave-windows-x64
+          path: artifacts-windows
           retention-days: 7
           if-no-files-found: error
 
   release:
-    name: 创建 Release
-    needs: build
+    name: 创建双平台 Release
+    needs: [build-macos, build-windows]
     runs-on: ubuntu-24.04
     steps:
-      # 必须 checkout：latest.json 需要读 package.json 里的版本号。
-      # 本 job 跑在 ubuntu 上（产物来自 macOS runner 的 artifact），
-      # 只有拉下代码才能取到版本号。
       - uses: actions/checkout@v4
 
       - uses: actions/download-artifact@v4
@@ -206,44 +236,72 @@ jobs:
           name: auroweave-macos-arm64
           path: artifacts
 
-      # latest.json 必须以 `latest.json` 上传：plugins.updater.endpoints
-      # 指向 releases/latest/download/latest.json，文件名不能改
-      - name: 生成 latest.json
+      - uses: actions/download-artifact@v4
+        with:
+          name: auroweave-windows-x64
+          path: artifacts
+
+      - name: 生成双平台 latest.json 与 Release Notes
         run: |
           set -euo pipefail
-          # 用 grep/sed 而非 `node -p`：ubuntu runner 未装 node，
-          # 也不值得为读一个字段去 setup-node
-          VERSION=$(sed -nE 's/^[[:space:]]*"version":[[:space:]]*"([^"]+)".*/\1/p' \
-            package.json | head -1)
-          [ -n "$VERSION" ] || { echo "::error::无法从 package.json 解析版本号"; exit 1; }
-          SIGNATURE=$(cat artifacts/Auroweave.app.tar.gz.sig)
-          REPO="${GITHUB_REPOSITORY}"
-          cat > latest.json <<EOF
-          {
-            "version": "v${VERSION}",
-            "notes": "Auroweave v${VERSION}",
-            "pub_date": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
-            "platforms": {
-              "darwin-aarch64": {
-                "signature": "${SIGNATURE}",
-                "url": "https://github.com/${REPO}/releases/download/v${VERSION}/Auroweave.app.tar.gz"
-              }
-            }
-          }
-          EOF
-          cat latest.json
+          python3 - << 'PY'
+          import datetime, glob, json, os, pathlib, re
 
-      - name: 创建 Release 并上传附件
+          pkg = json.loads(pathlib.Path("package.json").read_text(encoding="utf-8"))
+          version = pkg["version"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          base_url = f"https://github.com/{repo}/releases/download/v{version}"
+
+          platforms = {}
+
+          mac_pkg = pathlib.Path("artifacts/Auroweave.app.tar.gz")
+          mac_sig = pathlib.Path("artifacts/Auroweave.app.tar.gz.sig")
+          if mac_pkg.is_file() and mac_sig.is_file():
+              platforms["darwin-aarch64"] = {
+                  "signature": mac_sig.read_text(encoding="utf-8").strip(),
+                  "url": f"{base_url}/{mac_pkg.name}",
+              }
+
+          win_sigs = sorted(glob.glob("artifacts/*-setup.exe.sig"))
+          if win_sigs:
+              sig_path = pathlib.Path(win_sigs[0])
+              exe_name = sig_path.name[:-4]
+              if (pathlib.Path("artifacts") / exe_name).is_file():
+                  platforms["windows-x86_64"] = {
+                      "signature": sig_path.read_text(encoding="utf-8").strip(),
+                      "url": f"{base_url}/{exe_name}",
+                  }
+
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(
+              rf"^## \[{re.escape(version)}\][^\n]*\n([\s\S]*?)(?=^## \[|\Z)",
+              changelog,
+              re.M,
+          )
+          notes = m.group(1).strip() if m else f"Auroweave v{version}"
+          pathlib.Path("release-notes.md").write_text(notes + "\n", encoding="utf-8")
+
+          if platforms:
+              latest = {
+                  "version": f"v{version}",
+                  "notes": f"Auroweave v{version}",
+                  "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "platforms": platforms,
+              }
+              pathlib.Path("latest.json").write_text(
+                  json.dumps(latest, ensure_ascii=False, indent=2) + "\n",
+                  encoding="utf-8",
+              )
+              print(json.dumps(latest, ensure_ascii=False, indent=2))
+          else:
+              print("::warning::无已签名 updater 产物，本次不生成 latest.json")
+          PY
+
+      - name: 创建 Release 并上传全部附件
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          # TAG 推导必须分清两种触发来源：
-          #   - tag 触发：GITHUB_REF_NAME 就是 v0.8.0，直接用
-          #   - 手动 dispatch：GITHUB_REF_NAME 是**分支名**（如 main），
-          #     拿它当 tag 会建出名为 "main" 的 Release，而 latest.json
-          #     里的 URL 指向 releases/download/v0.8.0/ → 用户端 404。
-          #     故手动触发时一律以 package.json 版本号为准。
           PKG=$(sed -nE 's/^[[:space:]]*"version":[[:space:]]*"([^"]+)".*/\1/p' \
             package.json | head -1)
           [ -n "$PKG" ] || { echo "::error::无法解析 package.json 版本号"; exit 1; }
@@ -251,42 +309,40 @@ jobs:
           TAG="${GITHUB_REF_NAME:-}"
           case "$TAG" in
             v[0-9]*)
-              # tag 触发：校验 tag 与 package.json 一致，避免版本漂移
               if [ "${TAG#v}" != "$PKG" ]; then
                 echo "::error::tag 版本 (${TAG#v}) 与 package.json ($PKG) 不一致"
-                echo "先执行 npm run version:set -- ${TAG#v} 再打 tag"
                 exit 1
               fi
               ;;
             *)
-              # 非 v* 开头 → 手动 dispatch 打在分支上，用包版本号当 tag
               TAG="v${PKG}"
               ;;
           esac
           VERSION="${TAG#v}"
-          echo "发布 tag：$TAG（GITHUB_REF_NAME=${GITHUB_REF_NAME:-<未定义>}，PKG=$PKG）"
+          echo "发布 tag：$TAG"
 
-          # tag 已存在时（重跑 workflow）先删掉旧 Release，否则 gh 会报冲突
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG 已存在，删除后重建"
             gh release delete "$TAG" --yes --cleanup-tag
           fi
-          # dmg 可能不存在（当前仅 macOS 构建），用数组收集避免把
-          # 字面量 "artifacts/*.dmg" 传给 gh 导致 no such file 报错
-          ASSETS=(artifacts/Auroweave.app.tar.gz artifacts/Auroweave.app.tar.gz.sig latest.json)
+
+          ASSETS=()
+          [ -f latest.json ] && ASSETS+=(latest.json)
           shopt -s nullglob
-          for f in artifacts/*.dmg; do ASSETS+=("$f"); done
+          for f in artifacts/*; do
+            [ -f "$f" ] && ASSETS+=("$f")
+          done
           echo "--- 待上传附件 ---"
           printf '%s\n' "${ASSETS[@]}"
+
           gh release create "$TAG" \
             --title "Auroweave v${VERSION}" \
-            --generate-notes \
+            --notes-file release-notes.md \
             "${ASSETS[@]}"
-          echo "✅ Release 已发布：$TAG"
+          echo "✅ 双平台 Release 已发布：$TAG"
 
-      - name: 验证 updater 端点可访问
-        # 自更新能否生效全看这个 URL 能否取到 latest.json。
-        # GitHub 的 releases/latest 会跳过预发布，故这里确认非预发布可见
+      - name: 验证 updater 端点可访问（已签名发布时执行）
+        if: hashFiles('latest.json') != ''
         run: |
           set -euo pipefail
           sleep 5
