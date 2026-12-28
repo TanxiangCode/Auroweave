@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="design/auroweave-icon.svg" width="84" height="84" alt="Auroweave" />
+
 # ✦ Auroweave
 
 **下一代极简跨平台代理客户端**
@@ -11,281 +13,160 @@
 
 *专为开发者与网络极客打造 — 极简至上 · 绝对透明 · 本地安全*
 
+[下载与安装](#下载与安装) ·
+[功能特性](#功能特性) ·
+[预置规则集](#预置规则集) ·
+[从源码构建](#从源码构建) ·
+[更新日志](CHANGELOG.md) ·
+[开源协议](LICENSE)
+
 </div>
-
----
-
-## 目录
-
-- [项目简介](#项目简介)
-- [核心理念](#核心理念)
-- [功能特性](#功能特性)
-- [技术栈](#技术栈)
-- [快速开始](#快速开始)
-- [项目结构](#项目结构)
-- [开发规范](#开发规范)
-- [路线图](#路线图)
-- [贡献指南](#贡献指南)
-- [致谢](#致谢)
 
 ---
 
 ## 项目简介
 
-Auroweave 是一款基于 **Tauri 2.0 + Vue 3 + Sing-box** 的现代化代理客户端，专注于 Windows / macOS 双平台（未来预留移动端接入）。
+**Auroweave** 是一款基于 **Tauri 2 + Vue 3.6 + sing-box** 原生打造的跨平台代理客户端，面向 **macOS (Apple Silicon)** 与 **Windows (x64)**。
 
-它拒绝做旧时代 Clash 的「皮肤壳子」，而是从 Sing-box 底层特性出发进行原生设计，通过**全息可视化**、**智能分流**和**零上传隐私保护**，重新定义代理客户端的使用体验。
+项目围绕 sing-box 1.14+ 原生能力重新设计，将智能健康监测、自动更新规则集、语义化连接审计、3D 实时速率视觉与本地零上传订阅处理融为一体，让代理状态透明可控、长期稳定免维护。
 
-> **关于名称**：仓库名与应用名统一为 **Auroweave**。
-> 但下列标识符**不可改动**——它们与老用户的本地数据绑定，改名会导致升级后
-> 读不到原配置、订阅与 SQLite 流量库：
-> 数据目录、bundle identifier（`com.auroweave.app`）、Windows 服务名
-> （`AuroweaveCoreService`）、命名管道与计划任务名。
+---
+
+## 下载与安装
+
+前往仓库右侧 **Releases** 页面下载对应平台的最新安装包：
+
+| 平台 | 安装包 | 说明 |
+| --- | --- | --- |
+| **macOS (Apple Silicon)** | `Auroweave_*.dmg` / `Auroweave.app.tar.gz` | 拖入「应用程序」即可；安装包已内置最新预置 `.srs` 规则集 |
+| **Windows (x64)** | `Auroweave_*_x64-setup.exe` | NSIS 安装向导，支持常规运行及可选 Windows 服务模式（TUN 提权） |
+
+> **macOS 首次打开提示**：CI 构建统一采用开源 ad-hoc 签名（不含个人 Apple 开发者证书与公证）。首次启动若系统提示「已损坏」或「无法验证开发者」，在终端执行一次以下命令解除隔离属性即可：
+> ```bash
+> xattr -cr /Applications/Auroweave.app
+> ```
+
+安装完成后，可在 **设置 → 高级与内置 → 应用版本与自动更新** 中直接检查并一键升级应用本体与 sing-box 内核。
 
 ---
 
 ## 核心理念
 
-| 理念 | 描述 |
-|---|---|
-| **极简至上** | 主界面常驻后台，高频操作通过全局快捷搜索框完成 |
-| **绝对透明** | 分流规则、DNS 解析、链路拓扑完全可视化，打破网络黑盒 |
-| **本地安全** | 订阅解构与规则合并 100% 在前端本地完成，杜绝凭证上传 |
-
-**三大视觉原则：**
-- **空间感知（Spatial Awareness）**：功能模块视为视窗内的实体卡片，通过原地形变转场减少割裂感
-- **能量映射（Energy Mapping）**：网络数据可视化为流体速度与光效，而非冰冷数字
-- **渐进式呈现（Progressive Disclosure）**：界面默认极简，高阶功能隐匿于次级交互中
+| 理念 | 说明 |
+| --- | --- |
+| **极简至上** | 轻量常驻系统托盘，高频操作通过全局快捷面板一键直达 |
+| **绝对透明** | 分流命中、DNS 解析、出站链路与连接审计全流程语义化呈现，打破黑盒 |
+| **本地安全** | 订阅解析、规则合并与 SQLite 流量统计 100% 本地完成，绝不上传节点凭证 |
 
 ---
 
 ## 功能特性
 
-- **中央能量核**：实时网速驱动的流体光环动画，连接状态一目了然；圆环即代理接管总开关
-- **三种代理模式**：系统代理 / TUN 全接管 / 混合，自由切换且互锁联动
-- **探测面（Probe Plane）**：节点延迟的唯一真相源——样本累积 + 经验分位数，
-  超时阈值按节点 RTT 自适应推导，不对特定机场过拟合
-- **智能测速与负载均衡**：延迟、下载、上传三档独立测速，支持批量并发调度
-- **应用级防火墙分流（App-Matrix）**：为每个指定应用精确分配独立出站节点
-- **语义化安全看板（Audit）**：冰冷的规则与连接自动翻译为自然语言时间流
-- **本地离线订阅转换**：支持 Clash / V2ray / Sing-box / Mihomo 格式，全程无凭证上传
-- **系统代理正确性**：写入前校验内核存活、字段态判定、关闭时还原用户原配置——
-  不再出现「显示已开启但整机断网」或「原配置永不还原」
-- **内核与应用自更新**：GUI 内一键升级 sing-box 内核与本应用本体，带签名校验
-- **原生持久化**：应用级真实流量统计（SQLite），跨端交互采用 AES-GCM 动态加密
-- **全平台支持**：Windows / macOS 双端原生守护进程与无边框体验
+- **3D 能量核心看板**：实时网速驱动的 3D 声波光弦动效与上下行悬浮速率面板，点击圆环即可一键启停全局代理
+- **三种代理模式**：系统代理 / TUN 全接管 / 混合模式自由切换，开启前自动校验内核状态，关闭时完整还原原系统代理配置
+- **预置规则集（SRS）**：开箱内置 50 组常用分流规则集，支持自定义订阅外部 `.srs` 规则集并按日自动更新
+- **语义化安全审计 & 一键收录**：将连接日志自动翻译为可读时间流，支持在连接卡片上点击 **「+ 收录」** 一键提取精准域名或主域名后缀加入自定义规则组
+- **健康监测与智能故障转移**：持续监控当前节点可用性，按延迟自适应超时、防止异常频繁切换，并在测速期间及时切走失效节点
+- **多维度测速与解锁检测**：延迟、下载、上传三档并发测速，内置 Gemini、ChatGPT、Claude、Netflix、Disney+、YouTube Premium、Copilot 等主流服务真实解锁探测
+- **应用级分流（App-Matrix）**：按进程精确绑定独立出站节点，本地 SQLite 持续记录应用级真实流量统计
+- **本地多格式订阅转换**：原生兼容 Clash / Mihomo / V2Ray / sing-box 订阅，支持多订阅聚合、过滤与定时静默刷新
+
+---
+
+## 预置规则集
+
+Auroweave 内置 50 组常用分流规则集（涵盖 AI、开发与云、流媒体、社交通讯、游戏与办公），随安装包内置离线可用，联网后每 24 小时自动同步最新规则，无需等待客户端发版：
+
+- **规则维护**：规则定义位于 `rulesets/src/*.json`（标准 sing-box `version: 2` 格式），欢迎通过 PR 补充或修正域名
+- **自动编译分发**：合并变更至 `main` 或每日定时由 GitHub Actions 自动编译为二进制 `.srs` 发布至 `rulesets` 分支并刷新缓存
 
 ---
 
 ## 技术栈
 
-| 层 | 技术 |
-|---|---|
-| **前端框架** | Vue 3 (Composition API, `<script setup>`) + TypeScript + Vite 6 |
-| **样式** | Tailwind CSS 3 + 自定义 Design Tokens (CSS 变量双主题) |
-| **状态管理** | Pinia |
-| **路由** | Vue Router 4 |
-| **动效** | CSS Transition / `conic-gradient` + rAF / View Transitions API |
-| **桌面壳** | Tauri 2.0 (Rust) |
-| **代理核心** | Sing-box 1.14.4 (sidecar 模式) |
-| **进程审计** | Rust `sysinfo` |
-| **日志** | Rust `tracing` |
-| **测试** | Vitest（前端单元）+ `cargo test`（Rust 单元 / 集成） |
+| 层次 | 技术选型 |
+| --- | --- |
+| **前端** | Vue 3.6 (Composition API / Vapor) + TypeScript + Vite 6 + Pinia + Vue Router 4 |
+| **视觉与样式** | WebGL 3D 动效 + Tailwind CSS 3 + Design Tokens（深浅双主题 CSS 变量） |
+| **桌面框架** | Tauri 2 (Rust Workspace) |
+| **代理内核** | sing-box 1.14.4（sidecar 模式 + 内置远程/本地 `.srs` 规则集） |
+| **系统与数据** | Rust `sysinfo` 进程审计、`tracing` 日志、SQLite 本地流量库、AES-GCM 令牌加密 |
+| **自动化与测试** | Vitest + `cargo test` + GitHub Actions（双平台打包发布 + SRS 自动编译） |
 
 ---
 
-## 快速开始
+## 从源码构建
 
 ### 环境要求
 
-- Node.js 20+
-- Rust 1.77+（通过 [rustup](https://rustup.rs) 安装）
-- Windows：Visual Studio C++ 构建工具
-- macOS：Xcode Command Line Tools
+- **Node.js** 22+
+- **Rust** 1.90+（stable，通过 [rustup](https://rustup.rs) 安装）
+- **Python** 3.10+（仅编译预置 `.srs` 规则集时需要，无第三方依赖）
+- **Windows**：Visual Studio C++ 构建工具（MSVC + Windows SDK）
+- **macOS**：Xcode Command Line Tools
 
-### 开发运行
+### 本地开发
 
 ```bash
-# 克隆仓库
+# 1. 克隆仓库并安装前端依赖
 git clone https://github.com/TanxiangCode/Auroweave.git
 cd Auroweave
-
-# 安装前端依赖
 npm install
 
-# 下载 sing-box 内核（sidecar，仓库内 .gitignore，构建必需）
+# 2. 下载 sing-box 内核（sidecar-bin/ 不入库，运行前必执行）
 npm run download:sing-box
 
-# 启动开发服务器（同时启动 Tauri 窗口）
+# 3. 启动桌面开发环境（或仅运行 npm run dev 调试纯前端）
 npm run tauri dev
 ```
 
-> ⚠️ 忘记执行 `npm run download:sing-box` 是最常见的「装完就跑不起来」原因：
-> `sidecar-bin/` 不入库，缺失时内核无法启动。
-
-### 仅运行前端（无 Tauri）
+### 本地打包与一键安装
 
 ```bash
-npm run dev
-# 访问 http://localhost:1420
+npm run build:installer                  # 仅打包（产物位于仓库根 target/release/bundle/）
+npm run build:install                    # 自动识别当前平台并完成打包与安装
+npm run build:install -- --skip-build    # 跳过编译，直接安装上一次构建产物
+npm run build:install -- --keep-release  # 安装后保留 target/release 缓存
 ```
 
-### 构建生产包
-
-```bash
-npm run build:installer   # 等价于 tauri build
-```
-
-产物位于 `target/release/bundle/`（本仓是 Cargo **workspace**，target 在仓库根，
-不在 `src-tauri/` 下）。
-
-> **Windows 服务模式（可选）**：需要开机自启与 TUN 提权时，
-> `npm run build:svc` 会编译守护进程 `AuroDaemon.exe` 并拷入
-> `src-tauri/resources/`；`npm run uninstall:svc` 卸载。
-
-### 构建并安装到当前系统
-
-```bash
-npm run build:install                  # 打包 + 安装（自动识别 Windows / macOS / Linux）
-npm run build:install -- --skip-build  # 跳过打包，只重新安装上一次产物
-npm run build:install -- --keep-release  # 安装后保留 release 构建缓存（默认 --clean 清理）
-```
-
-安装行为按平台自动分流：
-
-| 平台 | 产物 | 安装方式 |
-| --- | --- | --- |
-| Windows | NSIS `*.exe` | `/S` 静默安装（自动弹 UAC 提权）；无 NSIS 时用 MSI `msiexec /qn` |
-| macOS | `Auroweave.app` | 关闭运行中实例 → 覆盖 `/Applications/Auroweave.app` → 自动 `xattr -dr com.apple.quarantine` |
-| Linux | `.deb` / `.rpm` / `.AppImage` | `apt-get install` / `dpkg` / `rpm`；无包管理器产物时 AppImage 落到 `~/.local/bin/auroweave` |
-
-> **macOS 注意**：当前版本未经 Apple 公证，`npm run build:install` 已自动清除隔离属性；
-> 若用 `npm run tauri build` 产物手动安装，首次运行需执行：
-> ```bash
-> xattr -cr /Applications/Auroweave.app
-> ```
-
-安装成功后会清理 `target/release` 构建缓存（当前约 2.5G，随依赖增长）以释放空间，
-代价是下次 release 构建全量重编。清理为显式 opt-in：需 `--clean`，npm script 默认
-携带；需要保留产物（如接着发布 dmg）时加 `--keep-release`（别名 `--no-clean`）。
-
-> 若 `tauri build` 仅在打包链后段失败（如 dmg 的 hdiutil 卡死），只要本次构建的
-> 可安装产物已生成，脚本会告警后继续安装，不会白白跳过安装步骤。
-
-### 软件自更新
-
-设置 →「高级与内置」→ 「应用版本与自动更新」可检查并一键安装新版本，
-下载进度实时显示，安装完成后需手动确认重启（重启会中断代理连接与 TUN 网卡）。
-
-> ⚠️ **自更新依赖 GitHub Release**：需为每个版本发布
-> `latest.json` + 已签名的更新产物，否则应用内检查会一直报"已是最新"。
-
-发版时必须带签名密钥构建。私钥位于 `~/.tauri/auroweave.key`（`tauri signer generate -w`
-生成，无密码，对应公钥已固定在 `tauri.conf.json` 的 `plugins.updater.pubkey`）；
-`build` 命令的 `TAURI_SIGNING_PRIVATE_KEY` 接受路径或密钥内容本身：
-
-```bash
-export TAURI_SIGNING_PRIVATE_KEY="$HOME/.tauri/auroweave.key"
-export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""   # 本机密钥无密码
-npx tauri build --bundles app,dmg,nsis
-```
-
-> `npm run build:install` 会自动发现 `~/.tauri/auroweave.key` 并注入上述变量，无需
-> 手动设置；换新机器构建发版时才需要手动 export。
-
-产物位于 `target/release/bundle/`，其中 `*.sig` 为更新签名，
-`latest.json` 需作为 Release 附件上传到 `releases/latest/download/latest.json`
-（`tauri.conf.json` 的 `plugins.updater.endpoints` 指向该地址）。
-
-> 🔑 **私钥丢失 = 自更新永久失效**：`~/.tauri/auroweave.key` 必须备份到安全位置，
-> 且**不要提交进仓库**（`tauri.conf.json` 只存公钥，可安全入库）。
-> 换密钥会让所有已发布版本的签名失效。
+> **Windows 服务模式（可选）**：需要开机自启与 TUN 提权时，可执行 `npm run build:svc` 构建守护进程 `AuroDaemon.exe`，`npm run uninstall:svc` 卸载服务。
 
 ---
 
 ## 项目结构
 
-```
+```text
 Auroweave/
-├── src/                        # 前端源码 (Vue 3 + TS)
-│   ├── api/                    # IPC 封装层 + WebSocket 客户端
-│   │   ├── ipc/                # Tauri invoke() 封装（禁止组件直接调用）
-│   │   └── clash-ws.ts         # WebSocket 数据流订阅
-│   ├── composables/            # 可复用逻辑
-│   ├── components/             # 通用/业务组件
-│   ├── stores/                 # Pinia 状态管理（8 个领域 store）
-│   ├── styles/
-│   │   └── tokens.css          # Design Tokens（深色+浅色双主题 CSS 变量）
-│   ├── types/                  # 全局 TS 类型（与 Rust struct 字段对齐）
-│   ├── views/                  # 七个主视图 + panels/ 子面板
-│   ├── constants.ts            # 应用常量（端口、版本号、测速参数等）
-│   └── router/                 # Vue Router 配置
-│
-├── src-tauri/                  # 后端源码 (Rust)
-│   ├── src/
-│   │   ├── commands/           # Tauri IPC 命令（按领域拆分）
-│   │   ├── core/               # sing-box 核心：sidecar / config_builder / stats_db
-│   │   ├── probe/              # 探测面：延迟采样、分位数、故障转移、节点表
-│   │   ├── speedtest/          # 上下行并行测速
-│   │   ├── system/             # 系统代理 / TUN / 托盘 / 开机启动
-│   │   ├── core_paths.rs       # 内核二进制路径唯一真源
-│   │   └── error.rs            # 统一错误类型与 ApiResponse 结构
-│   └── tests/                  # Rust 集成测试（含探测面实机验证）
-│
+├── rulesets/                   # 预置分流规则集源（50 组 sing-box v2 JSON + catalog.json）
+├── src/                        # 前端源码（Vue 3.6 + TypeScript）
+├── src-tauri/                  # 后端源码（Rust / Tauri 2，含命令、内核、探测、测速与系统集成）
 ├── crates/auroweave-svc/       # Windows 守护进程 AuroDaemon（服务模式）
-├── scripts/                    # 构建/发版工具链（tsx 脚本）
-├── plans/                      # 各模块详细开发计划
-├── docs/                       # 架构文档、调研报告
+├── scripts/                    # 内核下载、版本校验、SRS 编译与一键安装脚本
+├── .github/workflows/          # 双平台自动发版与 SRS 规则集自动编译流水线
 ├── tests/unit/                 # 前端单元测试（Vitest）
-├── Cargo.toml                  # Cargo workspace 根（target 目录在仓库根）
 ├── CHANGELOG.md                # 版本变更记录
-└── CONTRIBUTING.md             # 贡献规范
+├── CONTRIBUTING.md             # 贡献指南、版本号与发版规范
+└── LICENSE                     # MIT 开源协议
 ```
 
 ---
 
-## 开发规范
+## 贡献与规范
 
-详见 [CONTRIBUTING.md](CONTRIBUTING.md)，核心要点：
+欢迎提交 Issue 与 Pull Request！参与开发前请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)，核心约定包括：
 
-- **源码标识符用英文，注释/文档用中文**
-- 提交信息遵循 [Conventional Commits](https://www.conventionalcommits.org)，前缀用英文、描述用中文
-- 禁止在组件内直接调用 `invoke()`，必须通过 `src/api/ipc/` 封装层
-- Rust 端禁止 `unwrap()` / `expect()` 用于可能失败的业务逻辑
-- 所有装饰性动画必须接入 `useReducedMotion()`
+- 遵循 [Conventional Commits](https://www.conventionalcommits.org)（英文前缀 + 中文描述）
+- 功能交付与缺陷修复须同步更新 `CHANGELOG.md` 与版本号（使用 `npm run version:check` 校验）
+- 禁止组件直接调用 `invoke()`（统一走 `src/api/ipc/`）；Rust 业务逻辑禁止裸露 `unwrap()`
 
 ---
 
-## 路线图
+## 致谢与协议
 
-| 里程碑 | 状态 | 描述 |
-|---|---|---|
-| M1 代理闭环 | ✅ 已完成 | sing-box 原生集成、多格式订阅解析、全链路隧道打通 |
-| M2 视觉系统 | ✅ 已完成 | 全局 Spotlight 命令框、能量核动画、完整视觉设计落地 |
-| M3 智能测速 | ✅ 已完成 | 延迟、并发与吞吐量实时独立测速引擎 |
-| M4 分流与审计 | ✅ 已完成 | App-Matrix 进程路由矩阵、语义化全息安全看板 |
-| M5 完整产品 | ✅ 已完成 | 九大分类设置面板、性能模式切换、打包发布 |
-| M6 数据与安全 | ✅ 已完成 | 真实流量本地持久化（SQLite）、IPC 令牌 AES-GCM 加密 |
-| M7–M14 智能分流 v2 | ✅ 已完成 | DNS 响应级分流、配置编辑器、多源测速（0.2.0 ~ 0.6.0） |
-| 服务模式与自更新 | ✅ 已完成 | Windows 守护进程、服务态内核升级、应用本体自更新（0.7.0） |
-| 探测面重构 | ✅ 已完成 | 延迟唯一真相源、经验分位数、自适应超时（0.8.0） |
-| M15 拓扑画布 | 🔵 规划中 | 进阶功能：全局多跳链路可视化拖拽画布 |
+- [Sing-box](https://sing-box.sagernet.org) —— 高性能通用代理内核
+- [Tauri](https://tauri.app) —— 轻量跨平台桌面应用框架
+- MetaCubeX `meta-rules-dat` —— 社区 `geosite-cn` / `geoip-cn` 规则集
 
-> 版本演进明细见 [CHANGELOG.md](CHANGELOG.md)（0.1.0 ~ 0.8.0）。
-> 版本号只有 2 处真源（`package.json` 与 `Cargo.toml` 的 `[workspace.package]`），
-> 用 `npm run version:check` 校验、`npm run version:set -- <x.y.z>` 改。
-
----
-
-## 贡献指南
-
-请阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 了解提交流程和代码规范。
-
----
-
-## 致谢
-
-- [Sing-box](https://sing-box.sagernet.org) —— 代理内核
-- [Tauri](https://tauri.app) —— 桌面壳框架
+本项目基于 [MIT License](LICENSE) 开源。仅用于合法网络调试、科研学习与个人隐私保护，请严格遵守所在地区法律法规。
 
 © 2026 TanXiang · 仓库 [TanxiangCode/Auroweave](https://github.com/TanxiangCode/Auroweave)
