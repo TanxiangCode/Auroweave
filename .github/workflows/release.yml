@@ -215,6 +215,19 @@ jobs:
             --out-dir src-tauri/bundled-rulesets
           Get-ChildItem src-tauri/bundled-rulesets | Select-Object -First 15
 
+      - name: 编译 Windows 提权守护进程 (AuroDaemon.exe)
+        shell: pwsh
+        run: |
+          cargo build --release -p AuroDaemon
+          $src = "target/release/AuroDaemon.exe"
+          if (-not (Test-Path $src)) {
+            Write-Error "缺少编译生成的 AuroDaemon.exe：$src"
+            exit 1
+          }
+          New-Item -ItemType Directory -Force -Path "src-tauri/resources" | Out-Null
+          Copy-Item -Force $src "src-tauri/resources/AuroDaemon.exe"
+          Get-Item "src-tauri/resources/AuroDaemon.exe" | Format-List Name, Length
+
       - name: 构建 Windows 安装包 (NSIS)
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
