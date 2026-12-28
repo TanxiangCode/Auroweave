@@ -731,7 +731,7 @@ impl ActiveHealthGuard {
         //     （current_failed → emergency；无基线 → 立即切换）。
         //     auto 组的手选 pin 由 selector 内部按组查询，此处不重复判断。
         if host == selector_group {
-            return match self.selector.run_once().await {
+            return match self.selector.run_emergency_failover().await {
                 Decision::Switch { to, emergency, .. } => {
                     self.no_candidate_logged.store(false, Ordering::Relaxed);
                     if let Ok(mut s) = self.suspect_suppressed_for.lock() {

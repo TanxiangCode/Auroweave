@@ -832,19 +832,32 @@ impl AutoSelector {
     /// 全程持 [`Self::switch_lock`]：probe 调度 tick 与健康守卫的 emergency
     /// 切换可能并发进入，串行化保证「读-决策-写」原子，杜绝双重 PUT 连切。
     pub async fn run_once(&self) -> Decision {
-        let (d, explain) = self.run_once_inner().await;
+        let (d, explain) = self.run_once_inner(false).await;
+        *self.last_explain.write().await = Some(explain);
+        d
+    }
+
+    /// 健康守卫确认当前节点失效时调用的紧急故障转移入口：
+    /// 允许穿透 `Suspend::Switching`（独立平面批量测速/解锁不改主出口，不应让用户困守死节点），
+    /// 仅在 `Suspend::Full`（主 selector 正在轮换）时才让路。
+    pub async fn run_emergency_failover(&self) -> Decision {
+        let (d, explain) = self.run_once_inner(true).await;
         *self.last_explain.write().await = Some(explain);
         d
     }
 
     /// `run_once` 的实现体：返回决策的同时产出可解释快照
-    async fn run_once_inner(&self) -> (Decision, SelectionExplain) {
+    async fn run_once_inner(&self, emergency_bypass_switching: bool) -> (Decision, SelectionExplain) {
         let now = now_ms();
         let mut ex = {
             let cfg = self.cfg_snapshot().await;
             SelectionExplain::hold(now, cfg.group_tag.clone(), SelectionOutcome::HoldSuspended)
         };
-        if self.is_suspended() {
+        if emergency_bypass_switching {
+            if self.is_guard_suspended() {
+                return (Decision::Hold, ex);
+            }
+        } else if self.is_suspended() {
             return (Decision::Hold, ex);
         }
         // 挂起刚解除的那一轮不选点，并顺手把驻留期重新上弦。
@@ -854,11 +867,12 @@ impl AutoSelector {
         // best_of 的输入。挂起只挡住了「批内」的切换——批一结束，下一轮就会拿
         // 批内污染的排名做不可逆动作。这里补上被砍掉的那层护栏：解除后先让驻留
         // 期（5min）挡住常规优选，而全池在 fresh 窗口（2min）内已被重探过一轮，
-        // 到那时排名用的是干净数据。故障转移不受影响（decide 里 emergency 先返回）。
-        if self
-            .suspend
-            .just_released
-            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        // 到那时排名用的是干净数据。故障转移不受影响（emergency_bypass_switching 直接放行）。
+        if !emergency_bypass_switching
+            && self
+                .suspend
+                .just_released
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
         {
             *self.last_switch_at.write().await = Some(now);
             log::debug!("[selector] 挂起刚解除：本轮不选点并重新上弦驻留期，等干净样本");

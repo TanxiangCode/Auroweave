@@ -116,6 +116,19 @@ pub async fn full_suspend(app: &tauri::AppHandle) -> scheduler::SuspendHandle {
     }
 }
 
+/// 独立平面（轻/重平面）批量任务期间的 **Switching** 挂起句柄
+///
+/// 仅暂停常规自动优选（避免批量任务引起的延迟样本波动触发无意义切换），
+/// **不挡健康守卫与紧急故障转移**：若用户主出口节点真死，守卫仍可立即切走。
+pub async fn switching_suspend(app: &tauri::AppHandle) -> scheduler::SuspendHandle {
+    match app.try_state::<std::sync::Arc<ProbeScheduler>>() {
+        Some(sch) => sch
+            .acquire_suspend(selector::Suspend::Switching)
+            .await,
+        None => scheduler::SuspendHandle::unheld(),
+    }
+}
+
 /// 用户手选节点通知：通知 selector 记录 pin，并通知 guard 复位连续失败与窗口，
 /// 避免旧节点的连续失败污染新手选节点
 pub async fn notify_user_selection(app: &tauri::AppHandle, group_tag: &str, node_tag: &str) {
