@@ -1,0 +1,407 @@
+{
+  "schema_version": 1,
+  "repo": "TanxiangCode/Auroweave",
+  "branch": "rulesets",
+  "rulesets": [
+    {
+      "id": "gemini",
+      "label": "Gemini / Google AI",
+      "category": "ai",
+      "rule_type": "domain_suffix",
+      "description": "Google Gemini 网页端、AI Studio、NotebookLM、API、Antigravity 与登录认证域名组",
+      "item_count": 31
+    },
+    {
+      "id": "openai",
+      "label": "OpenAI / ChatGPT",
+      "category": "ai",
+      "rule_type": "domain_suffix",
+      "description": "ChatGPT、Sora 与 OpenAI API 核心域名组",
+      "item_count": 7
+    },
+    {
+      "id": "claude",
+      "label": "Claude / Anthropic",
+      "category": "ai",
+      "rule_type": "domain_suffix",
+      "description": "Anthropic Claude 网页端与 API 接口域名组",
+      "item_count": 5
+    },
+    {
+      "id": "perplexity",
+      "label": "Perplexity AI",
+      "category": "ai",
+      "rule_type": "domain_suffix",
+      "description": "Perplexity AI 搜索与客户端接口域名组",
+      "item_count": 3
+    },
+    {
+      "id": "cursor-windsurf",
+      "label": "Cursor / Windsurf AI",
+      "category": "ai",
+      "rule_type": "domain_suffix",
+      "description": "Cursor 与 Windsurf / Codeium 编辑器 AI 补全与对话域名组",
+      "item_count": 7
+    },
+    {
+      "id": "xai",
+      "label": "xAI / Grok",
+      "category": "ai",
+      "rule_type": "domain_suffix",
+      "description": "Grok 对话、xAI API 与官网域名组",
+      "item_count": 2
+    },
+    {
+      "id": "microsoft-copilot",
+      "label": "Microsoft Copilot",
+      "category": "ai",
+      "rule_type": "domain_suffix",
+      "description": "Microsoft Copilot 网页端与客户端域名组",
+      "item_count": 2
+    },
+    {
+      "id": "ai-others",
+      "label": "其他 AI 平台",
+      "category": "ai",
+      "rule_type": "domain_suffix",
+      "description": "Meta AI、Mistral、Poe、OpenRouter 与 Midjourney 域名组",
+      "item_count": 5
+    },
+    {
+      "id": "github",
+      "label": "GitHub 生态",
+      "category": "dev",
+      "rule_type": "domain_suffix",
+      "description": "GitHub 仓库、Release 下载、Raw 资源、Copilot 与容器镜像域名组",
+      "item_count": 11
+    },
+    {
+      "id": "docker",
+      "label": "Docker / 容器镜像",
+      "category": "dev",
+      "rule_type": "domain_suffix",
+      "description": "Docker Hub、GCR、MCR、Quay、Chainguard 与 ECR 公共镜像域名组（GHCR 见 GitHub 组）",
+      "item_count": 12
+    },
+    {
+      "id": "pkg-registries",
+      "label": "开发包仓库",
+      "category": "dev",
+      "rule_type": "domain_suffix",
+      "description": "Node.js / Deno / Bun、Python、Rust、Go、Maven、NuGet、Ruby、Composer 与前端 CDN 域名组",
+      "item_count": 23
+    },
+    {
+      "id": "huggingface",
+      "label": "HuggingFace",
+      "category": "dev",
+      "rule_type": "domain_suffix",
+      "description": "HuggingFace 模型权重下载、Spaces 与数据集域名组",
+      "item_count": 4
+    },
+    {
+      "id": "cloudflare-vercel",
+      "label": "Cloudflare / Vercel / Netlify",
+      "category": "dev",
+      "rule_type": "domain_suffix",
+      "description": "Cloudflare Workers / Pages / R2 存储、Vercel 与 Netlify 云部署平台域名组",
+      "item_count": 10
+    },
+    {
+      "id": "gitlab-bitbucket",
+      "label": "GitLab / Bitbucket",
+      "category": "dev",
+      "rule_type": "domain_suffix",
+      "description": "GitLab / GitLab Pages 与 Bitbucket 代码托管域名组",
+      "item_count": 3
+    },
+    {
+      "id": "stackoverflow",
+      "label": "Stack Overflow",
+      "category": "dev",
+      "rule_type": "domain_suffix",
+      "description": "Stack Overflow、Stack Exchange 社区与静态资源域名组",
+      "item_count": 3
+    },
+    {
+      "id": "jetbrains",
+      "label": "JetBrains",
+      "category": "dev",
+      "rule_type": "domain_suffix",
+      "description": "IntelliJ IDEA、PyCharm 等 IDE 下载、插件市场、账号与 Toolbox 域名组",
+      "item_count": 2
+    },
+    {
+      "id": "youtube",
+      "label": "YouTube",
+      "category": "media",
+      "rule_type": "domain_suffix",
+      "description": "YouTube 视频流、频道头像、封面图、播放器接口与 Data API 域名组",
+      "item_count": 11
+    },
+    {
+      "id": "netflix",
+      "label": "Netflix",
+      "category": "media",
+      "rule_type": "domain_suffix",
+      "description": "Netflix 流媒体播放、CDN 视频分片与 Fast 测速域名组",
+      "item_count": 8
+    },
+    {
+      "id": "disney",
+      "label": "Disney+",
+      "category": "media",
+      "rule_type": "domain_suffix",
+      "description": "Disney+ 流媒体播放、账号认证与媒体分发域名组",
+      "item_count": 7
+    },
+    {
+      "id": "spotify",
+      "label": "Spotify",
+      "category": "media",
+      "rule_type": "domain_suffix",
+      "description": "Spotify 音频流、短链、专辑封面与客户端登录域名组",
+      "item_count": 6
+    },
+    {
+      "id": "twitch",
+      "label": "Twitch",
+      "category": "media",
+      "rule_type": "domain_suffix",
+      "description": "Twitch 直播站点与视频分发 CDN 域名组",
+      "item_count": 4
+    },
+    {
+      "id": "tiktok",
+      "label": "TikTok",
+      "category": "media",
+      "rule_type": "domain_suffix",
+      "description": "TikTok 主站、接口与视频 CDN 域名组",
+      "item_count": 4
+    },
+    {
+      "id": "prime-video",
+      "label": "Prime Video",
+      "category": "media",
+      "rule_type": "domain_suffix",
+      "description": "Amazon Prime Video 播放页与视频分发 CDN 域名组",
+      "item_count": 3
+    },
+    {
+      "id": "max",
+      "label": "HBO Max / Max",
+      "category": "media",
+      "rule_type": "domain_suffix",
+      "description": "HBO Max（现 Max）播放页面与接口域名组",
+      "item_count": 2
+    },
+    {
+      "id": "telegram",
+      "label": "Telegram",
+      "category": "social",
+      "rule_type": "domain_suffix",
+      "description": "Telegram 客户端、短链、CDN 与 Telegraph 图文域名组",
+      "item_count": 9
+    },
+    {
+      "id": "telegram-ip",
+      "label": "Telegram IP 段",
+      "category": "social",
+      "rule_type": "ip_cidr",
+      "description": "Telegram 官方 IP 网段（含 IPv4/IPv6），覆盖按 IP 直连的 MTProto 流量",
+      "item_count": 14
+    },
+    {
+      "id": "discord",
+      "label": "Discord",
+      "category": "social",
+      "rule_type": "domain_suffix",
+      "description": "Discord 语音/文字频道、附件媒体与邀请链接域名组",
+      "item_count": 9
+    },
+    {
+      "id": "twitter-x",
+      "label": "X / Twitter",
+      "category": "social",
+      "rule_type": "domain_suffix",
+      "description": "X / Twitter 主站、媒体图片与短链域名组",
+      "item_count": 6
+    },
+    {
+      "id": "reddit",
+      "label": "Reddit",
+      "category": "social",
+      "rule_type": "domain_suffix",
+      "description": "Reddit 主站、媒体托管、短链与静态资源域名组",
+      "item_count": 4
+    },
+    {
+      "id": "meta",
+      "label": "Meta（Facebook / Instagram / WhatsApp）",
+      "category": "social",
+      "rule_type": "domain_suffix",
+      "description": "Facebook、Instagram、WhatsApp 与 Threads 域名组",
+      "item_count": 10
+    },
+    {
+      "id": "linkedin",
+      "label": "LinkedIn",
+      "category": "social",
+      "rule_type": "domain_suffix",
+      "description": "LinkedIn 主站、媒体 CDN 与短链域名组",
+      "item_count": 3
+    },
+    {
+      "id": "bluesky-mastodon",
+      "label": "Bluesky / Mastodon",
+      "category": "social",
+      "rule_type": "domain_suffix",
+      "description": "Bluesky 与 Mastodon 去中心化社交域名组",
+      "item_count": 3
+    },
+    {
+      "id": "steam",
+      "label": "Steam",
+      "category": "gaming",
+      "rule_type": "domain_suffix",
+      "description": "Steam 商店、社区与游戏下载 CDN 域名组",
+      "item_count": 8
+    },
+    {
+      "id": "epic",
+      "label": "Epic Games",
+      "category": "gaming",
+      "rule_type": "domain_suffix",
+      "description": "Epic Games 商城与虚幻引擎资源域名组",
+      "item_count": 4
+    },
+    {
+      "id": "playstation",
+      "label": "PlayStation",
+      "category": "gaming",
+      "rule_type": "domain_suffix",
+      "description": "PlayStation 商店、PSN 账号与联机服务域名组",
+      "item_count": 3
+    },
+    {
+      "id": "xbox",
+      "label": "Xbox",
+      "category": "gaming",
+      "rule_type": "domain_suffix",
+      "description": "Xbox 商店、Xbox Live 账号与云服务域名组",
+      "item_count": 2
+    },
+    {
+      "id": "nintendo",
+      "label": "Nintendo",
+      "category": "gaming",
+      "rule_type": "domain_suffix",
+      "description": "Nintendo eShop、账号与联机服务域名组",
+      "item_count": 3
+    },
+    {
+      "id": "riot",
+      "label": "Riot Games",
+      "category": "gaming",
+      "rule_type": "domain_suffix",
+      "description": "英雄联盟、Valorant 与 Riot Client 域名组",
+      "item_count": 5
+    },
+    {
+      "id": "blizzard",
+      "label": "Blizzard / Battle.net",
+      "category": "gaming",
+      "rule_type": "domain_suffix",
+      "description": "暴雪官网与 Battle.net 战网客户端域名组",
+      "item_count": 2
+    },
+    {
+      "id": "pc-launchers",
+      "label": "EA / Ubisoft / GOG / itch.io",
+      "category": "gaming",
+      "rule_type": "domain_suffix",
+      "description": "EA App、Origin、Ubisoft Connect、GOG 与 itch.io 域名组",
+      "item_count": 5
+    },
+    {
+      "id": "google",
+      "label": "Google 核心服务",
+      "category": "productivity",
+      "rule_type": "domain_suffix",
+      "description": "Google 搜索、Gmail、Drive、公共 API、更新分发 CDN 与各地区域名组",
+      "item_count": 23
+    },
+    {
+      "id": "microsoft",
+      "label": "Microsoft / OneDrive",
+      "category": "productivity",
+      "rule_type": "domain_suffix",
+      "description": "OneDrive、SharePoint、Microsoft 365 与 Outlook / Hotmail 邮箱域名组",
+      "item_count": 14
+    },
+    {
+      "id": "notion",
+      "label": "Notion",
+      "category": "productivity",
+      "rule_type": "domain_suffix",
+      "description": "Notion 工作区、公开页面与官网域名组",
+      "item_count": 3
+    },
+    {
+      "id": "slack",
+      "label": "Slack",
+      "category": "productivity",
+      "rule_type": "domain_suffix",
+      "description": "Slack 工作区、消息推送与边缘资源域名组",
+      "item_count": 3
+    },
+    {
+      "id": "zoom",
+      "label": "Zoom",
+      "category": "productivity",
+      "rule_type": "domain_suffix",
+      "description": "Zoom 会议、官网与静态资源 CDN 域名组",
+      "item_count": 3
+    },
+    {
+      "id": "atlassian",
+      "label": "Atlassian / Trello",
+      "category": "productivity",
+      "rule_type": "domain_suffix",
+      "description": "Jira、Confluence、Atlassian 账号与 Trello 域名组",
+      "item_count": 4
+    },
+    {
+      "id": "dropbox",
+      "label": "Dropbox",
+      "category": "productivity",
+      "rule_type": "domain_suffix",
+      "description": "Dropbox 网盘、预览资源、API 与静态资源域名组",
+      "item_count": 4
+    },
+    {
+      "id": "apple",
+      "label": "Apple / iCloud",
+      "category": "productivity",
+      "rule_type": "domain_suffix",
+      "description": "Apple 官网、iCloud 云服务、App Store 资源与推送域名组",
+      "item_count": 5
+    },
+    {
+      "id": "adobe",
+      "label": "Adobe",
+      "category": "productivity",
+      "rule_type": "domain_suffix",
+      "description": "Adobe 官网、Creative Cloud API 与字体服务域名组",
+      "item_count": 3
+    },
+    {
+      "id": "design-tools",
+      "label": "Figma / Canva / Miro",
+      "category": "productivity",
+      "rule_type": "domain_suffix",
+      "description": "Figma、Canva 与 Miro 在线设计协作域名组",
+      "item_count": 3
+    }
+  ]
+}

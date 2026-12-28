@@ -33,6 +33,133 @@ pub const RULE_SET_URL_GEOSITE_CN: &str =
 pub const RULE_SET_URL_GEOIP_CN: &str =
     "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/cn.srs";
 
+/// Auroweave 自建预编译二进制规则集仓库与分支标识（复用与内置规则集相同的 jsDelivr CDN 主机）
+pub const CUSTOM_RULE_SET_REPO_REF: &str = "TanxiangCode/Auroweave@rulesets";
+
+/// 已解析的自定义 .srs 规则集元信息
+#[derive(Debug, Clone)]
+pub struct ResolvedCustomRuleSet {
+    pub tag: String,
+    pub file_stem: String,
+    pub url: String,
+    pub local_path: std::path::PathBuf,
+}
+
+/// 稳定的 12 位 FNV-1a 哈希（用于为外部自定义 .srs URL 生成确定性文件名与 tag）
+fn fnv1a_hex12(input: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in input.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{:012x}", hash & 0x0000_ffff_ffff_ffff)
+}
+
+/// 构造自建规则集 CDN 地址（从内置规则集常量提取 `/gh/` 前缀，统一 CDN 镜像源）
+fn build_self_hosted_ruleset_url(file_stem: &str) -> String {
+    let gh_prefix = RULE_SET_URL_GEOSITE_CN
+        .find("/gh/")
+        .map(|idx| &RULE_SET_URL_GEOSITE_CN[..idx + 4])
+        .unwrap_or("");
+    format!("{}{}/{}.srs", gh_prefix, CUSTOM_RULE_SET_REPO_REF, file_stem)
+}
+
+/// 解析单条自定义 `rule_set` 条目：
+/// - 短名称（如 `gemini` / `openai` / `telegram-ip`）：映射到 Auroweave 自建 `rulesets` 分支 CDN
+/// - 完整 `https://...srs` 地址：映射到 `ext-<hash>` 本地缓存与对应远端地址
+pub fn resolve_custom_rule_set_entry(
+    entry: &str,
+    config_dir: &std::path::Path,
+) -> Option<ResolvedCustomRuleSet> {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rulesets_dir = config_dir.join("rulesets");
+
+    if trimmed.starts_with("https://") {
+        if trimmed.len() <= 12
+            || !trimmed.contains(".srs")
+            || trimmed.chars().any(|c| c.is_whitespace())
+        {
+            return None;
+        }
+        let file_stem = format!("ext-{}", fnv1a_hex12(trimmed));
+        let tag = format!("custom-rs-{}", file_stem);
+        let local_path = rulesets_dir.join(format!("{}.srs", file_stem));
+        return Some(ResolvedCustomRuleSet {
+            tag,
+            file_stem,
+            url: trimmed.to_string(),
+            local_path,
+        });
+    }
+
+    let slug = trimmed.strip_suffix(".srs").unwrap_or(trimmed);
+    let valid_slug = !slug.is_empty()
+        && slug.len() <= 64
+        && slug
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !valid_slug {
+        return None;
+    }
+    let file_stem = slug.to_ascii_lowercase();
+    let tag = format!("custom-rs-{}", file_stem);
+    let url = build_self_hosted_ruleset_url(&file_stem);
+    let local_path = rulesets_dir.join(format!("{}.srs", file_stem));
+    Some(ResolvedCustomRuleSet {
+        tag,
+        file_stem,
+        url,
+        local_path,
+    })
+}
+
+/// 收集所有已启用且本地 `.srs` 缓存就绪的自定义规则集定义，供 `route.rule_set` 注入。
+/// 本地文件尚未拉取时不注入，避免离线或分支尚未首次构建时阻断 sing-box 启动。
+pub fn collect_available_custom_rule_sets(
+    config_dir: &std::path::Path,
+    has_proxy: bool,
+) -> (Vec<Value>, std::collections::HashSet<String>) {
+    let custom_rules = crate::commands::routing::load_custom_rules_internal();
+    let mut defs = Vec::new();
+    let mut tags = std::collections::HashSet::new();
+
+    for cr in custom_rules {
+        if !cr.enabled || cr.rule_type != "rule_set" {
+            continue;
+        }
+        let payloads =
+            crate::commands::routing::parse_custom_rule_payloads(&cr.rule_type, &cr.payload);
+        for item in payloads {
+            let Some(resolved) = resolve_custom_rule_set_entry(&item, config_dir) else {
+                continue;
+            };
+            if !resolved.local_path.exists() {
+                continue;
+            }
+            if tags.insert(resolved.tag.clone()) {
+                defs.push(json!({
+                    "tag": resolved.tag,
+                    "type": "remote",
+                    "format": "binary",
+                    "url": resolved.url,
+                    "initial_path": resolved.local_path.to_string_lossy().to_string(),
+                    "update_interval": "24h",
+                    "http_client": if has_proxy {
+                        json!({ "detour": "proxy" })
+                    } else {
+                        json!({})
+                    }
+                }));
+            }
+        }
+    }
+
+    (defs, tags)
+}
+
 /// 节点出站默认 TCP/QUIC 建连超时（低于 Go net/http 默认 10s TLSHandshakeTimeout，避免坏节点拖死请求）
 pub const DEFAULT_NODE_CONNECT_TIMEOUT: &str = "4s";
 
@@ -596,7 +723,9 @@ pub fn make_region_group_tag(region: &str) -> String {
                 self.geoip_cn_path.as_ref().unwrap(),
             ));
         }
-        if rule_set_config.is_empty() {
+        let (custom_rs_defs, _) = collect_available_custom_rule_sets(&crate::get_config_dir(), true);
+        rule_set_config.extend(custom_rs_defs);
+        if !has_geosite && !has_geoip {
             log::warn!("[config] geosite-cn.srs / geoip-cn.srs 本地文件均不存在，跳过国内直连规则，所有流量走代理");
         }
 
@@ -1872,8 +2001,9 @@ pub fn build_full_route_rules_filtered(
         }
     }
 
-    // 2. 注入自定义分流规则 (先处理域名规则，IP规则暂存后续注入)
+    // 2. 注入自定义分流规则 (先处理域名与规则集规则，IP规则暂存后续注入)
     let custom_rules = crate::commands::routing::load_custom_rules_internal();
+    let config_dir = crate::get_config_dir();
     let mut custom_ip_rules = Vec::new();
 
     for cr in custom_rules {
@@ -1904,6 +2034,17 @@ pub fn build_full_route_rules_filtered(
             }
             "ip_cidr" => {
                 custom_ip_rules.push(json!({ "ip_cidr": payloads, "outbound": outbound }));
+            }
+            "rule_set" => {
+                let available_tags: Vec<String> = payloads
+                    .iter()
+                    .filter_map(|item| resolve_custom_rule_set_entry(item, &config_dir))
+                    .filter(|rs| rs.local_path.exists())
+                    .map(|rs| rs.tag)
+                    .collect();
+                if !available_tags.is_empty() {
+                    rules.push(json!({ "rule_set": available_tags, "outbound": outbound }));
+                }
             }
             _ => {
                 rules.push(json!({ "domain_suffix": payloads, "outbound": outbound }));

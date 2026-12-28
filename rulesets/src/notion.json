@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "domain_suffix": [
+        "notion.so",
+        "notion.site",
+        "notion.com"
+      ]
+    }
+  ]
+}

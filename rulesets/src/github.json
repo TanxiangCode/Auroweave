@@ -1,0 +1,20 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "domain_suffix": [
+        "github.com",
+        "githubusercontent.com",
+        "githubassets.com",
+        "github.io",
+        "github.dev",
+        "ghcr.io",
+        "githubstatus.com",
+        "githubapp.com",
+        "githubcopilot.com",
+        "github.blog",
+        "githubnext.com"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "domain_suffix": [
+        "npmjs.org",
+        "npmjs.com",
+        "yarnpkg.com",
+        "pnpm.io",
+        "jsr.io",
+        "deno.land",
+        "bun.sh",
+        "nodejs.org",
+        "pypi.org",
+        "pythonhosted.org",
+        "crates.io",
+        "rust-lang.org",
+        "rustup.rs",
+        "golang.org",
+        "go.dev",
+        "repo1.maven.org",
+        "gradle.org",
+        "nuget.org",
+        "rubygems.org",
+        "packagist.org",
+        "unpkg.com",
+        "cdn.jsdelivr.net",
+        "esm.sh"
+      ]
+    }
+  ]
+}

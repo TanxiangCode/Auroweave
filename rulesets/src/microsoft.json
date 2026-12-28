@@ -1,0 +1,23 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "domain_suffix": [
+        "onedrive.com",
+        "1drv.ms",
+        "sharepoint.com",
+        "office.com",
+        "office365.com",
+        "office.net",
+        "microsoft.com",
+        "microsoftonline.com",
+        "microsoft365.com",
+        "live.com",
+        "outlook.com",
+        "hotmail.com",
+        "aka.ms",
+        "onenote.com"
+      ]
+    }
+  ]
+}

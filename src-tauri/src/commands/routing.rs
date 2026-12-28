@@ -12,12 +12,13 @@ use tauri::AppHandle;
 use tracing::info;
 
 /// 合法的自定义规则类型白名单（与 config_builder 生成路由规则时支持的类型一致）
-const VALID_RULE_TYPES: [&str; 5] = [
+const VALID_RULE_TYPES: [&str; 6] = [
     "domain",
     "domain_suffix",
     "domain_keyword",
     "domain_regex",
     "ip_cidr",
+    "rule_set",
 ];
 
 /// 从指定配置提取真实存在的 outbound tag，供保存校验与配置重建共用。
@@ -143,6 +144,18 @@ fn validate_custom_rule(rule: &CustomRuleItem) -> Result<(), AppError> {
             if !is_valid_cidr(item) {
                 return Err(AppError::Validation(format!(
                     "ip_cidr 条目 [{}] 无效: 应为 地址/前缀 形式（如 91.108.4.0/22 或 2001:b28:f23d::/48）",
+                    item
+                )));
+            }
+        }
+    }
+    // rule_set 类型保存前逐条校验自建短名或 HTTPS .srs 链接
+    if rule.rule_type == "rule_set" {
+        let config_dir = crate::get_config_dir();
+        for item in &payloads {
+            if crate::core::config_builder::resolve_custom_rule_set_entry(item, &config_dir).is_none() {
+                return Err(AppError::Validation(format!(
+                    "rule_set 条目 [{}] 无效: 应为自建规则集标识（如 gemini、openai）或合法的 https://...srs 链接",
                     item
                 )));
             }
@@ -346,6 +359,9 @@ async fn save_custom_rules_internal(
         .map_err(|e| AppError::Config(format!("序列化自定义规则失败: {}", e)))?;
     crate::fs_utils::atomic_write(&rules_file, json_str.as_bytes())
         .map_err(|e| AppError::Config(format!("写入自定义规则失败: {}", e)))?;
+
+    // 若存在新增的 rule_set 规则，先尝试拉取缺失的 .srs 缓存再重建配置（拉取失败不阻断保存）
+    let _ = crate::commands::subscription::ensure_custom_rule_sets_downloaded(rules).await;
 
     // 重新根据最新规则重建 config.json（失败记录详情，不再静默丢弃）
     if let Err(e) = crate::commands::settings::rebuild_config_from_settings(app_handle) {

@@ -1,0 +1,20 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "domain_suffix": [
+        "youtube.com",
+        "youtu.be",
+        "yt.be",
+        "googlevideo.com",
+        "ytimg.com",
+        "ggpht.com",
+        "youtubei.googleapis.com",
+        "youtube.googleapis.com",
+        "youtubeanalytics.googleapis.com",
+        "youtube-nocookie.com",
+        "youtubekids.com"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "domain_suffix": [
+        "claude.ai",
+        "claude.com",
+        "clau.de",
+        "anthropic.com",
+        "claudeusercontent.com"
+      ]
+    }
+  ]
+}

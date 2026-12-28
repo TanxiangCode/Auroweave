@@ -2874,7 +2874,46 @@ fn read_file_mtime_ms(path: &std::path::Path) -> Option<i64> {
         .map(|d| d.as_millis() as i64)
 }
 
-/// 巡检并后台自动更新超过 24 小时未更新的 geosite-cn.srs / geoip-cn.srs
+/// 按需补齐自定义 `rule_set` 规则所需的本地 `.srs` 缓存文件（存放于 `config/rulesets/`）。
+/// 单个规则集拉取失败不会中断整体流程，返回本次新下载成功的数量。
+pub async fn ensure_custom_rule_sets_downloaded(
+    rules: &[crate::commands::routing::CustomRuleItem],
+) -> usize {
+    let config_dir = crate::get_config_dir();
+    let rulesets_dir = config_dir.join("rulesets");
+    let mut seen = std::collections::HashSet::new();
+    let mut downloaded = 0usize;
+
+    for cr in rules {
+        if !cr.enabled || cr.rule_type != "rule_set" {
+            continue;
+        }
+        let payloads = crate::commands::routing::parse_custom_rule_payloads(&cr.rule_type, &cr.payload);
+        for item in payloads {
+            let Some(resolved) =
+                crate::core::config_builder::resolve_custom_rule_set_entry(&item, &config_dir)
+            else {
+                continue;
+            };
+            if !seen.insert(resolved.file_stem.clone()) {
+                continue;
+            }
+            if resolved.local_path.exists() {
+                continue;
+            }
+            let _ = fs::create_dir_all(&rulesets_dir);
+            if download_rule_set(&rulesets_dir, &resolved.file_stem, &resolved.url, false)
+                .await
+                .is_some()
+            {
+                downloaded += 1;
+            }
+        }
+    }
+    downloaded
+}
+
+/// 巡检并后台自动更新超过 24 小时未更新的内置规则集（geosite-cn / geoip-cn）及自定义 SRS 规则集
 ///
 /// 原因：sing-box remote rule_set 的后台更新仅写入 cache.db，不会回写 initial_path，
 /// 且内核重启或主节点故障会导致 24h 计时重置或下载失败。由应用层每 24h 原子更新
@@ -2897,15 +2936,39 @@ async fn check_and_auto_update_rulesets(
         read_file_mtime_ms(&config_dir.join("geoip-cn.srs")),
         now_ms,
     );
-    if !geosite_stale && !geoip_stale {
+
+    let custom_rules = crate::commands::routing::load_custom_rules_internal();
+    let mut stale_custom_rulesets = Vec::new();
+    let mut seen_custom = std::collections::HashSet::new();
+    for cr in &custom_rules {
+        if !cr.enabled || cr.rule_type != "rule_set" {
+            continue;
+        }
+        for item in crate::commands::routing::parse_custom_rule_payloads(&cr.rule_type, &cr.payload) {
+            let Some(resolved) =
+                crate::core::config_builder::resolve_custom_rule_set_entry(&item, &config_dir)
+            else {
+                continue;
+            };
+            if !seen_custom.insert(resolved.file_stem.clone()) {
+                continue;
+            }
+            if is_ruleset_stale(read_file_mtime_ms(&resolved.local_path), now_ms) {
+                stale_custom_rulesets.push(resolved);
+            }
+        }
+    }
+
+    if !geosite_stale && !geoip_stale && stale_custom_rulesets.is_empty() {
         return;
     }
 
     let _ = fs::create_dir_all(&config_dir);
     log::info!(
-        "[auto_updater] 分流规则集已超过 24h 未更新（geosite_stale={}, geoip_stale={}），开始后台更新...",
+        "[auto_updater] 分流规则集已超过 24h 未更新（geosite_stale={}, geoip_stale={}, custom_stale={}），开始后台更新...",
         geosite_stale,
-        geoip_stale
+        geoip_stale,
+        stale_custom_rulesets.len()
     );
 
     let geosite_ok = if geosite_stale {
@@ -2923,14 +2986,31 @@ async fn check_and_auto_update_rulesets(
         true
     };
 
-    let any_updated = (geosite_stale && geosite_ok) || (geoip_stale && geoip_ok);
+    let mut custom_all_ok = true;
+    let mut custom_any_updated = false;
+    if !stale_custom_rulesets.is_empty() {
+        let rulesets_dir = config_dir.join("rulesets");
+        let _ = fs::create_dir_all(&rulesets_dir);
+        for rs in &stale_custom_rulesets {
+            if download_rule_set(&rulesets_dir, &rs.file_stem, &rs.url, true)
+                .await
+                .is_some()
+            {
+                custom_any_updated = true;
+            } else {
+                custom_all_ok = false;
+            }
+        }
+    }
+
+    let any_updated = (geosite_stale && geosite_ok) || (geoip_stale && geoip_ok) || custom_any_updated;
     if any_updated {
         if let Err(e) = crate::commands::settings::rebuild_config_from_settings(app_handle) {
             log::warn!("[auto_updater] 规则集自动更新后重建配置失败: {}", e);
         }
     }
 
-    if geosite_ok && geoip_ok {
+    if geosite_ok && geoip_ok && custom_all_ok {
         *fail_count = 0;
         *retry_after = 0;
         log::info!("[auto_updater] 分流规则集后台自动更新完成");
@@ -2940,9 +3020,10 @@ async fn check_and_auto_update_rulesets(
         let backoff = (RULESET_RETRY_BASE_MS.saturating_mul(1_i64 << shift)).min(RULESET_RETRY_MAX_MS);
         *retry_after = now_ms + backoff;
         log::warn!(
-            "[auto_updater] 分流规则集自动更新不完整（geosite_ok={}, geoip_ok={}，第 {} 次），将在 {} 分钟后重试",
+            "[auto_updater] 分流规则集自动更新不完整（geosite_ok={}, geoip_ok={}, custom_all_ok={}，第 {} 次），将在 {} 分钟后重试",
             geosite_ok,
             geoip_ok,
+            custom_all_ok,
             *fail_count,
             backoff / 60_000
         );

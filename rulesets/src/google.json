@@ -1,0 +1,32 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "domain_suffix": [
+        "google.com",
+        "googleapis.com",
+        "gstatic.com",
+        "googleusercontent.com",
+        "gmail.com",
+        "googlemail.com",
+        "google.dev",
+        "g.co",
+        "goo.gl",
+        "gvt1.com",
+        "gvt2.com",
+        "google.com.hk",
+        "google.com.tw",
+        "google.co.jp",
+        "google.co.kr",
+        "google.com.sg",
+        "google.co.uk",
+        "google.de",
+        "google.fr",
+        "google.ca",
+        "google.com.au",
+        "google.co.in",
+        "google.ru"
+      ]
+    }
+  ]
+}

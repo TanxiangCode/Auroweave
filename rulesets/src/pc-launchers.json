@@ -1,0 +1,14 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "domain_suffix": [
+        "ea.com",
+        "origin.com",
+        "ubisoft.com",
+        "gog.com",
+        "itch.io"
+      ]
+    }
+  ]
+}

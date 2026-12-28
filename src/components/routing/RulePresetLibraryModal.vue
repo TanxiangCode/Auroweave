@@ -29,6 +29,14 @@
           </button>
         </div>
 
+        <label
+          class="srs-mode-toggle"
+          title="开启后以云端 .srs 规则集形式订阅，客户端每 24 小时自动同步最新规则；关闭则写入本地可编辑域名列表"
+        >
+          <input v-model="subscribeAsRuleSet" type="checkbox" />
+          <span>云端 SRS 自动更新</span>
+        </label>
+
         <div class="target-outbound-wrap">
           <span class="target-label">一键添加出站</span>
           <OutboundSelector
@@ -138,11 +146,11 @@
                 type="button"
                 class="btn-preset-add"
                 :disabled="addedMap.get(preset.id) || isBusy(preset.id)"
-                :title="addedMap.get(preset.id) ? '该规则组已添加，可直接在列表中调整出站或顺序' : '直接添加到自定义分流规则并热重载'"
-                @click="$emit('quick-add', { preset, outboundTag: targetOutbound })"
+                :title="addedMap.get(preset.id) ? '该规则组已添加，可直接在列表中调整出站或顺序' : subscribeAsRuleSet ? '订阅云端 SRS 规则集并热重载（24h 自动更新）' : '直接添加到自定义分流规则并热重载'"
+                @click="$emit('quick-add', { preset, outboundTag: targetOutbound, asRuleSet: subscribeAsRuleSet })"
               >
                 <BaseIcon name="Plus" :size="12" />
-                {{ isBusy(preset.id) ? "添加中..." : addedMap.get(preset.id) ? "已添加" : "一键添加" }}
+                {{ isBusy(preset.id) ? "添加中..." : addedMap.get(preset.id) ? "已添加" : subscribeAsRuleSet ? "订阅 SRS" : "一键添加" }}
               </button>
             </div>
           </div>
@@ -195,14 +203,15 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: "close"): void;
-  (e: "quick-add", payload: { preset: CustomRulePreset; outboundTag: string }): void;
+  (e: "quick-add", payload: { preset: CustomRulePreset; outboundTag: string; asRuleSet?: boolean }): void;
   (e: "load-to-editor", payload: { preset: CustomRulePreset }): void;
-  (e: "bulk-add", payload: { presets: CustomRulePreset[]; outboundTag: string }): void;
+  (e: "bulk-add", payload: { presets: CustomRulePreset[]; outboundTag: string; asRuleSet?: boolean }): void;
 }>();
 
 const searchQuery = ref("");
 const activeCategory = ref<"all" | CustomRulePresetCategory>("all");
 const targetOutbound = ref("proxy");
+const subscribeAsRuleSet = ref(false);
 const selection = ref<Set<string>>(new Set());
 const expandedIds = ref<Set<string>>(new Set());
 
@@ -330,7 +339,11 @@ function overlapTitle(preset: CustomRulePreset): string {
 
 function handleBulkAdd() {
   if (selectedPresets.value.length === 0) return;
-  emit("bulk-add", { presets: selectedPresets.value, outboundTag: targetOutbound.value });
+  emit("bulk-add", {
+    presets: selectedPresets.value,
+    outboundTag: targetOutbound.value,
+    asRuleSet: subscribeAsRuleSet.value,
+  });
 }
 </script>
 
@@ -825,5 +838,29 @@ function handleBulkAdd() {
 .btn-preset-add:disabled:hover {
   background: color-mix(in srgb, var(--accent-cyan-vivid) 16%, transparent);
   color: var(--accent-cyan-vivid);
+}
+.srs-mode-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-normal);
+  background: var(--surface-inset);
+  color: var(--text-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+
+.srs-mode-toggle:hover {
+  border-color: var(--accent-primary, #38bdf8);
+  color: var(--text-primary);
+}
+
+.srs-mode-toggle input {
+  accent-color: var(--accent-primary, #38bdf8);
+  cursor: pointer;
 }
 </style>

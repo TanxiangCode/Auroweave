@@ -1,0 +1,15 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "domain_suffix": [
+        "spotify.com",
+        "spoti.fi",
+        "scdn.co",
+        "spotifycdn.com",
+        "spotifycdn.net",
+        "pscdn.co"
+      ]
+    }
+  ]
+}

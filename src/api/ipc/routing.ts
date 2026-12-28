@@ -52,7 +52,7 @@ export async function saveAppRule(
 export interface CustomRuleItem {
   id: string;
   name?: string;
-  rule_type: "domain" | "domain_suffix" | "domain_keyword" | "domain_regex" | "ip_cidr";
+  rule_type: "domain" | "domain_suffix" | "domain_keyword" | "domain_regex" | "ip_cidr" | "rule_set";
   payload: string;
   outbound_tag: string;
   enabled: boolean;

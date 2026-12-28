@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "domain_suffix": [
+        "cloudflare.com",
+        "workers.dev",
+        "pages.dev",
+        "r2.dev",
+        "cloudflarestorage.com",
+        "trycloudflare.com",
+        "vercel.com",
+        "vercel.app",
+        "netlify.com",
+        "netlify.app"
+      ]
+    }
+  ]
+}

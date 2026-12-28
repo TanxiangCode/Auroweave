@@ -1,0 +1,16 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "domain_suffix": [
+        "openai.com",
+        "chatgpt.com",
+        "chat.com",
+        "oaistatic.com",
+        "oaiusercontent.com",
+        "sora.com",
+        "openaiapi-site.azureedge.net"
+      ]
+    }
+  ]
+}

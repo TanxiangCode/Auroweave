@@ -1,0 +1,40 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "domain_suffix": [
+        "gemini.google.com",
+        "generativelanguage.googleapis.com",
+        "aistudio.google.com",
+        "makersuite.google.com",
+        "alkalimakersuite-pa.clients6.google.com",
+        "ai.google.dev",
+        "deepmind.com",
+        "deepmind.google",
+        "bard.google.com",
+        "notebooklm.google.com",
+        "notebooklm.google",
+        "labs.google",
+        "labs.google.com",
+        "jules.google.com",
+        "daily-cloudcode-pa.googleapis.com",
+        "cloudcode-pa.googleapis.com",
+        "jetski-webchannel.googleapis.com",
+        "aicode.googleapis.com",
+        "businessaicode.googleapis.com",
+        "robinfrontend-pa.googleapis.com",
+        "robin-pa.googleapis.com",
+        "signaler-pa.googleapis.com",
+        "signaler-pa.clients6.google.com",
+        "play.googleapis.com",
+        "proactivebackend-pa.googleapis.com",
+        "geller-pa.googleapis.com",
+        "antigravity.google",
+        "antigravity.google.com",
+        "www.googleapis.com",
+        "oauth2.googleapis.com",
+        "accounts.google.com"
+      ]
+    }
+  ]
+}

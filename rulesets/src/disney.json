@@ -1,0 +1,16 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "domain_suffix": [
+        "disneyplus.com",
+        "disney-plus.net",
+        "disneystreaming.com",
+        "disney.io",
+        "registerdisney.go.com",
+        "bamgrid.com",
+        "dssott.com"
+      ]
+    }
+  ]
+}

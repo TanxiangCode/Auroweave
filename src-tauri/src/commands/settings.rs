@@ -978,6 +978,9 @@ pub fn rebuild_config_from_settings(
         if geoip_exists {
             rule_sets.push(mk_remote_rule_set("geoip-cn"));
         }
+        let (custom_rs_defs, _) =
+            crate::core::config_builder::collect_available_custom_rule_sets(&config_dir, has_proxy);
+        rule_sets.extend(custom_rs_defs);
         if !rule_sets.is_empty() {
             route.insert("rule_set".to_string(), serde_json::json!(rule_sets));
         } else {

@@ -1,0 +1,17 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "domain_suffix": [
+        "steampowered.com",
+        "steamcommunity.com",
+        "steamstatic.com",
+        "steamcontent.com",
+        "steamgames.com",
+        "steamserver.net",
+        "steamusercontent.com",
+        "s.team"
+      ]
+    }
+  ]
+}

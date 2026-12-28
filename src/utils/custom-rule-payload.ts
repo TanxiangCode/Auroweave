@@ -1063,10 +1063,18 @@ export function computePresetOverlaps(
  * 判断预设是否已完整存在于自定义规则中（同类型且已有规则包含预设的全部条目）
  */
 export function isPresetAdded(
-  preset: Pick<CustomRulePreset, "rule_type" | "payloads">,
+  preset: Pick<CustomRulePreset, "rule_type" | "payloads"> & { id?: string },
   rules: ExistingCustomRuleLike[]
 ): boolean {
   return rules.some((rule) => {
+    if (rule.rule_type === "rule_set" && preset.id) {
+      const ids = new Set(
+        parseCustomRulePayloads("rule_set", rule.payload).map((s) =>
+          s.toLowerCase().replace(/\.srs$/, "")
+        )
+      );
+      if (ids.has(preset.id.toLowerCase())) return true;
+    }
     if (rule.rule_type !== preset.rule_type) return false;
     const items = new Set(parseCustomRulePayloads(rule.rule_type, rule.payload));
     return preset.payloads.every((p) => items.has(p));

@@ -1,0 +1,84 @@
+name: Build Rule-Sets (SRS)
+
+# 自动将 main 分支 rulesets/src/*.json 编译为 sing-box 二进制 .srs 规则集，
+# 并以孤儿提交推送到独立的 `rulesets` 分支（零历史膨胀），供客户端通过 CDN 24h 自动拉取。
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "rulesets/**"
+      - "scripts/build_rulesets.py"
+      - ".github/workflows/build-rulesets.yml"
+  schedule:
+    # 每日北京时间 12:00（UTC 04:00）自动校验并刷新一次
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: build-rulesets
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    name: Compile & Publish .srs to rulesets branch
+    runs-on: ubuntu-latest
+    env:
+      SING_BOX_VERSION: "1.14.4"
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 设置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 下载 sing-box CLI (${{ env.SING_BOX_VERSION }})
+        run: |
+          set -euo pipefail
+          ARCHIVE="sing-box-${SING_BOX_VERSION}-linux-amd64.tar.gz"
+          URL="https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/${ARCHIVE}"
+          curl -fsSL "$URL" -o "/tmp/${ARCHIVE}"
+          tar -xzf "/tmp/${ARCHIVE}" -C /tmp
+          cp "/tmp/sing-box-${SING_BOX_VERSION}-linux-amd64/sing-box" ./sing-box
+          chmod +x ./sing-box
+          ./sing-box version
+
+      - name: 编译全部 .srs 规则集与 manifest.json
+        run: |
+          set -euo pipefail
+          python3 scripts/build_rulesets.py \
+            --sing-box ./sing-box \
+            --src-dir rulesets/src \
+            --catalog rulesets/catalog.json \
+            --out-dir dist-rulesets
+          ls -lh dist-rulesets | head -n 30
+
+      - name: 推送产物至独立 rulesets 孤儿分支
+        run: |
+          set -euo pipefail
+          cd dist-rulesets
+          git init -b rulesets
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "chore(rulesets): build $(date -u +'%Y-%m-%d %H:%M UTC') [skip ci]"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git push --force origin rulesets
+
+      - name: 刷新 jsDelivr CDN 缓存
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          REPO="${{ github.repository }}"
+          # 刷新 manifest.json 与全部 .srs 规则集缓存（单次失败不阻断流水线）
+          curl -fsS --max-time 10 "https://purge.jsdelivr.net/gh/${REPO}@rulesets/manifest.json" >/dev/null || true
+          for f in dist-rulesets/*.srs; do
+            name=$(basename "$f")
+            curl -fsS --max-time 10 "https://purge.jsdelivr.net/gh/${REPO}@rulesets/${name}" >/dev/null || true
+          done
+          echo "✅ jsDelivr 缓存刷新请求已发送"

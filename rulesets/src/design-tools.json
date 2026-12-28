@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "domain_suffix": [
+        "figma.com",
+        "canva.com",
+        "miro.com"
+      ]
+    }
+  ]
+}

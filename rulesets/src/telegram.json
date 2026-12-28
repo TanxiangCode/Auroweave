@@ -1,0 +1,18 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "domain_suffix": [
+        "telegram.org",
+        "telegram.me",
+        "t.me",
+        "tg.dev",
+        "telegra.ph",
+        "tdesktop.com",
+        "telesco.pe",
+        "cdn-telegram.org",
+        "fragment.com"
+      ]
+    }
+  ]
+}

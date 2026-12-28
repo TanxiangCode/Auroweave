@@ -1,0 +1,18 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "domain_suffix": [
+        "discord.com",
+        "discord.co",
+        "discord.gg",
+        "discord.new",
+        "discordapp.com",
+        "discordapp.net",
+        "discord.media",
+        "discordcdn.com",
+        "discordstatus.com"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "domain_suffix": [
+        "docker.com",
+        "docker.io",
+        "dockerhub.com",
+        "dockerstatic.com",
+        "gcr.io",
+        "pkg.dev",
+        "quay.io",
+        "mcr.microsoft.com",
+        "nvcr.io",
+        "cgr.dev",
+        "public.ecr.aws",
+        "k8s.io"
+      ]
+    }
+  ]
+}
