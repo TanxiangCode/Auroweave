@@ -45,6 +45,8 @@ def detect_sing_box_version(sing_box_bin: str) -> str:
             [sing_box_bin, "version"],
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
         )
         first_line = out.strip().splitlines()[0] if out.strip() else ""
@@ -53,7 +55,18 @@ def detect_sing_box_version(sing_box_bin: str) -> str:
         return "unknown"
 
 
+def ensure_utf8_stdio() -> None:
+    """在 Windows 默认 cp1252/gbk 控制台下强制切换 stdout/stderr 为 UTF-8，避免中文与符号触发 UnicodeEncodeError。"""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main() -> int:
+    ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Compile Auroweave sing-box .srs rule-sets")
     parser.add_argument("--sing-box", required=True, help="Path to sing-box executable")
     parser.add_argument("--src-dir", default="rulesets/src", help="Source JSON directory")
@@ -100,7 +113,7 @@ def main() -> int:
 
         out_srs = out_dir / f"{ruleset_id}.srs"
         cmd = [args.sing_box, "rule-set", "compile", str(src_file), "-o", str(out_srs)]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if res.returncode != 0:
             print(f"[build_rulesets] 编译失败 {ruleset_id}:\n{res.stderr or res.stdout}", file=sys.stderr)
             return res.returncode

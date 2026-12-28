@@ -25,6 +25,17 @@ vi.mock("@/composables/useToast", () => ({
   }),
 }));
 
+vi.mock("@/api/ipc/proxy", () => ({
+  getProxyGroups: vi.fn(async () => ({ success: true, data: [] })),
+  getGroupNodes: vi.fn(async () => ({ success: true, data: [] })),
+  selectGroupNode: vi.fn(async () => ({ success: true })),
+  setProxyMode: vi.fn(async () => ({ success: true })),
+  getProxyMode: vi.fn(async () => ({ success: true, data: "rule" })),
+  updateGroupConfig: vi.fn(async () => ({ success: true })),
+  getPipelineStatus: vi.fn(async () => ({ success: true, data: null })),
+  closeProxiedConnections: vi.fn(async () => ({ success: true })),
+}));
+
 vi.mock("@/api/ipc/unlock", () => ({
   runUnlockCheckSingle: vi.fn(),
   runUnlockCheckBatch: vi.fn(async () => ({ success: true })),

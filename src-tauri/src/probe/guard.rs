@@ -2191,7 +2191,10 @@ mod tests {
         assert_eq!(SUSPECT_RECHECK_STEP2_MS, 3_000);
 
         let table = Arc::new(RwLock::new(ProbeTable::new()));
-        let selector = Arc::new(AutoSelector::new(SelectorConfig::default(), table.clone()));
+        let selector = Arc::new(AutoSelector::new(
+            super::super::selector::SelectorConfig::default(),
+            table.clone(),
+        ));
         let guard = ActiveHealthGuard::new(HealthGuardConfig::default(), table, selector);
 
         *guard.last_suspect_detail.lock().unwrap() = Some((Some(504), 5_500));

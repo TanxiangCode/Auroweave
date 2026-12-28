@@ -2840,9 +2840,10 @@ mod tests {
             ex1.detail
         );
 
-        // 即使把 NodeB 的轻平面改得极快，冷却期内第 2 轮常规优选直接 HoldWindow，不再发预检
+        // 即使把 NodeB 的轻平面改得极快（清空表内热路径残留），冷却期内第 2 轮常规优选仍直接被冷却拦截，不再发预检
         {
             let mut tbl = table.write().await;
+            *tbl = ProbeTable::new();
             tbl.reset_to(&members, now);
             tbl.get_mut("NodeA").unwrap().record_success(400, now);
             tbl.get_mut("NodeB").unwrap().record_success(50, now);
@@ -2867,7 +2868,7 @@ mod tests {
         }
         let d3 = sel.run_once().await;
         assert!(
-            matches!(d3, Decision::Switch { to, emergency: true, .. } if to == "NodeB"),
+            matches!(d3, Decision::Switch { ref to, emergency: true, .. } if to == "NodeB"),
             "紧急故障转移必须穿透预检冷却，实际: {:?}",
             d3
         );
@@ -2933,7 +2934,7 @@ mod tests {
         }
         let d2 = sel.run_once().await;
         assert!(
-            matches!(d2, Decision::Switch { to, emergency: false, .. } if to == "NodeB"),
+            matches!(d2, Decision::Switch { ref to, emergency: false, .. } if to == "NodeB"),
             "活跃节点热路径明显劣化时必须放行预检并切换，实际: {:?}",
             d2
         );

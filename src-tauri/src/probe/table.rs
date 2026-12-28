@@ -2645,19 +2645,21 @@ mod empirical_timeout_tests {
         t.get_mut("B").unwrap().record_success(150, now);
 
         // light_score_for 不受 hot_rtt 影响，effective_score_for 取 max(light, hot)
-        assert_eq!(t.light_score_for("A", now, 300_000), Some((120, 120)));
-        assert_eq!(t.effective_score_for("A", now, 300_000), Some((360, 360)));
+        // （两者都会叠加相同的初始可靠性先验惩罚 rel）
+        let rel = t.get("A").unwrap().reliability_penalty_ms(now);
+        assert_eq!(t.light_score_for("A", now, 300_000), Some((120, 120 + rel)));
+        assert_eq!(t.effective_score_for("A", now, 300_000), Some((360, 360 + rel)));
 
         // 记录 A 刚切出：立即施加基础软惩罚 (+80ms)
         t.record_switch_out("A", now);
         assert_eq!(t.switch_out_penalty_ms("A", now), SWITCH_OUT_PENALTY_BASE_MS);
         assert_eq!(
             t.light_score_for("A", now, 300_000),
-            Some((120, 120 + SWITCH_OUT_PENALTY_BASE_MS))
+            Some((120, 120 + rel + SWITCH_OUT_PENALTY_BASE_MS))
         );
         assert_eq!(
             t.effective_score_for("A", now, 300_000),
-            Some((360, 360 + SWITCH_OUT_PENALTY_BASE_MS))
+            Some((360, 360 + rel + SWITCH_OUT_PENALTY_BASE_MS))
         );
 
         // 半程线性衰减至约 50%
@@ -2670,8 +2672,8 @@ mod empirical_timeout_tests {
 
         // current 口径方法绝不叠加切出惩罚，且 clear_switch_out / reset_to 必须清理
         t.record_switch_out("A", now);
-        assert_eq!(t.effective_score_for_current("A", now, 300_000), Some((360, 360)));
-        assert_eq!(t.light_score_for_current("A", now, 300_000), Some((120, 120)));
+        assert_eq!(t.effective_score_for_current("A", now, 300_000), Some((360, 360 + rel)));
+        assert_eq!(t.light_score_for_current("A", now, 300_000), Some((120, 120 + rel)));
         t.clear_switch_out("A");
         assert_eq!(t.switch_out_penalty_ms("A", now), 0);
 

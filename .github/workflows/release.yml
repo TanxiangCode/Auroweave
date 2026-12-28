@@ -108,6 +108,9 @@ jobs:
       - name: 单元测试
         run: npm run test:unit
 
+      - name: 构建前端产物（供 Rust 测试期 tauri::generate_context! 校验 frontendDist）
+        run: npm run build
+
       - name: Rust 测试
         run: npm run test:rust
         timeout-minutes: 25
@@ -202,6 +205,8 @@ jobs:
 
       - name: 编译最新预置 SRS 规则集并打包进应用资源
         shell: pwsh
+        env:
+          PYTHONUTF8: "1"
         run: |
           python scripts/build_rulesets.py `
             --sing-box src-tauri/sidecar-bin/windows-x64/sing-box.exe `
