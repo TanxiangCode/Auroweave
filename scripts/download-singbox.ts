@@ -185,10 +185,19 @@ function extractArchive(archivePath: string, extractDir: string, archiveType: 'z
   }
 
   if (archiveType === 'zip') {
-    // Windows 使用 PowerShell 的 Expand-Archive
-    execSync(`powershell -Command "Expand-Archive -Path '${archivePath}' -DestinationPath '${extractDir}' -Force"`, {
-      stdio: 'inherit',
-    });
+    // 优先用 Windows 10/11/Server 内置 bsdtar 解压 .zip（绕过 PowerShell 7 + .NET 9 下
+    // Expand-Archive 调用 ZipFileExtensions::ExtractToDirectory 重载报错的已知缺陷）；
+    // 不可用时再回退到 .NET ZipFile 两参数重载
+    try {
+      execSync(`tar -xf "${archivePath}" -C "${extractDir}"`, {
+        stdio: 'inherit',
+      });
+    } catch {
+      execSync(
+        `powershell -NoProfile -Command "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${archivePath}', '${extractDir}')"`,
+        { stdio: 'inherit' }
+      );
+    }
   } else {
     // macOS / Linux 使用 tar 命令
     execSync(`tar -xzf "${archivePath}" -C "${extractDir}"`, {
