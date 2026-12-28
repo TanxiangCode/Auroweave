@@ -2847,10 +2847,113 @@ async fn check_dns_fail_and_auto_refresh(
 }
 
 /// 启动后台订阅自动静默更新调度器
+/// 分流规则集（geosite-cn.srs / geoip-cn.srs）后台自动更新周期：24 小时
+const RULESET_AUTO_UPDATE_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
+/// 规则集文件 mtime 巡检节拍：10 分钟（仅本地 metadata 检查，零网络开销）
+const RULESET_CHECK_INTERVAL_MS: i64 = 10 * 60 * 1000;
+/// 规则集下载失败后的初始退避：30 分钟（指数退避，上限 6 小时）
+const RULESET_RETRY_BASE_MS: i64 = 30 * 60 * 1000;
+const RULESET_RETRY_MAX_MS: i64 = 6 * 60 * 60 * 1000;
+
+/// 判断本地规则集文件是否已过期或缺失
+fn is_ruleset_stale(mtime_ms: Option<i64>, now_ms: i64) -> bool {
+    match mtime_ms {
+        Some(ts) => now_ms.saturating_sub(ts) >= RULESET_AUTO_UPDATE_INTERVAL_MS,
+        None => true,
+    }
+}
+
+fn read_file_mtime_ms(path: &std::path::Path) -> Option<i64> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() <= 100 {
+        return None;
+    }
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+}
+
+/// 巡检并后台自动更新超过 24 小时未更新的 geosite-cn.srs / geoip-cn.srs
+///
+/// 原因：sing-box remote rule_set 的后台更新仅写入 cache.db，不会回写 initial_path，
+/// 且内核重启或主节点故障会导致 24h 计时重置或下载失败。由应用层每 24h 原子更新
+/// 磁盘上的 .srs 并重建配置，既保证规则集持续最新，也让界面展示的更新时间准确同步。
+async fn check_and_auto_update_rulesets(
+    app_handle: &AppHandle,
+    now_ms: i64,
+    retry_after: &mut i64,
+    fail_count: &mut u32,
+) {
+    if now_ms < *retry_after {
+        return;
+    }
+    let config_dir = crate::get_config_dir();
+    let geosite_stale = is_ruleset_stale(
+        read_file_mtime_ms(&config_dir.join("geosite-cn.srs")),
+        now_ms,
+    );
+    let geoip_stale = is_ruleset_stale(
+        read_file_mtime_ms(&config_dir.join("geoip-cn.srs")),
+        now_ms,
+    );
+    if !geosite_stale && !geoip_stale {
+        return;
+    }
+
+    let _ = fs::create_dir_all(&config_dir);
+    log::info!(
+        "[auto_updater] 分流规则集已超过 24h 未更新（geosite_stale={}, geoip_stale={}），开始后台更新...",
+        geosite_stale,
+        geoip_stale
+    );
+
+    let geosite_ok = if geosite_stale {
+        download_rule_set(&config_dir, "geosite-cn", RULE_SET_URL_GEOSITE_CN, true)
+            .await
+            .is_some()
+    } else {
+        true
+    };
+    let geoip_ok = if geoip_stale {
+        download_rule_set(&config_dir, "geoip-cn", RULE_SET_URL_GEOIP_CN, true)
+            .await
+            .is_some()
+    } else {
+        true
+    };
+
+    let any_updated = (geosite_stale && geosite_ok) || (geoip_stale && geoip_ok);
+    if any_updated {
+        if let Err(e) = crate::commands::settings::rebuild_config_from_settings(app_handle) {
+            log::warn!("[auto_updater] 规则集自动更新后重建配置失败: {}", e);
+        }
+    }
+
+    if geosite_ok && geoip_ok {
+        *fail_count = 0;
+        *retry_after = 0;
+        log::info!("[auto_updater] 分流规则集后台自动更新完成");
+    } else {
+        *fail_count = fail_count.saturating_add(1);
+        let shift = (*fail_count - 1).min(4);
+        let backoff = (RULESET_RETRY_BASE_MS.saturating_mul(1_i64 << shift)).min(RULESET_RETRY_MAX_MS);
+        *retry_after = now_ms + backoff;
+        log::warn!(
+            "[auto_updater] 分流规则集自动更新不完整（geosite_ok={}, geoip_ok={}，第 {} 次），将在 {} 分钟后重试",
+            geosite_ok,
+            geoip_ok,
+            *fail_count,
+            backoff / 60_000
+        );
+    }
+}
+
 /// 同拍附带订阅到期/流量告警检查（30 分钟节流，内部去重持久化不重复轰炸）
+/// 及分流规则集 24 小时后台自动更新
 pub fn start_auto_update_scheduler(app_handle: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        // 启动后 2 分钟做首次告警检查（避开启动高峰，给订阅加载留时间）
+        // 启动后 2 分钟做首次告警与规则集陈旧度检查（避开启动高峰，给订阅/代理加载留时间）
         tokio::time::sleep(tokio::time::Duration::from_secs(120)).await;
         crate::system::subscription_alert::check_subscription_alerts();
 
@@ -2863,6 +2966,10 @@ pub fn start_auto_update_scheduler(app_handle: AppHandle) {
             std::collections::HashMap::new();
         let mut last_alert_check_ms = chrono::Utc::now().timestamp_millis();
         let mut last_dns_check_ms = last_alert_check_ms;
+        // 设为 0 让首个 tick 立即检查一次规则集是否超过 24h 未更新
+        let mut last_ruleset_check_ms: i64 = 0;
+        let mut ruleset_retry_after: i64 = 0;
+        let mut ruleset_fail_count: u32 = 0;
 
         loop {
             interval.tick().await;
@@ -2926,6 +3033,17 @@ pub fn start_auto_update_scheduler(app_handle: AppHandle) {
             if now_ms - last_dns_check_ms >= DNS_FAIL_CHECK_INTERVAL_MS {
                 last_dns_check_ms = now_ms;
                 check_dns_fail_and_auto_refresh(&app_handle, &subs, now_ms).await;
+            }
+
+            if now_ms - last_ruleset_check_ms >= RULESET_CHECK_INTERVAL_MS {
+                last_ruleset_check_ms = now_ms;
+                check_and_auto_update_rulesets(
+                    &app_handle,
+                    now_ms,
+                    &mut ruleset_retry_after,
+                    &mut ruleset_fail_count,
+                )
+                .await;
             }
 
             if now_ms - last_alert_check_ms >= SUBSCRIPTION_ALERT_INTERVAL_MS {
