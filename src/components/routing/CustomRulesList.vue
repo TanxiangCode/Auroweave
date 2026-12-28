@@ -353,14 +353,13 @@
       </div>
     </div>
 
-    <!-- 独立常用规则组预设库弹窗 -->
+    <!-- 独立预置 SRS 规则集库弹窗 -->
     <RulePresetLibraryModal
       :visible="showPresetModal"
       :existing-rules="rules"
       :busy-keys="pendingPresetKeys"
       @close="showPresetModal = false"
       @quick-add="handlePresetQuickAdd"
-      @load-to-editor="handlePresetLoadToEditor"
       @bulk-add="handlePresetBulkAdd"
     />
   </div>
@@ -388,8 +387,6 @@ import {
   normalizeCustomRulePayload,
   getCustomRuleDisplayTitle,
   isValidCidrEntry,
-  findExistingRuleForPreset,
-  mergePresetPayloads,
 } from "@/utils/custom-rule-payload";
 
 const rules = ref<CustomRuleItem[]>([]);
@@ -575,62 +572,26 @@ function getMultiPlaceholder(type: string): string {
   }
 }
 
-function handlePresetLoadToEditor(payload: { preset: CustomRulePreset }) {
-  const { preset } = payload;
-  showPresetModal.value = false;
-  const existing = findExistingRuleForPreset(preset, rules.value);
-  if (existing) {
-    // 已有对应规则：沿用其原出站与启用态，合并预设新增条目，避免被预设库顶部出站覆盖或产生重复规则
-    isEditing.value = true;
-    formRule.value = {
-      id: existing.id,
-      name: existing.name || preset.name,
-      rule_type: existing.rule_type,
-      payload: mergePresetPayloads(existing.rule_type, existing.payload, preset.payloads),
-      outbound_tag: existing.outbound_tag,
-      enabled: existing.enabled,
-      description: existing.description || preset.description,
-    };
-  } else {
-    // 全新规则：出站独立回退编辑器默认值，不与预设库顶部的「一键添加出站」耦合
-    isEditing.value = false;
-    formRule.value = {
-      id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
-      name: preset.name,
-      rule_type: preset.rule_type,
-      payload: preset.payloads.join("\n"),
-      outbound_tag: "proxy",
-      enabled: true,
-      description: preset.description,
-    };
-  }
-  showModal.value = true;
-}
-
 async function handlePresetQuickAdd(payload: {
   preset: CustomRulePreset;
   outboundTag: string;
-  asRuleSet?: boolean;
 }) {
-  const { preset, outboundTag, asRuleSet } = payload;
+  const { preset, outboundTag } = payload;
   if (pendingPresetKeys.value.has(preset.id)) return;
   setPresetBusy(preset.id, true);
   try {
     const item: CustomRuleItem = {
       id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
-      name: asRuleSet ? `${preset.label}（云端规则集）` : preset.name,
-      rule_type: asRuleSet ? "rule_set" : preset.rule_type,
-      payload: asRuleSet ? preset.id : preset.payloads.join("\n"),
+      name: preset.name,
+      rule_type: "rule_set",
+      payload: preset.id,
       outbound_tag: outboundTag,
       enabled: true,
-      description: asRuleSet ? `${preset.description}（自动更新 SRS）` : preset.description,
+      description: `${preset.description}（内置 + 24h 自动更新 SRS）`,
     };
     const res = await addCustomRule(item);
     if (res.success) {
-      toast.success(
-        asRuleSet ? "云端规则集已订阅" : "预设规则组已添加",
-        `[${item.name}] → ${groupDisplayName(outboundTag)}`
-      );
+      toast.success("预置规则集已添加", `[${item.name}] → ${groupDisplayName(outboundTag)}`);
       await fetchData();
     } else {
       toast.error("添加预设失败", res.error || "未知异常");
@@ -640,13 +601,12 @@ async function handlePresetQuickAdd(payload: {
   }
 }
 
-/** 批量添加预设：一次性写入全部新规则，只触发一次配置重建与内核重载 */
+/** 批量添加预置 SRS 规则集：一次性写入全部新规则，只触发一次配置重建与内核重载 */
 async function handlePresetBulkAdd(payload: {
   presets: CustomRulePreset[];
   outboundTag: string;
-  asRuleSet?: boolean;
 }) {
-  const { presets, outboundTag, asRuleSet } = payload;
+  const { presets, outboundTag } = payload;
   if (presets.length === 0 || pendingPresetKeys.value.has("bulk")) return;
   setPresetBusy("bulk", true);
   try {
@@ -656,33 +616,26 @@ async function handlePresetBulkAdd(payload: {
       return;
     }
     const existing = latest.data;
+    const existingRsIds = new Set(
+      existing
+        .filter((r) => r.rule_type === "rule_set")
+        .flatMap((r) =>
+          parseCustomRulePayloads("rule_set", r.payload).map((s) =>
+            s.toLowerCase().replace(/\.srs$/, "")
+          )
+        )
+    );
     const stamp = Date.now().toString(36);
     const additions: CustomRuleItem[] = presets
-      .filter((preset) => {
-        if (asRuleSet) {
-          const rsIds = new Set(
-            existing
-              .filter((r) => r.rule_type === "rule_set")
-              .flatMap((r) => parseCustomRulePayloads("rule_set", r.payload).map((s) => s.toLowerCase()))
-          );
-          return !rsIds.has(preset.id.toLowerCase());
-        }
-        // 二次校验：避免弹窗打开期间其他操作已添加同组
-        const items = new Set(
-          existing
-            .filter((r) => r.rule_type === preset.rule_type)
-            .flatMap((r) => parseCustomRulePayloads(r.rule_type, r.payload))
-        );
-        return !preset.payloads.every((p) => items.has(p));
-      })
+      .filter((preset) => !existingRsIds.has(preset.id.toLowerCase()))
       .map((preset, idx) => ({
         id: `${stamp}${idx}${Math.random().toString(36).slice(2, 5)}`,
-        name: asRuleSet ? `${preset.label}（云端规则集）` : preset.name,
-        rule_type: asRuleSet ? "rule_set" : preset.rule_type,
-        payload: asRuleSet ? preset.id : preset.payloads.join("\n"),
+        name: preset.name,
+        rule_type: "rule_set",
+        payload: preset.id,
         outbound_tag: outboundTag,
         enabled: true,
-        description: asRuleSet ? `${preset.description}（自动更新 SRS）` : preset.description,
+        description: `${preset.description}（内置 + 24h 自动更新 SRS）`,
       }));
     if (additions.length === 0) {
       toast.info("无需添加", "所选规则组已全部存在");

@@ -28,6 +28,8 @@ sidecar-bin/
 src-tauri/sidecar-bin/
 !sidecar-bin/.gitkeep
 !src-tauri/sidecar-bin/.gitkeep
+src-tauri/bundled-rulesets/*
+!src-tauri/bundled-rulesets/.gitkeep
 
 # ============================================================
 # 日志

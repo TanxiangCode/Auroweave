@@ -95,6 +95,16 @@ jobs:
           test -x "src-tauri/sidecar-bin/macos-arm64/sing-box" \
             || (echo "::error::内核不可执行，检查 download:sing-box"; exit 1)
 
+      - name: 编译最新预置 SRS 规则集并打包进应用资源
+        run: |
+          set -euo pipefail
+          python3 scripts/build_rulesets.py \
+            --sing-box src-tauri/sidecar-bin/macos-arm64/sing-box \
+            --src-dir rulesets/src \
+            --catalog rulesets/catalog.json \
+            --out-dir src-tauri/bundled-rulesets
+          ls -lh src-tauri/bundled-rulesets | head -n 15
+
       - name: 单元测试
         run: npm run test:unit
 
@@ -189,6 +199,16 @@ jobs:
             exit 1
           }
           Get-Item $bin | Format-List Name, Length
+
+      - name: 编译最新预置 SRS 规则集并打包进应用资源
+        shell: pwsh
+        run: |
+          python scripts/build_rulesets.py `
+            --sing-box src-tauri/sidecar-bin/windows-x64/sing-box.exe `
+            --src-dir rulesets/src `
+            --catalog rulesets/catalog.json `
+            --out-dir src-tauri/bundled-rulesets
+          Get-ChildItem src-tauri/bundled-rulesets | Select-Object -First 15
 
       - name: 构建 Windows 安装包 (NSIS)
         env:

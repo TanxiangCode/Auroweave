@@ -152,6 +152,38 @@ fn bundled_resources_core_dirs(exe_path: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+/// 推导应用包内随附的预编译 `.srs` 规则集目录（macOS `.app/Contents/Resources/rulesets`，
+/// Windows/Linux `<exe_dir>/rulesets`，以及本地开发目录 `src-tauri/bundled-rulesets`）
+pub fn find_bundled_ruleset(file_stem: &str) -> Option<PathBuf> {
+    let filename = format!("{}.srs", file_stem);
+    let mut dirs = Vec::new();
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(contents_dir) = exe_path.parent().and_then(|p| p.parent()) {
+                if contents_dir.file_name().and_then(|n| n.to_str()) == Some("Contents") {
+                    dirs.push(contents_dir.join("Resources").join("rulesets"));
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some(exe_dir) = exe_path.parent() {
+                dirs.push(exe_dir.join("rulesets"));
+            }
+        }
+    }
+
+    // 本地开发环境回退目录
+    dirs.push(PathBuf::from("src-tauri/bundled-rulesets"));
+    dirs.push(PathBuf::from("bundled-rulesets"));
+
+    dirs.into_iter()
+        .map(|d| d.join(&filename))
+        .find(|p| p.is_file())
+}
+
 /// 在给定目录列表中按顺序定位最新的内核本体（命中首个非空目录后即返回）
 fn latest_core_in_dirs(dirs: &[PathBuf]) -> Option<(PathBuf, SystemTime)> {
     for dir in dirs {

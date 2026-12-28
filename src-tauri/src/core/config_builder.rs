@@ -116,8 +116,38 @@ pub fn resolve_custom_rule_set_entry(
     })
 }
 
-/// 收集所有已启用且本地 `.srs` 缓存就绪的自定义规则集定义，供 `route.rule_set` 注入。
-/// 本地文件尚未拉取时不注入，避免离线或分支尚未首次构建时阻断 sing-box 启动。
+/// 若用户配置目录中尚无指定 `.srs` 缓存，尝试从应用打包随附的内置 `rulesets/` 目录复制到本地缓存（离线兜底）
+fn seed_custom_ruleset_from_bundle(resolved: &ResolvedCustomRuleSet) -> bool {
+    if resolved.local_path.exists() {
+        return true;
+    }
+    let Some(bundled) = crate::core_paths::find_bundled_ruleset(&resolved.file_stem) else {
+        return false;
+    };
+    if let Some(parent) = resolved.local_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match std::fs::copy(&bundled, &resolved.local_path) {
+        Ok(_) => {
+            log::info!(
+                "[config] 已从应用内置预置规则集初始化 {}.srs（离线兜底就绪，联网后将自动更新）",
+                resolved.file_stem
+            );
+            true
+        }
+        Err(e) => {
+            log::warn!(
+                "[config] 复制内置规则集 {} 失败: {}",
+                resolved.file_stem,
+                e
+            );
+            false
+        }
+    }
+}
+
+/// 收集所有已启用且本地 `.srs` 缓存就绪（或可从内置资源初始化）的自定义规则集定义，供 `route.rule_set` 注入。
+/// 本地文件与内置资源均不存在时不注入，避免离线或分支尚未首次构建时阻断 sing-box 启动。
 pub fn collect_available_custom_rule_sets(
     config_dir: &std::path::Path,
     has_proxy: bool,
@@ -136,7 +166,7 @@ pub fn collect_available_custom_rule_sets(
             let Some(resolved) = resolve_custom_rule_set_entry(&item, config_dir) else {
                 continue;
             };
-            if !resolved.local_path.exists() {
+            if !seed_custom_ruleset_from_bundle(&resolved) {
                 continue;
             }
             if tags.insert(resolved.tag.clone()) {
@@ -2039,7 +2069,7 @@ pub fn build_full_route_rules_filtered(
                 let available_tags: Vec<String> = payloads
                     .iter()
                     .filter_map(|item| resolve_custom_rule_set_entry(item, &config_dir))
-                    .filter(|rs| rs.local_path.exists())
+                    .filter(|rs| seed_custom_ruleset_from_bundle(rs))
                     .map(|rs| rs.tag)
                     .collect();
                 if !available_tags.is_empty() {

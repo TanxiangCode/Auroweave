@@ -31,9 +31,9 @@
 ### Added（自建 SRS 规则集、安全审计一键收录与双平台自动发布）
 
 - **自建 `.srs` 规则集编译流水线与客户端 `rule_set` 支持**（`rulesets/src/*.json`、`scripts/build_rulesets.py`、`.github/workflows/build-rulesets.yml`、`src-tauri/src/core/config_builder.rs`、`src-tauri/src/commands/routing.rs`、`src-tauri/src/commands/subscription.rs`、`src/components/routing/`）：
-  - 将 50 组预设规则导出为标准 sing-box `version: 2` 规则源，提交变更或每日定时由 GitHub Actions 编译为二进制 `.srs` 与 `manifest.json` 推送到独立孤儿分支 `rulesets`，并自动刷新 jsDelivr CDN 缓存；
-  - 自定义分流规则新增 `rule_set` 类型，支持填写自建短名（如 `gemini`、`openai`）或任意 `https://...srs` 链接，自动按需下载缓存至 `config/rulesets/` 并接入 24 小时后台自动更新；离线或缓存未就绪时安全降级跳过注入，绝不阻断内核启动；
-  - 预设库弹窗新增「云端 SRS 自动更新」开关，支持一键或批量以云端 `.srs` 形式订阅预设规则组。
+  - 将 50 组预设规则统一收敛至仓库真源 `rulesets/src/*.json` 与 `rulesets/catalog.json`，**彻底删除前端写死的 329 条硬编码域名/IP**；提交变更或每日定时由 GitHub Actions 编译 `.srs` 与 `manifest.json` 推送到独立孤儿分支 `rulesets` 并刷新 jsDelivr CDN 缓存；
+  - 双平台打包时自动编译最新 `.srs` 随安装包内置（`src-tauri/bundled-rulesets/` → `rulesets/`）；客户端首次启用预置规则集时自动从内置资源离线兜底初始化，联网后每 24 小时自动从远端更新；
+  - 自定义分流规则新增 `rule_set` 类型，支持填写预置规则集短名（如 `gemini`、`openai`）或任意 `https://...srs` 链接，预设库弹窗全面切换为预置 SRS 一键/批量订阅。
 - **安全审计卡片「一键收录域名到自定义规则组」**（`src/components/audit/SemanticRuleCard.vue`、`src/components/audit/QuickCaptureRuleModal.vue`、`src/views/AuditView/index.vue`）：
   - 为每条带真实域名的连接卡片新增「+ 收录」快捷入口，支持切换当前精准域名或提取主域名后缀（`extractParentDomain`），一键去重追加到已有自定义域名规则组或新建规则组，保存后自动重载内核生效。
 - **GitHub Actions 双平台自动打包与发布**（`.github/workflows/release.yml`）：

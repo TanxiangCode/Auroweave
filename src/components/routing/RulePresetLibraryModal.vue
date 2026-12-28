@@ -6,8 +6,8 @@
         <div class="header-title-group">
           <BaseIcon name="Layers" :size="16" class="header-icon" />
           <div>
-            <h3>常用规则组预设库</h3>
-            <p class="header-sub">顶部出站用于一键/批量添加；「载入编辑」独立选择出站或沿用已有规则出站</p>
+            <h3>预置规则集库 (SRS)</h3>
+            <p class="header-sub">安装包内置最新预置规则集（离线可用），联网后每 24 小时自动同步云端更新</p>
           </div>
         </div>
         <button class="btn-close" title="关闭" @click="$emit('close')">
@@ -22,23 +22,15 @@
           <input
             v-model="searchQuery"
             type="text"
-            placeholder="搜索预设名称、域名或描述（如 github、gemini、netflix）..."
+            placeholder="搜索规则集名称、标识或描述（如 github、gemini、netflix）..."
           />
           <button v-if="searchQuery" class="btn-clear-input" @click="searchQuery = ''">
             <BaseIcon name="X" :size="12" />
           </button>
         </div>
 
-        <label
-          class="srs-mode-toggle"
-          title="开启后以云端 .srs 规则集形式订阅，客户端每 24 小时自动同步最新规则；关闭则写入本地可编辑域名列表"
-        >
-          <input v-model="subscribeAsRuleSet" type="checkbox" />
-          <span>云端 SRS 自动更新</span>
-        </label>
-
         <div class="target-outbound-wrap">
-          <span class="target-label">一键添加出站</span>
+          <span class="target-label">目标出站</span>
           <OutboundSelector
             :model-value="targetOutbound"
             @change="val => (targetOutbound = val)"
@@ -94,7 +86,7 @@
                   <BaseIcon :name="selection.has(preset.id) ? 'Check' : 'Square'" :size="13" />
                 </button>
                 <span class="preset-name">{{ preset.label }}</span>
-                <span class="preset-count-badge">{{ preset.payloads.length }} 项</span>
+                <span class="preset-count-badge">{{ preset.item_count }} 项</span>
               </div>
               <span v-if="addedMap.get(preset.id)" class="preset-added-badge">
                 <BaseIcon name="Check" :size="10" /> 已添加
@@ -104,53 +96,21 @@
             <p class="preset-desc">{{ preset.description }}</p>
 
             <div class="preset-domains-preview">
-              <span
-                v-for="domain in visibleDomains(preset)"
-                :key="domain"
-                class="domain-chip"
-              >
-                {{ domain }}
-              </span>
-              <button
-                v-if="preset.payloads.length > 4"
-                type="button"
-                class="domain-more-btn"
-                @click="toggleExpand(preset.id)"
-              >
-                {{ expandedIds.has(preset.id) ? "收起" : `+${preset.payloads.length - 4} 展开全部` }}
-              </button>
-            </div>
-
-            <div
-              v-if="!addedMap.get(preset.id) && (overlapMap.get(preset.id)?.length || 0) > 0"
-              class="preset-overlap-warn"
-              :title="overlapTitle(preset)"
-            >
-              <BaseIcon name="AlertTriangle" :size="11" />
-              <span>
-                与已有规则重叠 {{ overlapCount(preset) }} 项（{{ overlapRuleNames(preset) }}），追加后重叠域名仍按已有规则先命中
-              </span>
+              <span class="domain-chip">{{ preset.id }}.srs</span>
+              <span class="domain-chip">{{ preset.source_rule_type === 'ip_cidr' ? 'IP 网段集' : '域名规则集' }}</span>
+              <span class="domain-chip">24h 自动更新</span>
             </div>
 
             <div class="preset-card-actions">
               <button
                 type="button"
-                class="btn-preset-edit"
-                title="在规则编辑器中调整域名与出站（若已有同名规则将沿用原出站并合并新增条目）"
-                :disabled="isBusy('editor:' + preset.id)"
-                @click="$emit('load-to-editor', { preset })"
-              >
-                <BaseIcon name="Edit2" :size="12" /> 载入编辑
-              </button>
-              <button
-                type="button"
                 class="btn-preset-add"
                 :disabled="addedMap.get(preset.id) || isBusy(preset.id)"
-                :title="addedMap.get(preset.id) ? '该规则组已添加，可直接在列表中调整出站或顺序' : subscribeAsRuleSet ? '订阅云端 SRS 规则集并热重载（24h 自动更新）' : '直接添加到自定义分流规则并热重载'"
-                @click="$emit('quick-add', { preset, outboundTag: targetOutbound, asRuleSet: subscribeAsRuleSet })"
+                :title="addedMap.get(preset.id) ? '该规则集已添加，可直接在列表中调整出站或顺序' : '添加此预置 SRS 规则集并立即生效（自动更新）'"
+                @click="$emit('quick-add', { preset, outboundTag: targetOutbound })"
               >
                 <BaseIcon name="Plus" :size="12" />
-                {{ isBusy(preset.id) ? "添加中..." : addedMap.get(preset.id) ? "已添加" : subscribeAsRuleSet ? "订阅 SRS" : "一键添加" }}
+                {{ isBusy(preset.id) ? "添加中..." : addedMap.get(preset.id) ? "已添加" : "一键添加" }}
               </button>
             </div>
           </div>
@@ -160,8 +120,8 @@
       <!-- 批量选择操作条 -->
       <div v-if="selectedPresets.length > 0" class="preset-bulk-bar">
         <span class="bulk-info">
-          已选 <strong>{{ selectedPresets.length }}</strong> 组，共
-          {{ selectedPresets.reduce((sum, p) => sum + p.payloads.length, 0) }} 项域名 → {{ targetOutbound }}
+          已选 <strong>{{ selectedPresets.length }}</strong> 个规则集，共
+          {{ selectedPresets.reduce((sum, p) => sum + p.item_count, 0) }} 项规则 → {{ targetOutbound }}
         </span>
         <div class="bulk-actions">
           <button type="button" class="btn-bulk-clear" @click="clearSelection">清空选择</button>
@@ -187,12 +147,10 @@ import OutboundSelector from "./OutboundSelector.vue";
 import {
   CUSTOM_RULE_PRESETS,
   CUSTOM_RULE_PRESET_CATEGORIES,
-  computePresetOverlaps,
   isPresetAdded,
   type CustomRulePreset,
   type CustomRulePresetCategory,
   type ExistingCustomRuleLike,
-  type PresetOverlapInfo,
 } from "@/utils/custom-rule-payload";
 
 const props = defineProps<{
@@ -203,25 +161,20 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: "close"): void;
-  (e: "quick-add", payload: { preset: CustomRulePreset; outboundTag: string; asRuleSet?: boolean }): void;
-  (e: "load-to-editor", payload: { preset: CustomRulePreset }): void;
-  (e: "bulk-add", payload: { presets: CustomRulePreset[]; outboundTag: string; asRuleSet?: boolean }): void;
+  (e: "quick-add", payload: { preset: CustomRulePreset; outboundTag: string }): void;
+  (e: "bulk-add", payload: { presets: CustomRulePreset[]; outboundTag: string }): void;
 }>();
 
 const searchQuery = ref("");
 const activeCategory = ref<"all" | CustomRulePresetCategory>("all");
 const targetOutbound = ref("proxy");
-const subscribeAsRuleSet = ref(false);
 const selection = ref<Set<string>>(new Set());
-const expandedIds = ref<Set<string>>(new Set());
 
-// 每次打开弹窗重置选择与展开状态，避免跨会话残留
 watch(
   () => props.visible,
   (open) => {
     if (!open) {
       selection.value = new Set();
-      expandedIds.value = new Set();
     }
   }
 );
@@ -230,14 +183,6 @@ const addedMap = computed(() => {
   const map = new Map<string, boolean>();
   for (const preset of CUSTOM_RULE_PRESETS) {
     map.set(preset.id, isPresetAdded(preset, props.existingRules));
-  }
-  return map;
-});
-
-const overlapMap = computed(() => {
-  const map = new Map<string, PresetOverlapInfo[]>();
-  for (const preset of CUSTOM_RULE_PRESETS) {
-    map.set(preset.id, computePresetOverlaps(preset, props.existingRules));
   }
   return map;
 });
@@ -260,10 +205,10 @@ const filteredPresets = computed(() => {
   if (q) {
     list = list.filter(
       (p) =>
+        p.id.toLowerCase().includes(q) ||
         p.label.toLowerCase().includes(q) ||
         p.name.toLowerCase().includes(q) ||
-        p.description.toLowerCase().includes(q) ||
-        p.payloads.some((d) => d.toLowerCase().includes(q))
+        p.description.toLowerCase().includes(q)
     );
   }
   return list;
@@ -306,43 +251,11 @@ function clearSelection() {
   selection.value = new Set();
 }
 
-function toggleExpand(id: string) {
-  const next = new Set(expandedIds.value);
-  if (next.has(id)) next.delete(id);
-  else next.add(id);
-  expandedIds.value = next;
-}
-
-function visibleDomains(preset: CustomRulePreset): string[] {
-  return expandedIds.value.has(preset.id) ? preset.payloads : preset.payloads.slice(0, 4);
-}
-
-function overlapInfos(preset: CustomRulePreset): PresetOverlapInfo[] {
-  return overlapMap.value.get(preset.id) || [];
-}
-
-function overlapCount(preset: CustomRulePreset): number {
-  return overlapInfos(preset).reduce((sum, info) => sum + info.count, 0);
-}
-
-function overlapRuleNames(preset: CustomRulePreset): string {
-  const names = overlapInfos(preset).map((i) => i.ruleName);
-  if (names.length <= 2) return names.join("、");
-  return `${names.slice(0, 2).join("、")} 等 ${names.length} 条`;
-}
-
-function overlapTitle(preset: CustomRulePreset): string {
-  return overlapInfos(preset)
-    .map((i) => `${i.ruleName}：${i.count} 项（如 ${i.sample.join(", ")}）`)
-    .join("\n");
-}
-
 function handleBulkAdd() {
   if (selectedPresets.value.length === 0) return;
   emit("bulk-add", {
     presets: selectedPresets.value,
     outboundTag: targetOutbound.value,
-    asRuleSet: subscribeAsRuleSet.value,
   });
 }
 </script>

@@ -40,7 +40,8 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "sidecar-bin/": "sidecar-bin/"
+      "sidecar-bin/": "sidecar-bin/",
+      "bundled-rulesets/": "rulesets/"
     },
     "macOS": {
       "minimumSystemVersion": "10.15"
