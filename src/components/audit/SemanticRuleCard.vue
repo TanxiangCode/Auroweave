@@ -70,15 +70,27 @@
       </div>
     </div>
 
-    <!-- 右侧：出站链路与流量速率元数据 -->
+    <!-- 右侧：出站链路、一键收录与流量速率元数据 -->
     <div class="card-right">
-      <div class="outbound-pill" :class="record.type" :title="outboundTooltip">
-        <span class="outbound-icon">
-          <BaseIcon v-if="record.type === 'direct'" name="Zap" :size="12" />
-          <BaseIcon v-else-if="record.type === 'blocked'" name="ShieldAlert" :size="12" />
-          <BaseIcon v-else name="Send" :size="12" />
-        </span>
-        <span class="outbound-name">{{ outboundDisplayName }}</span>
+      <div class="right-top-row">
+        <button
+          v-if="canCaptureDomain"
+          type="button"
+          class="quick-capture-btn"
+          :title="`一键收录 ${record.domain} 到自定义分流规则组`"
+          @click.stop="$emit('capture-domain', record)"
+        >
+          <BaseIcon name="Plus" :size="11" />
+          <span>收录</span>
+        </button>
+        <div class="outbound-pill" :class="record.type" :title="outboundTooltip">
+          <span class="outbound-icon">
+            <BaseIcon v-if="record.type === 'direct'" name="Zap" :size="12" />
+            <BaseIcon v-else-if="record.type === 'blocked'" name="ShieldAlert" :size="12" />
+            <BaseIcon v-else name="Send" :size="12" />
+          </span>
+          <span class="outbound-name">{{ outboundDisplayName }}</span>
+        </div>
       </div>
 
       <div class="traffic-metrics" v-if="record.download_bytes > 0 || record.upload_bytes > 0">
@@ -114,7 +126,15 @@ const proxyStore = useProxyStore();
 
 defineEmits<{
   (e: "select", record: SemanticAuditRecord): void;
+  (e: "capture-domain", record: SemanticAuditRecord): void;
 }>();
+
+/** 仅对带有效域名（非纯 IPv4/IPv6）的连接显示一键收录入口 */
+const canCaptureDomain = computed(() => {
+  const d = (props.record.domain || "").trim();
+  if (!d || !d.includes(".") || d.includes(":")) return false;
+  return !/^\d{1,3}(\.\d{1,3}){3}$/.test(d);
+});
 
 /** 是否具备瞬时速率 */
 const hasSpeed = computed(() => (props.record.download_speed || 0) > 0 || (props.record.upload_speed || 0) > 0);
@@ -452,5 +472,35 @@ function getBadgeClass(badge: string): string {
 .time-stamp {
   font-size: 10px;
   color: var(--text-tertiary);
+}
+
+.right-top-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.quick-capture-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border-normal);
+  background: var(--surface-raised);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  cursor: pointer;
+  opacity: 0.72;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+}
+
+.semantic-rule-card:hover .quick-capture-btn,
+.quick-capture-btn:hover {
+  opacity: 1;
+  border-color: var(--accent-primary, #38bdf8);
+  color: var(--accent-primary, #38bdf8);
+  background: rgba(56, 189, 248, 0.1);
 }
 </style>

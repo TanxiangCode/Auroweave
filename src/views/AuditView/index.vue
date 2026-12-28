@@ -14,6 +14,7 @@ import BaseIcon from "@/components/common/BaseIcon.vue";
 import AuditOverviewBanner from "@/components/audit/AuditOverviewBanner.vue";
 import AuditFilterToolbar, { type AuditSortMode } from "@/components/audit/AuditFilterToolbar.vue";
 import SemanticRuleCard from "@/components/audit/SemanticRuleCard.vue";
+import QuickCaptureRuleModal from "@/components/audit/QuickCaptureRuleModal.vue";
 import ConnectionTable from "@/components/audit/ConnectionTable.vue";
 import ConnectionDetailDrawer from "@/components/audit/ConnectionDetailDrawer.vue";
 import RawLogStream from "@/components/audit/RawLogStream.vue";
@@ -191,8 +192,14 @@ const sortedRecords = computed(() => {
   return sorted;
 });
 
+const captureTarget = ref<SemanticAuditRecord | null>(null);
+
 function handleSelectRecord(record: SemanticAuditRecord) {
   selectedRecord.value = record;
+}
+
+function handleCaptureDomain(record: SemanticAuditRecord) {
+  captureTarget.value = record;
 }
 
 function handleMouseEnter() {
@@ -303,6 +310,7 @@ function handleMouseLeave() {
             :key="rec.id"
             :record="rec"
             @select="handleSelectRecord"
+            @capture-domain="handleCaptureDomain"
           />
         </div>
       </div>
@@ -329,6 +337,12 @@ function handleMouseLeave() {
       :is-active="selectedRecord ? activeIdSet.has(selectedRecord.id) : false"
       @close="selectedRecord = null"
       @disconnect="handleCloseConnection"
+    />
+
+    <!-- 一键收录域名到自定义分流规则弹窗 -->
+    <QuickCaptureRuleModal
+      :record="captureTarget"
+      @close="captureTarget = null"
     />
   </div>
 </template>
