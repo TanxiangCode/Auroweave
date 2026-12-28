@@ -75,6 +75,7 @@ export const CUSTOM_RULE_PRESETS: CustomRulePreset[] = [
       "geller-pa.googleapis.com",
       "antigravity.google",
       "antigravity.google.com",
+      "www.googleapis.com",
       "oauth2.googleapis.com",
       "accounts.google.com",
     ],
