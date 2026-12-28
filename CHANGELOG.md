@@ -26,6 +26,33 @@
 
 > 尚未发布的改动将在此累积。
 
+## [0.11.0] - 2026-12-28
+
+### Added（自建 SRS 规则集、安全审计一键收录与双平台自动发布）
+
+- **自建 `.srs` 规则集编译流水线与客户端 `rule_set` 支持**（`rulesets/src/*.json`、`scripts/build_rulesets.py`、`.github/workflows/build-rulesets.yml`、`src-tauri/src/core/config_builder.rs`、`src-tauri/src/commands/routing.rs`、`src-tauri/src/commands/subscription.rs`、`src/components/routing/`）：
+  - 将 50 组预设规则导出为标准 sing-box `version: 2` 规则源，提交变更或每日定时由 GitHub Actions 编译为二进制 `.srs` 与 `manifest.json` 推送到独立孤儿分支 `rulesets`，并自动刷新 jsDelivr CDN 缓存；
+  - 自定义分流规则新增 `rule_set` 类型，支持填写自建短名（如 `gemini`、`openai`）或任意 `https://...srs` 链接，自动按需下载缓存至 `config/rulesets/` 并接入 24 小时后台自动更新；离线或缓存未就绪时安全降级跳过注入，绝不阻断内核启动；
+  - 预设库弹窗新增「云端 SRS 自动更新」开关，支持一键或批量以云端 `.srs` 形式订阅预设规则组。
+- **安全审计卡片「一键收录域名到自定义规则组」**（`src/components/audit/SemanticRuleCard.vue`、`src/components/audit/QuickCaptureRuleModal.vue`、`src/views/AuditView/index.vue`）：
+  - 为每条带真实域名的连接卡片新增「+ 收录」快捷入口，支持切换当前精准域名或提取主域名后缀（`extractParentDomain`），一键去重追加到已有自定义域名规则组或新建规则组，保存后自动重载内核生效。
+- **GitHub Actions 双平台自动打包与发布**（`.github/workflows/release.yml`）：
+  - 扩展发布工作流为 **macOS arm64 + Windows x64** 双平台并行构建，自动生成包含 `darwin-aarch64` 与 `windows-x86_64` 的统一 `latest.json` 并从 `CHANGELOG.md` 提取当期变更说明发布 GitHub Release；
+  - macOS CI 构建强制采用 ad-hoc 签名（`APPLE_SIGNING_IDENTITY: "-"`），不依赖或嵌入任何个人 Apple 开发者证书或个人信息。
+- **分流规则集 24 小时后台自动更新**（`src-tauri/src/commands/subscription.rs`）：
+  - 应用层 `start_auto_update_scheduler` 新增内置 `geosite-cn.srs` / `geoip-cn.srs` 与自定义 `.srs` 的 24h 陈旧度巡检、原子下载与指数退避重试，更新后自动重建配置并刷新界面时间显示。
+- **首页能量核心 3D WebGL 视觉升级**（`src/components/dashboard/EnergyCore.vue`、`src/views/DashboardView/index.vue`）：
+  - 升级为 340px 多维声波光弦 WebGL 3D 动效，配等大上下行悬浮速率 HUD，并针对 Windows WebView2 / macOS WKWebView 补齐 `webglcontextlost` 自动重建与优雅降级，消除白块/哭脸占位。
+
+### Fixed（稳定性、探测守卫与界面修复）
+
+- **重平面批量测速期间死节点无法自动切换**（`src-tauri/src/core/probe/`、`src-tauri/src/core/speedtest/scheduler.rs`）：
+  - 新增 `switching_suspend()` 守卫与 `run_emergency_failover()` 紧急故障转移，防止重平面批量测速挂起期间健康守卫被完全锁死在失效节点上。
+- **Vue 3.6 Vapor + `<KeepAlive>` 首次挂载不触发 `onActivated` 导致页面空白**（`src/views/`）：
+  - 补齐首挂激活初始化逻辑，修复首次切入分流/审计/节点等页面偶发空白问题。
+- **Gemini 预设域名补齐与安全审计规则标签精简**（`src/utils/custom-rule-payload.ts`、`src/components/audit/SemanticRuleCard.vue`）：
+  - Gemini 预设新增 `www.googleapis.com`；审计卡片规则徽章精简冗余 `=> route(...)` 并限制单行省略宽度。
+
 ### Changed（解锁检测引擎同步 2026-12 官方政策与上游判据）
 
 - **Gemini 地区分级同步 2026-12 全球免费 Tasks 放开政策**（`src-tauri/src/core/unlock_check.rs`）：

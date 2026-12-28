@@ -248,19 +248,27 @@ npm run version:check                                 # 校验全部一致（漂
 
 - `0.y.0`：新增功能、架构演进、里程碑交付（哪怕只是内部能力）
 - `0.y.z`：仅缺陷修复、文案与样式调整
-- **每一次缺陷修复都要升版本，且与修复本身落在同一次提交里**——不要攒到发版再补。
-  历史上正是"先修完再说"导致 202 个提交长期没有对应版本条目
+- **每一次功能交付或缺陷修复都必须同步更新 `CHANGELOG.md` 与版本号**——不要攒到发版前才集中补账。
+  历史上正是"先改完再说"导致大量提交长期没有对应版本条目与变更记录：
+  - 功能开发中的中间提交：至少将改动写入 `CHANGELOG.md` 的 `## [Unreleased]` 区块；
+  - 缺陷修复或里程碑收口提交：必须同步执行 `npm run version:set -- <x.y.z>`、更新两处锁文件（`package-lock.json` 与 `Cargo.lock`），并将 `CHANGELOG.md` 的 `[Unreleased]` 归档为 `## [x.y.z] - YYYY-MM-DD`；
+  - AI 助手或开发者在完成任务准备提交前，应主动检查 `CHANGELOG.md` 与版本号是否已同步更新。
 - 边界说明：`version:check` 只比对**各处的版本号是否一致**，它看不见
   「这次修复有没有升版」。所以这条规则目前靠人守，配套的两道闸是
   `tests/unit/app-version.test.ts`（界面版本号必须等于真源）与
   CHANGELOG 的条目必须能对上提交哈希
 
+**GitHub Actions 自动打包签名规范**：
+
+- 推送 `v<x.y.z>` tag（或手动触发 `Release` workflow）后，CI 会并行构建 **macOS arm64** 与 **Windows x64** 双平台产物并自动创建 GitHub Release；
+- **macOS 打包严禁使用个人 Apple 开发者证书、Apple ID 或个人信息**，工作流统一使用 ad-hoc 签名（`APPLE_SIGNING_IDENTITY: "-"`）。
+
 发版流程：
 
 1. `npm run version:set -- <x.y.z>` + 上面两条派生命令
-2. 在 `CHANGELOG.md` 把 `[Unreleased]` 内容归入新的 `## [x.y.z]` 条目并写日期
+2. 在 `CHANGELOG.md` 把 `[Unreleased]` 内容归入新的 `## [x.y.z] - YYYY-MM-DD` 条目并保留顶部空的 `## [Unreleased]`
 3. `npm run version:check` 确认全部一致
-4. `git tag -a v<x.y.z> -m "..."` 并推送
+4. `git tag -a v<x.y.z> -m "Release v<x.y.z>"` 并推送（自动触发双平台打包发布）
 
 > **注意**：本仓库在 2026-09-27 之前**从未打过 tag**，`0.1.1` 之后的 202 个提交
 > 长期未记录在 CHANGELOG 中。当天已按 `TASK.md` 里程碑与提交聚类补全
