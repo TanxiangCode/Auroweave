@@ -44,6 +44,13 @@
   --status-warning: #fbbf24;                 /* 暂停黄 */
   --status-danger: #f87171;                  /* 危险红 */
 
+  /* --- 上下行流量语义色（全局统一：首页监控、累计流量、安全审计、流量统计） ---
+     避开危险红（阻断/告警）与直连绿，与全息青（代理徽章）拉开层次，兼顾暗底对比度 */  
+  --traffic-down: #38bdf8;                   /* 下行天青蓝 */
+  --traffic-down-glow: rgba(56, 189, 248, 0.22);
+  --traffic-up: #c084fc;                     /* 上行柔和紫罗兰 */
+  --traffic-up-glow: rgba(192, 132, 252, 0.22);
+
   /* --- 文字 ---
      层级透明度按 WCAG AA 正文对比度校准：tertiary 原为 0.3（约 2.7:1），
      在深色底上做小号说明文字明显发飘，提升到 0.42 后约 4.6:1。 */
@@ -129,6 +136,12 @@
   --status-success: #117f39;
   --status-warning: #a95c04;
   --status-danger: #d72525;
+
+  /* --- 上下行流量语义色（浅色独立校准，WCAG AA >= 5.5:1 @ #f4f4f5） --- */
+  --traffic-down: #0369a1;
+  --traffic-down-glow: rgba(3, 105, 161, 0.14);
+  --traffic-up: #7c3aed;
+  --traffic-up-glow: rgba(124, 58, 237, 0.14);
 
   /* --- 文字 --- */
   --text-primary: rgba(0, 0, 0, 0.88);

@@ -20,14 +20,14 @@ defineProps<{
         <span class="meta-dot down"></span>
         <span class="meta-label">历史累计下载</span>
       </div>
-      <div class="card-val cyan-text">{{ formatBytes(totalDownload) }}</div>
+      <div class="card-val down-text">{{ formatBytes(totalDownload) }}</div>
     </div>
     <div class="overview-card glass-effect">
       <div class="card-meta">
         <span class="meta-dot up"></span>
         <span class="meta-label">历史累计上传</span>
       </div>
-      <div class="card-val purple-text">{{ formatBytes(totalUpload) }}</div>
+      <div class="card-val up-text">{{ formatBytes(totalUpload) }}</div>
     </div>
     <div class="overview-card glass-effect">
       <div class="card-meta">
@@ -66,13 +66,13 @@ defineProps<{
 }
 
 .meta-dot.down {
-  background: var(--accent-cyan);
-  box-shadow: 0 0 6px var(--accent-cyan);
+  background: var(--traffic-down);
+  box-shadow: 0 0 6px var(--traffic-down);
 }
 
 .meta-dot.up {
-  background: var(--accent-purple, #b388ff);
-  box-shadow: 0 0 6px var(--accent-purple, #b388ff);
+  background: var(--traffic-up);
+  box-shadow: 0 0 6px var(--traffic-up);
 }
 
 .meta-dot.total {
@@ -92,14 +92,14 @@ defineProps<{
   font-family: var(--font-mono, monospace);
 }
 
-.cyan-text {
-  color: var(--accent-cyan);
-  text-shadow: 0 0 8px var(--accent-cyan-glow);
+.down-text {
+  color: var(--traffic-down);
+  text-shadow: 0 0 8px var(--traffic-down-glow);
 }
 
-.purple-text {
-  color: var(--accent-purple, #b388ff);
-  text-shadow: 0 0 8px rgba(179, 136, 255, 0.2);
+.up-text {
+  color: var(--traffic-up);
+  text-shadow: 0 0 8px var(--traffic-up-glow);
 }
 
 .green-text {

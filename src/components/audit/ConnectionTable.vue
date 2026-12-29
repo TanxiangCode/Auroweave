@@ -601,12 +601,12 @@ td {
 }
 
 .speed-cell.is-active .speed-down {
-  color: var(--accent-cyan-vivid);
+  color: var(--traffic-down);
   font-weight: 500;
 }
 
 .speed-cell.is-active .speed-up {
-  color: var(--accent-purple);
+  color: var(--traffic-up);
   font-weight: 500;
 }
 
@@ -626,8 +626,8 @@ td {
   white-space: nowrap;
 }
 
-.traffic-down { color: var(--accent-cyan-vivid); }
-.traffic-up { color: var(--accent-purple); }
+.traffic-down { color: var(--traffic-down); }
+.traffic-up { color: var(--traffic-up); }
 
 .duration-text {
   font-size: 11px;

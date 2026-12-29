@@ -7,12 +7,12 @@
       </div>
       <div class="speed-indicators">
         <div class="indicator download">
-          <span class="dot-badge blue"></span>
+          <span class="dot-badge down"></span>
           <span class="label">下载</span>
           <span class="val">{{ connectionStore.formatSpeed(connectionStore.rawDownloadSpeed) }}</span>
         </div>
         <div class="indicator upload">
-          <span class="dot-badge red"></span>
+          <span class="dot-badge up"></span>
           <span class="label">上传</span>
           <span class="val">{{ connectionStore.formatSpeed(connectionStore.rawUploadSpeed) }}</span>
         </div>
@@ -172,16 +172,16 @@ const renderChart = () => {
   ctx.lineTo(0, baselineY);
   ctx.closePath();
 
-  // 下载填充渐变色（与图例/描边同源，跟随主题）
-  const downColor = cssVar("--accent-blue", "rgb(0, 127, 249)");
+  // 下载填充渐变色（使用全局 --traffic-down，与图例/描边同源，跟随主题）
+  const downColor = cssVar("--traffic-down", "#38bdf8");
   const downFillGrad = ctx.createLinearGradient(0, topGuideY, 0, baselineY);
-  downFillGrad.addColorStop(0, withAlpha(downColor, 0.55));
-  downFillGrad.addColorStop(0.5, withAlpha(downColor, 0.45));
-  downFillGrad.addColorStop(1, withAlpha(downColor, 0.2));
+  downFillGrad.addColorStop(0, withAlpha(downColor, 0.5));
+  downFillGrad.addColorStop(0.5, withAlpha(downColor, 0.35));
+  downFillGrad.addColorStop(1, withAlpha(downColor, 0.14));
   ctx.fillStyle = downFillGrad;
   ctx.fill();
 
-  // 下载折线描边 (下载蓝 rgb(0,127,249))
+  // 下载折线描边
   ctx.beginPath();
   for (let i = 0; i < points.length; i++) {
     const x = i * stepX;
@@ -215,16 +215,16 @@ const renderChart = () => {
   ctx.lineTo(0, baselineY);
   ctx.closePath();
 
-  // 上传填充渐变色（与图例/描边同源，跟随主题）
-  const upColor = cssVar("--status-danger", "rgb(254, 49, 56)");
+  // 上传填充渐变色（使用全局 --traffic-up，与图例/描边同源，跟随主题）
+  const upColor = cssVar("--traffic-up", "#c084fc");
   const upFillGrad = ctx.createLinearGradient(0, baselineY, 0, height);
-  upFillGrad.addColorStop(0, withAlpha(upColor, 0.55));
-  upFillGrad.addColorStop(0.6, withAlpha(upColor, 0.4));
-  upFillGrad.addColorStop(1, withAlpha(upColor, 0.2));
+  upFillGrad.addColorStop(0, withAlpha(upColor, 0.5));
+  upFillGrad.addColorStop(0.6, withAlpha(upColor, 0.32));
+  upFillGrad.addColorStop(1, withAlpha(upColor, 0.14));
   ctx.fillStyle = upFillGrad;
   ctx.fill();
 
-  // 上传折线描边 (上传红 rgb(254,49,56))
+  // 上传折线描边
   ctx.beginPath();
   for (let i = 0; i < points.length; i++) {
     const x = i * stepX;
@@ -345,8 +345,8 @@ onUnmounted(() => {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--accent-blue);
-  box-shadow: 0 0 8px color-mix(in srgb, var(--accent-blue) 80%, transparent);
+  background: var(--traffic-down);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--traffic-down) 80%, transparent);
   animation: pulse 2s infinite;
 }
 
@@ -375,23 +375,23 @@ onUnmounted(() => {
   border-radius: 50%;
 }
 
-.dot-badge.blue {
-  background: var(--accent-blue);
-  box-shadow: 0 0 6px color-mix(in srgb, var(--accent-blue) 70%, transparent);
+.dot-badge.down {
+  background: var(--traffic-down);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--traffic-down) 70%, transparent);
 }
 
-.dot-badge.red {
-  background: var(--status-danger);
-  box-shadow: 0 0 6px color-mix(in srgb, var(--status-danger) 70%, transparent);
+.dot-badge.up {
+  background: var(--traffic-up);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--traffic-up) 70%, transparent);
 }
 
 .indicator.download .val {
-  color: var(--accent-blue);
+  color: var(--traffic-down);
   font-weight: var(--weight-bold, 700);
 }
 
 .indicator.upload .val {
-  color: var(--status-danger);
+  color: var(--traffic-up);
   font-weight: var(--weight-bold, 700);
 }
 

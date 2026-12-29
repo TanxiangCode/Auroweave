@@ -880,11 +880,11 @@ onBeforeUnmount(() => {
 }
 
 .hud-arrow.down {
-  color: var(--core-accent);
+  color: var(--traffic-down);
 }
 
 .hud-arrow.up {
-  color: var(--text-secondary);
+  color: var(--traffic-up);
 }
 
 .hud-speed-val {

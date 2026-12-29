@@ -165,12 +165,12 @@
 
             <div class="meta-item">
               <span class="meta-label">下行数据量</span>
-              <span class="meta-val text-cyan">↓ {{ formatBytes(record.download_bytes) }}</span>
+              <span class="meta-val traffic-down">↓ {{ formatBytes(record.download_bytes) }}</span>
             </div>
 
             <div class="meta-item">
               <span class="meta-label">上行数据量</span>
-              <span class="meta-val text-purple">↑ {{ formatBytes(record.upload_bytes) }}</span>
+              <span class="meta-val traffic-up">↑ {{ formatBytes(record.upload_bytes) }}</span>
             </div>
 
             <div class="meta-item">
@@ -906,8 +906,8 @@ function handleClose(id: string) {
   opacity: 1;
 }
 
-.text-cyan { color: var(--accent-cyan-vivid); }
-.text-purple { color: var(--accent-purple); }
+.traffic-down { color: var(--traffic-down); }
+.traffic-up { color: var(--traffic-up); }
 
 .quick-rule-popover {
   margin: 0 20px 14px 20px;

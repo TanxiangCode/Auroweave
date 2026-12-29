@@ -100,11 +100,11 @@ defineProps<{
 }
 
 .app-down {
-  color: var(--accent-cyan);
+  color: var(--traffic-down);
 }
 
 .app-up {
-  color: var(--accent-purple, #b388ff);
+  color: var(--traffic-up);
 }
 
 .empty-tip {

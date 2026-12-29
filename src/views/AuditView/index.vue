@@ -462,7 +462,7 @@ function handleMouseLeave() {
 .lan-chip-speed {
   font-family: monospace;
   font-size: 10.5px;
-  color: var(--accent-cyan-vivid);
+  color: var(--traffic-down);
 }
 
 .lan-empty-hint {

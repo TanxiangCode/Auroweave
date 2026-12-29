@@ -463,11 +463,11 @@ function getBadgeClass(badge: string): string {
   font-weight: 500;
 }
 
-.speed-badge .speed-text.down { color: var(--accent-cyan-vivid); }
-.speed-badge .speed-text.up { color: var(--accent-purple); }
+.speed-badge .speed-text.down { color: var(--traffic-down); }
+.speed-badge .speed-text.up { color: var(--traffic-up); }
 
-.traffic-text.down { color: var(--accent-cyan-vivid); }
-.traffic-text.up { color: var(--accent-purple); }
+.traffic-text.down { color: var(--traffic-down); }
+.traffic-text.up { color: var(--traffic-up); }
 
 .time-stamp {
   font-size: 10px;

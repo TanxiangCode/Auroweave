@@ -285,11 +285,11 @@ const latencyColor = computed(() => {
 }
 
 .down-flow {
-  color: rgb(0, 127, 249);
+  color: var(--traffic-down);
 }
 
 .up-flow {
-  color: rgb(254, 49, 56);
+  color: var(--traffic-up);
 }
 
 .divider {

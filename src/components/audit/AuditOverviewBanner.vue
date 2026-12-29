@@ -167,8 +167,8 @@ defineEmits<{
   font-variant-numeric: tabular-nums;
 }
 
-.speed-down { color: var(--accent-cyan-vivid); }
-.speed-up { color: var(--accent-purple); }
+.speed-down { color: var(--traffic-down); }
+.speed-up { color: var(--traffic-up); }
 
 .badge-dot {
   width: 6px;
