@@ -168,6 +168,27 @@ export function useConnectionAudit() {
     }
   }
 
+  /** 批量断开指定范围内的活跃连接 */
+  async function handleCloseFilteredConnections(ids: string[]) {
+    if (ids.length === 0) {
+      toast.info("暂无可切断连接", "当前筛选范围内没有活跃连接");
+      return;
+    }
+    const results = await Promise.all(ids.map((id) => closeConnection(id).then((res) => ({ id, res }))));
+    const closedIds = new Set(results.filter((r) => r.res.success).map((r) => r.id));
+    if (closedIds.size > 0) {
+      activeRecords.value = activeRecords.value.filter((r) => !closedIds.has(r.id));
+    }
+    const failedCount = ids.length - closedIds.size;
+    if (failedCount === 0) {
+      toast.success("已切断筛选范围连接", `已终止 ${closedIds.size} 条活跃连接`);
+    } else if (closedIds.size > 0) {
+      toast.warning("部分连接已切断", `已终止 ${closedIds.size} 条，另有 ${failedCount} 条可能已结束`);
+    } else {
+      toast.error("切断筛选范围连接失败", results[0]?.res.error || "请稍后重试");
+    }
+  }
+
   /** 清空历史记录 */
   function clearHistory() {
     historyRecords.value = [];
@@ -194,6 +215,7 @@ export function useConnectionAudit() {
     }),
     handleCloseConnection,
     handleCloseAllConnections,
+    handleCloseFilteredConnections,
     clearHistory,
   };
 }

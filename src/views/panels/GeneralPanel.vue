@@ -155,6 +155,19 @@ async function save(field: keyof AppSettings) {
 
         <div class="setting-item">
           <div class="item-label">
+            <span>系统代理自动同步 GitHub Git 代理</span>
+            <span class="sub-label">开启系统代理时自动为 GitHub 配置 HTTPS 代理，关闭代理或切换模式时自动清理</span>
+          </div>
+          <input
+            type="checkbox"
+            v-model="settingsStore.settings.sync_git_proxy"
+            class="switch"
+            @change="save('sync_git_proxy')"
+          />
+        </div>
+
+        <div class="setting-item">
+          <div class="item-label">
             <span>应用流量与审计追踪</span>
             <span class="sub-label">允许后台统计各个应用程序的流量消耗并进行安全审计</span>
           </div>

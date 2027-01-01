@@ -220,6 +220,12 @@ pub struct AppSettings {
     /// 导致守护放手不管、残留代理永久断网。见 sysproxy::AppliedEndpoint。
     #[serde(default)]
     pub sysproxy_applied: Option<crate::system::sysproxy::AppliedEndpoint>,
+    /// 系统代理模式下自动同步 GitHub Git 代理（http.https://github.com.proxy），关闭/切模式/退出时自动清理
+    #[serde(default = "default_true")]
+    pub sync_git_proxy: bool,
+    /// 本应用实际写入的 GitHub Git 代理值（所有权判定与异常残留清理依据，不应手工编辑）
+    #[serde(default)]
+    pub git_proxy_applied: Option<String>,
     /// 流量接管模式："none"（仅代理/不接管系统） | "system"（系统代理） | "tun"（TUN 网卡）
     #[serde(default = "default_inbound_mode")]
     pub inbound_mode: String,
@@ -433,6 +439,9 @@ impl Default for AppSettings {
             sysproxy_backup: None,
             // 从未写入过系统代理，无端点归属记录
             sysproxy_applied: None,
+            // 默认开启：系统代理模式下自动同步 GitHub Git 代理
+            sync_git_proxy: true,
+            git_proxy_applied: None,
             inbound_mode: default_inbound_mode(),
             tun_enabled: false,
 
@@ -1219,7 +1228,7 @@ pub fn update_settings_internal(
 ) -> Result<(), String> {
     let path = get_settings_path();
     // 同步辅助函数内完成 lock → read → merge → atomic_write 全程持锁
-    let merged = {
+    let (merged, old_custom_groups, new_custom_groups) = {
         let _guard = crate::fs_utils::acquire_persist_lock();
         let existing: serde_json::Value = if path.exists() {
             let content = crate::fs_utils::read_to_string_strip_bom(&path).map_err(|e| {
@@ -1256,10 +1265,31 @@ pub fn update_settings_internal(
             .map_err(|e| format!("设置格式错误，未写入: {e}"))?;
         let content =
             serde_json::to_string_pretty(&merged).map_err(|e| format!("序列化设置失败: {}", e))?;
+        let old_custom_groups = existing
+            .get("custom_group_rules")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let new_custom_groups = merged
+            .get("custom_group_rules")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
         crate::fs_utils::atomic_write(&path, content.as_bytes())
             .map_err(|e| format!("写入 settings.json 失败: {}", e))?;
-        merged
+        (merged, old_custom_groups, new_custom_groups)
     };
+
+    // 若自定义分组发生改名，先联动更新 custom-rules.json / app-rules.json 中的出站引用，
+    // 再重建 config.json，防止规则指向已失效的旧分组名而被 ConfigBuilder 静默跳过
+    if patch.get("custom_group_rules").is_some() {
+        if let Err(e) = crate::commands::routing::cascade_custom_group_renames(
+            &old_custom_groups,
+            &new_custom_groups,
+        ) {
+            log::warn!("[settings] 联动更新自定义分组改名引用失败: {}", e);
+        }
+    }
 
     if let Ok(new_settings) = serde_json::from_value::<AppSettings>(merged) {
         crate::core::clash_api::set_clash_api_port(new_settings.clash_api_port);
@@ -1440,6 +1470,24 @@ pub async fn settings_save(
             if let Some(mgr) = lb.as_ref() {
                 mgr.update_config(new_settings.load_balance_enabled, interval_ms);
             }
+        }
+    }
+
+    // 系统代理模式下「自动同步 GitHub Git 代理」开关或端口变更时立即同步
+    if old_settings.sync_git_proxy != new_settings.sync_git_proxy
+        || old_settings.mixed_port != new_settings.mixed_port
+    {
+        if new_settings.sync_git_proxy
+            && crate::system::proxy_guard::is_desired_enabled()
+            && crate::system::sysproxy::get_system_proxy_status()
+        {
+            crate::system::sysproxy::sync_git_github_proxy(
+                &app_handle,
+                true,
+                new_settings.mixed_port,
+            );
+        } else if !new_settings.sync_git_proxy {
+            crate::system::sysproxy::sync_git_github_proxy(&app_handle, false, 0);
         }
     }
 

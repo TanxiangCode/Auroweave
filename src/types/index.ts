@@ -406,6 +406,8 @@ export interface AppSettings {
   hide_dock_on_close?: boolean;
   show_tray_speed?: boolean;
   allow_lan?: boolean;
+  /** 系统代理模式下自动同步 GitHub Git 代理 */
+  sync_git_proxy?: boolean;
 
 
   // 延迟测量口径（平面级：后台探测与手动批共用同一套参数）

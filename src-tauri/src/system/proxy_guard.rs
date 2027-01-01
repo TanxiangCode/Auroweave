@@ -67,6 +67,13 @@ pub fn start_guard(app_handle: tauri::AppHandle) {
             let desired = is_desired_enabled();
             let proxy_on = crate::system::sysproxy::get_system_proxy_status();
             if !desired && !proxy_on {
+                // 异常崩溃残留自愈：系统代理未开启但仍留有本应用写入的 GitHub Git 代理记录时自动清理
+                if crate::commands::settings::settings_get_internal(&app_handle)
+                    .git_proxy_applied
+                    .is_some()
+                {
+                    crate::system::sysproxy::sync_git_github_proxy(&app_handle, false, 0);
+                }
                 // 无事可做，也不必惊动内核探测
                 RESIDUAL_WARNED.store(false, Ordering::Release);
                 continue;

@@ -32,6 +32,7 @@ const {
   allRecords,
   handleCloseConnection,
   handleCloseAllConnections,
+  handleCloseFilteredConnections,
   clearHistory,
 } = useConnectionAudit();
 
@@ -193,6 +194,38 @@ const sortedRecords = computed(() => {
 });
 
 const captureTarget = ref<SemanticAuditRecord | null>(null);
+const closeConfirmVisible = ref(false);
+
+/** 当前筛选范围内仍处于活跃状态的连接 ID 列表 */
+const filteredActiveIds = computed(() =>
+  filteredRecords.value
+    .filter((r) => activeIdSet.value.has(r.id))
+    .map((r) => r.id)
+);
+
+/** 当前是否应用了搜索/状态/协议筛选 */
+const hasActiveFilter = computed(
+  () =>
+    Boolean(searchQuery.value.trim()) ||
+    statusFilter.value !== "all" ||
+    protocolFilter.value !== "all"
+);
+
+function openCloseConfirm() {
+  if (activeRecords.value.length === 0) return;
+  closeConfirmVisible.value = true;
+}
+
+async function confirmCloseAll() {
+  closeConfirmVisible.value = false;
+  await handleCloseAllConnections();
+}
+
+async function confirmCloseFiltered() {
+  const ids = [...filteredActiveIds.value];
+  closeConfirmVisible.value = false;
+  await handleCloseFilteredConnections(ids);
+}
 
 function handleSelectRecord(record: SemanticAuditRecord) {
   selectedRecord.value = record;
@@ -231,7 +264,7 @@ function handleMouseLeave() {
       :upload-speed="connectionStore.formatSpeed(connectionStore.rawUploadSpeed)"
       :is-paused="isPaused"
       @toggle-pause="handleTogglePause"
-      @close-all="handleCloseAllConnections"
+      @close-all="openCloseConfirm"
       @clear-history="clearHistory"
     />
 
@@ -344,6 +377,55 @@ function handleMouseLeave() {
       :record="captureTarget"
       @close="captureTarget = null"
     />
+
+    <!-- 切断活跃连接范围确认弹窗 -->
+    <Teleport to="body">
+      <div
+        v-if="closeConfirmVisible"
+        class="close-confirm-overlay"
+        @click.self="closeConfirmVisible = false"
+      >
+        <div class="close-confirm-dialog glass-effect" role="dialog" aria-modal="true">
+          <div class="close-confirm-header">
+            <span class="close-confirm-icon">
+              <BaseIcon name="AlertTriangle" :size="18" />
+            </span>
+            <div class="close-confirm-title-group">
+              <h4>选择切断连接范围</h4>
+              <p>
+                当前共有 <strong>{{ activeRecords.length }}</strong> 条活跃连接
+                <template v-if="hasActiveFilter">
+                  ，筛选范围内共 <strong>{{ filteredActiveIds.length }}</strong> 条活跃连接
+                </template>
+              </p>
+            </div>
+          </div>
+
+          <div class="close-confirm-actions">
+            <button
+              class="confirm-btn cancel"
+              @click="closeConfirmVisible = false"
+            >
+              取消
+            </button>
+            <button
+              class="confirm-btn filtered"
+              :disabled="filteredActiveIds.length === 0"
+              @click="confirmCloseFiltered"
+            >
+              切断筛选范围 ({{ filteredActiveIds.length }})
+            </button>
+            <button
+              class="confirm-btn danger"
+              :disabled="activeRecords.length === 0"
+              @click="confirmCloseAll"
+            >
+              切断全部 ({{ activeRecords.length }})
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>
 
@@ -472,5 +554,119 @@ function handleMouseLeave() {
   font-size: 11.5px;
   color: var(--text-secondary);
   line-height: 1.4;
+}
+
+.close-confirm-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(4px);
+}
+
+.close-confirm-dialog {
+  width: min(440px, calc(100vw - 32px));
+  padding: 20px 22px;
+  border-radius: 14px;
+  background: var(--surface-elevated, var(--bg-secondary));
+  border: 1px solid var(--border-normal);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.4);
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.close-confirm-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.close-confirm-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: rgba(245, 158, 11, 0.14);
+  color: #f59e0b;
+}
+
+.close-confirm-title-group h4 {
+  margin: 0 0 6px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.close-confirm-title-group p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.close-confirm-title-group strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.close-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.confirm-btn {
+  padding: 7px 14px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: all 0.16s ease;
+}
+
+.confirm-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.confirm-btn.cancel {
+  background: var(--surface-inset);
+  border-color: var(--border-normal);
+  color: var(--text-secondary);
+}
+
+.confirm-btn.cancel:hover:not(:disabled) {
+  color: var(--text-primary);
+  border-color: var(--border-strong, var(--border-normal));
+}
+
+.confirm-btn.filtered {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.35);
+  color: #f59e0b;
+}
+
+.confirm-btn.filtered:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.24);
+}
+
+.confirm-btn.danger {
+  background: rgba(239, 68, 68, 0.16);
+  border-color: rgba(239, 68, 68, 0.38);
+  color: #ef4444;
+}
+
+.confirm-btn.danger:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.26);
 }
 </style>

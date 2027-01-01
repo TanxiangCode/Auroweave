@@ -1662,6 +1662,191 @@ pub fn clear_applied_endpoint(app: &tauri::AppHandle) {
 }
 
 // ===========================================================================
+// GitHub Git 代理自动同步（系统代理模式下自动写入/取消 http.https://github.com.proxy）
+// ===========================================================================
+
+const GIT_GITHUB_PROXY_KEY: &str = "http.https://github.com.proxy";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GitProxyAction {
+    /// 无需操作（已匹配或属于用户自行配置的代理）
+    Noop { persist_applied: Option<Option<String>> },
+    /// 写入目标代理值并落盘归属记录
+    Set(String),
+    /// 取消代理配置并清空归属记录
+    Unset,
+}
+
+/// 纯函数决策：根据期望状态、开关、当前 ~/.gitconfig 值与本应用归属记录决定下一步动作。
+/// 核心防误伤原则：绝不覆盖或删除用户手动配置的其他 Git 代理。
+fn decide_git_proxy_action(
+    enabled: bool,
+    sync_enabled: bool,
+    port: u16,
+    current_value: Option<&str>,
+    applied: Option<&str>,
+) -> GitProxyAction {
+    let cur = current_value.map(str::trim).filter(|s| !s.is_empty());
+    let app = applied.map(str::trim).filter(|s| !s.is_empty());
+
+    if enabled && sync_enabled && port > 0 {
+        let target = format!("http://127.0.0.1:{}", port);
+        match cur {
+            None => GitProxyAction::Set(target),
+            Some(existing) if existing == target => {
+                if app == Some(target.as_str()) {
+                    GitProxyAction::Noop {
+                        persist_applied: None,
+                    }
+                } else {
+                    GitProxyAction::Noop {
+                        persist_applied: Some(Some(target)),
+                    }
+                }
+            }
+            Some(existing) if app == Some(existing) => GitProxyAction::Set(target),
+            // 已有非本应用写入的值：尊重用户配置，不覆盖
+            Some(_) => GitProxyAction::Noop {
+                persist_applied: None,
+            },
+        }
+    } else {
+        let Some(owned) = app else {
+            return GitProxyAction::Noop {
+                persist_applied: None,
+            };
+        };
+        match cur {
+            Some(existing) if existing == owned => GitProxyAction::Unset,
+            // 已被用户清空或改为其他值：仅清掉本应用的归属记录，不误删用户新配置
+            _ => GitProxyAction::Noop {
+                persist_applied: Some(None),
+            },
+        }
+    }
+}
+
+fn run_git_config(args: &[&str]) -> Result<Option<String>, String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("config").arg("--global").args(args);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = match cmd.output() {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err("git_not_found".to_string());
+        }
+        Err(e) => return Err(format!("执行 git 失败: {}", e)),
+    };
+    if output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if stdout.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(stdout))
+        }
+    } else if output.status.code() == Some(1) && args.first() == Some(&"--get") {
+        // git config --get 键不存在时退出码为 1
+        Ok(None)
+    } else if output.status.code() == Some(5) && args.first() == Some(&"--unset") {
+        // git config --unset 键不存在时退出码为 5
+        Ok(None)
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(if stderr.is_empty() {
+            format!("git config 退出码 {:?}", output.status.code())
+        } else {
+            stderr
+        })
+    }
+}
+
+fn persist_git_proxy_applied(app: &tauri::AppHandle, value: Option<String>) {
+    let patch = match value {
+        Some(v) => serde_json::json!({ "git_proxy_applied": v }),
+        None => serde_json::json!({ "git_proxy_applied": serde_json::Value::Null }),
+    };
+    if let Err(e) = crate::commands::settings::update_settings_internal(app, patch) {
+        log::warn!("[git_proxy] 更新 git_proxy_applied 状态失败: {}", e);
+    }
+}
+
+/// 在系统代理开关/端口变更/切模式/应用退出时同步 GitHub Git 代理（非阻塞容错，绝不阻断系统代理主流程）
+pub fn sync_git_github_proxy(app: &tauri::AppHandle, enabled: bool, port: u16) {
+    let settings = crate::commands::settings::settings_get_internal(app);
+    // 快速短路：关闭路径且从未写入过时，不拉起 git 子进程
+    if (!enabled || !settings.sync_git_proxy) && settings.git_proxy_applied.is_none() {
+        return;
+    }
+
+    let current = match run_git_config(&["--get", GIT_GITHUB_PROXY_KEY]) {
+        Ok(v) => v,
+        Err(e) if e == "git_not_found" => {
+            log::debug!("[git_proxy] 未检测到 git 命令，跳过 GitHub 代理同步");
+            return;
+        }
+        Err(e) => {
+            log::warn!("[git_proxy] 读取 git 全局配置失败，跳过同步: {}", e);
+            return;
+        }
+    };
+
+    match decide_git_proxy_action(
+        enabled,
+        settings.sync_git_proxy,
+        port,
+        current.as_deref(),
+        settings.git_proxy_applied.as_deref(),
+    ) {
+        GitProxyAction::Noop { persist_applied } => {
+            if enabled && settings.sync_git_proxy && current.is_some() && persist_applied.is_none()
+            {
+                let target = format!("http://127.0.0.1:{}", port);
+                if current.as_deref() != Some(target.as_str()) {
+                    log::info!(
+                        "[git_proxy] 检测到用户已自定义 {}={}，尊重现有配置不覆盖",
+                        GIT_GITHUB_PROXY_KEY,
+                        current.as_deref().unwrap_or("")
+                    );
+                }
+            }
+            if let Some(new_val) = persist_applied {
+                persist_git_proxy_applied(app, new_val);
+            }
+        }
+        GitProxyAction::Set(target) => match run_git_config(&[GIT_GITHUB_PROXY_KEY, &target]) {
+            Ok(_) => {
+                persist_git_proxy_applied(app, Some(target.clone()));
+                log::info!(
+                    "[git_proxy] 已自动配置 GitHub Git 代理: {} = {}",
+                    GIT_GITHUB_PROXY_KEY,
+                    target
+                );
+            }
+            Err(e) => {
+                log::warn!(
+                    "[git_proxy] 写入 GitHub Git 代理失败（不影响系统代理）: {}",
+                    e
+                );
+            }
+        },
+        GitProxyAction::Unset => match run_git_config(&["--unset", GIT_GITHUB_PROXY_KEY]) {
+            Ok(_) => {
+                persist_git_proxy_applied(app, None);
+                log::info!("[git_proxy] 已自动取消 GitHub Git 代理配置");
+            }
+            Err(e) => {
+                log::warn!("[git_proxy] 取消 GitHub Git 代理失败: {}", e);
+            }
+        },
+    }
+}
+
+// ===========================================================================
 // 公共 API — 各平台统一接口
 // ===========================================================================
 
@@ -1848,8 +2033,10 @@ fn set_system_proxy_with_backup_impl(
         // 代理误认成自己的并静默关掉
         if result.is_ok() {
             persist_applied_endpoint(app, port);
+            sync_git_github_proxy(app, true, port);
         }
     } else if result.is_ok() {
+        sync_git_github_proxy(app, false, 0);
         // 关闭成功后还原字段。归属闸门放宽到"开关态或字段态任一命中"——
         // 字段污染本身就是我们造成的，还原它不构成误改。
         if ours_before || field_polluted_before {
@@ -1914,6 +2101,8 @@ pub fn cleanup_system_proxy_on_exit(app: &tauri::AppHandle) {
     // 退出时无条件清理可能接管的 macOS TUN 系统 DNS（TUN 模式下 proxy_on 为 false，
     // 必须在系统代理早退判断前执行，否则退出应用后系统 DNS 仍残留 172.19.0.2 会导致断网）
     restore_macos_tun_dns_silent();
+    // 退出时同步清理本应用写入的 GitHub Git 代理
+    sync_git_github_proxy(app, false, 0);
 
     let managed = crate::commands::settings::settings_get_internal(app).mixed_port;
     let ours_before = is_own_proxy_endpoint(app, managed);
@@ -2003,6 +2192,7 @@ pub fn ensure_system_proxy_disabled(app: &tauri::AppHandle) -> Result<(), String
     let field_polluted = !proxy_on && is_proxy_field_polluted(app);
 
     if !proxy_on && !field_polluted {
+        sync_git_github_proxy(app, false, 0);
         return Ok(());
     }
 
@@ -2463,5 +2653,75 @@ mod attribution_tests {
         ] {
             assert!(parse_proxy_server(raw).is_none(), "不应解析成功: {raw:?}");
         }
+    }
+}
+
+
+#[cfg(test)]
+mod git_proxy_tests {
+    use super::{decide_git_proxy_action, GitProxyAction};
+
+    #[test]
+    fn enables_when_unset_and_unsets_when_owned() {
+        assert_eq!(
+            decide_git_proxy_action(true, true, 8890, None, None),
+            GitProxyAction::Set("http://127.0.0.1:8890".to_string())
+        );
+        assert_eq!(
+            decide_git_proxy_action(
+                false,
+                true,
+                0,
+                Some("http://127.0.0.1:8890"),
+                Some("http://127.0.0.1:8890")
+            ),
+            GitProxyAction::Unset
+        );
+    }
+
+    #[test]
+    fn respects_user_custom_git_proxy_and_never_overwrites_or_deletes() {
+        assert_eq!(
+            decide_git_proxy_action(true, true, 8890, Some("http://127.0.0.1:7897"), None),
+            GitProxyAction::Noop {
+                persist_applied: None
+            }
+        );
+        assert_eq!(
+            decide_git_proxy_action(
+                false,
+                true,
+                0,
+                Some("http://corp-proxy:8080"),
+                Some("http://127.0.0.1:8890")
+            ),
+            GitProxyAction::Noop {
+                persist_applied: Some(None)
+            }
+        );
+    }
+
+    #[test]
+    fn updates_port_when_owned_and_cleans_up_when_toggle_disabled() {
+        assert_eq!(
+            decide_git_proxy_action(
+                true,
+                true,
+                7890,
+                Some("http://127.0.0.1:8890"),
+                Some("http://127.0.0.1:8890")
+            ),
+            GitProxyAction::Set("http://127.0.0.1:7890".to_string())
+        );
+        assert_eq!(
+            decide_git_proxy_action(
+                true,
+                false,
+                8890,
+                Some("http://127.0.0.1:8890"),
+                Some("http://127.0.0.1:8890")
+            ),
+            GitProxyAction::Unset
+        );
     }
 }

@@ -6,11 +6,12 @@
       :class="[currentType, { open: isOpen }]"
       ref="triggerRef"
       @click="toggleOpen"
-      title="点击选择出站策略或节点"
+      :title="triggerTooltip"
     >
       <span class="trigger-icon"><BaseIcon :name="currentIcon" :size="14" /></span>
 
       <span class="trigger-label">{{ currentLabel }}</span>
+      <span v-if="isMissingTarget" class="missing-badge">已失效</span>
       <span class="trigger-arrow" :class="{ rotated: isOpen }">▼</span>
     </div>
 
@@ -101,6 +102,7 @@ import { ref, computed, onMounted, onUnmounted, nextTick } from "vue";
 import { getGroupNodes } from "@/api/ipc/proxy";
 import type { ProxyNode } from "@/types";
 import { groupDisplayName } from "@/utils/region";
+import { useSettingsStore } from "@/stores/settings.store";
 
 const props = defineProps<{
   modelValue?: string;
@@ -115,9 +117,38 @@ const isOpen = ref(false);
 const containerRef = ref<HTMLDivElement | null>(null);
 const triggerRef = ref<HTMLDivElement | null>(null);
 const menuRef = ref<HTMLDivElement | null>(null);
+const settingsStore = useSettingsStore();
 const nodes = ref<ProxyNode[]>([]);
+const nodesLoaded = ref(false);
 // 弹层 Teleport 到 body 后以 fixed 坐标对齐触发按钮
 const menuStyle = ref<Record<string, string>>({});
+
+/** 检测当前绑定的自定义分组或节点是否已不存在（如分组被改名/删除、节点已下线），避免规则静默失效 */
+const isMissingTarget = computed(() => {
+  const v = props.modelValue?.trim();
+  if (!v || v === "default" || v === "direct" || v === "proxy" || v === "block") {
+    return false;
+  }
+  if (nodesLoaded.value && nodes.value.length > 0) {
+    return !nodes.value.some((n) => n.tag === v);
+  }
+  // 内核未运行时，仍可基于本地 custom_group_rules 校验 custom-* 分组是否存在
+  if (v.startsWith("custom-")) {
+    const customGroups = settingsStore.settings.custom_group_rules;
+    if (Array.isArray(customGroups) && customGroups.length > 0) {
+      const targetName = v.slice("custom-".length).trim();
+      return !customGroups.some((g) => (g.name ?? "").trim() === targetName);
+    }
+  }
+  return false;
+});
+
+const triggerTooltip = computed(() => {
+  if (isMissingTarget.value) {
+    return `目标「${currentLabel.value}」已不存在，当前规则不会生效，请点击重新选择出站`;
+  }
+  return "点击选择出站策略或节点";
+});
 
 const currentLabel = computed(() => {
   const v = props.modelValue;
@@ -129,6 +160,7 @@ const currentLabel = computed(() => {
 });
 
 const currentType = computed(() => {
+  if (isMissingTarget.value) return "missing";
   const v = props.modelValue;
   if (!v || v === "default") return "default";
   if (v === "direct") return "direct";
@@ -138,6 +170,7 @@ const currentType = computed(() => {
 });
 
 const currentIcon = computed(() => {
+  if (isMissingTarget.value) return "AlertTriangle";
   const v = props.modelValue;
   if (!v || v === "default") return "GitFork";
   if (v === "direct") return "Zap";
@@ -177,7 +210,8 @@ async function toggleOpen() {
     isOpen.value = false;
     return;
   }
-  nodes.value = await fetchSharedProxyNodes();
+  nodes.value = await fetchSharedProxyNodes(isMissingTarget.value);
+  nodesLoaded.value = true;
   isOpen.value = true;
   await nextTick();
   updateMenuPosition();
@@ -233,6 +267,7 @@ onMounted(async () => {
   window.addEventListener("scroll", handleReposition, true);
   window.addEventListener("resize", handleReposition);
   nodes.value = await fetchSharedProxyNodes();
+  nodesLoaded.value = true;
 });
 
 onUnmounted(() => {
@@ -290,6 +325,23 @@ onUnmounted(() => {
   color: var(--accent-purple);
   border-color: color-mix(in srgb, var(--accent-purple) 30%, transparent);
   background: color-mix(in srgb, var(--accent-purple) 8%, transparent);
+}
+
+.selector-trigger.missing {
+  color: #f59e0b;
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.12);
+}
+
+.missing-badge {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(245, 158, 11, 0.2);
+  color: #fbbf24;
+  line-height: 1.3;
 }
 
 .trigger-icon {

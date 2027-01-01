@@ -544,6 +544,118 @@ pub async fn routing_import_rules(
     Ok(ApiResponse::ok((imported_count, skipped)))
 }
 
+/// 对比新旧 custom_group_rules，按稳定 id 收集发生改名的自定义分组映射 (old_outbound_tag, new_outbound_tag)
+pub fn collect_custom_group_renames(
+    old_groups: &[serde_json::Value],
+    new_groups: &[serde_json::Value],
+) -> Vec<(String, String)> {
+    let mut old_by_id: HashMap<&str, &str> = HashMap::new();
+    for item in old_groups {
+        let Some(id) = item.get("id").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        let Some(name) = item.get("name").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        if !id.is_empty() && !name.is_empty() {
+            old_by_id.insert(id, name);
+        }
+    }
+
+    let mut renames = Vec::new();
+    for item in new_groups {
+        let Some(id) = item.get("id").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        let Some(new_name) = item.get("name").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        if id.is_empty() || new_name.is_empty() {
+            continue;
+        }
+        if let Some(&old_name) = old_by_id.get(id) {
+            if old_name != new_name {
+                renames.push((
+                    format!("custom-{}", old_name),
+                    format!("custom-{}", new_name),
+                ));
+            }
+        }
+    }
+    renames
+}
+
+/// 批量改写自定义规则中命中的出站 tag（单趟查表，安全支持两分组互换名称）
+fn rewrite_custom_rule_outbounds(
+    rules: &mut [CustomRuleItem],
+    tag_map: &HashMap<String, String>,
+) -> usize {
+    let mut updated = 0;
+    for rule in rules {
+        if let Some(new_tag) = tag_map.get(&rule.outbound_tag) {
+            rule.outbound_tag = new_tag.clone();
+            updated += 1;
+        }
+    }
+    updated
+}
+
+/// 批量改写应用进程分流规则中命中的出站 tag
+fn rewrite_app_rule_outbounds(
+    rules: &mut HashMap<String, String>,
+    tag_map: &HashMap<String, String>,
+) -> usize {
+    let mut updated = 0;
+    for outbound in rules.values_mut() {
+        if let Some(new_tag) = tag_map.get(outbound.as_str()) {
+            *outbound = new_tag.clone();
+            updated += 1;
+        }
+    }
+    updated
+}
+
+/// 自定义分组改名时，联动同步更新 custom-rules.json 与 app-rules.json 中的出站引用
+/// 在 rebuild_config_from_settings 之前调用，确保内核配置立即可见新出站名
+pub fn cascade_custom_group_renames(
+    old_groups: &[serde_json::Value],
+    new_groups: &[serde_json::Value],
+) -> Result<(usize, usize), String> {
+    let renames = collect_custom_group_renames(old_groups, new_groups);
+    if renames.is_empty() {
+        return Ok((0, 0));
+    }
+
+    let tag_map: HashMap<String, String> = renames.into_iter().collect();
+
+    let mut custom_rules = load_custom_rules_internal();
+    let custom_updated = rewrite_custom_rule_outbounds(&mut custom_rules, &tag_map);
+    if custom_updated > 0 {
+        let json_str = serde_json::to_string_pretty(&custom_rules)
+            .map_err(|e| format!("序列化自定义分流规则失败: {}", e))?;
+        crate::fs_utils::atomic_write(&get_custom_rules_path(), json_str.as_bytes())
+            .map_err(|e| format!("写入自定义分流规则失败: {}", e))?;
+    }
+
+    let mut app_rules = load_app_rules_internal();
+    let app_updated = rewrite_app_rule_outbounds(&mut app_rules, &tag_map);
+    if app_updated > 0 {
+        let json_str = serde_json::to_string_pretty(&app_rules)
+            .map_err(|e| format!("序列化应用分流规则失败: {}", e))?;
+        crate::fs_utils::atomic_write(&get_app_rules_path(), json_str.as_bytes())
+            .map_err(|e| format!("写入应用分流规则失败: {}", e))?;
+    }
+
+    if custom_updated > 0 || app_updated > 0 {
+        info!(
+            "[routing] 自定义分组改名已联动更新出站引用: custom-rules {} 条, app-rules {} 条",
+            custom_updated, app_updated
+        );
+    }
+
+    Ok((custom_updated, app_updated))
+}
+
 /// 提取域名的顶级可注册主域名后缀（供前端快捷分流建议复用）
 #[tauri::command]
 pub fn routing_extract_parent_domain(domain: String) -> ApiResponse<Option<String>> {
@@ -585,6 +697,72 @@ mod tests {
         assert!(!is_valid_cidr("2001:b28:f23d::/129"));
         assert!(!is_valid_cidr("not-an-ip/24"));
         assert!(!is_valid_cidr("91.108.4.0 /22"));
+    }
+
+    #[test]
+    fn collect_custom_group_renames_tracks_id_changes_and_swaps() {
+        let old_groups = vec![
+            serde_json::json!({ "id": "g1", "name": "新加坡GPT组" }),
+            serde_json::json!({ "id": "g2", "name": "日本组" }),
+            serde_json::json!({ "id": "g3", "name": "未改名" }),
+        ];
+        let new_groups = vec![
+            serde_json::json!({ "id": "g1", "name": "新加坡" }),
+            serde_json::json!({ "id": "g2", "name": "新加坡GPT组" }),
+            serde_json::json!({ "id": "g3", "name": "未改名" }),
+            serde_json::json!({ "id": "g4", "name": "新增组" }),
+        ];
+        let renames = collect_custom_group_renames(&old_groups, &new_groups);
+        assert_eq!(
+            renames,
+            vec![
+                ("custom-新加坡GPT组".to_string(), "custom-新加坡".to_string()),
+                ("custom-日本组".to_string(), "custom-新加坡GPT组".to_string()),
+            ]
+        );
+
+        let tag_map: HashMap<String, String> = renames.into_iter().collect();
+        let mut custom_rules = vec![
+            CustomRuleItem {
+                id: "r1".to_string(),
+                name: Some("OpenAI".to_string()),
+                rule_type: "rule_set".to_string(),
+                payload: "openai".to_string(),
+                outbound_tag: "custom-新加坡GPT组".to_string(),
+                enabled: true,
+                description: None,
+            },
+            CustomRuleItem {
+                id: "r2".to_string(),
+                name: Some("JP".to_string()),
+                rule_type: "domain_suffix".to_string(),
+                payload: "example.jp".to_string(),
+                outbound_tag: "custom-日本组".to_string(),
+                enabled: true,
+                description: None,
+            },
+            CustomRuleItem {
+                id: "r3".to_string(),
+                name: None,
+                rule_type: "domain_suffix".to_string(),
+                payload: "example.com".to_string(),
+                outbound_tag: "proxy".to_string(),
+                enabled: true,
+                description: None,
+            },
+        ];
+        assert_eq!(rewrite_custom_rule_outbounds(&mut custom_rules, &tag_map), 2);
+        assert_eq!(custom_rules[0].outbound_tag, "custom-新加坡");
+        assert_eq!(custom_rules[1].outbound_tag, "custom-新加坡GPT组");
+        assert_eq!(custom_rules[2].outbound_tag, "proxy");
+
+        let mut app_rules = HashMap::from([
+            ("ChatGPT.exe".to_string(), "custom-新加坡GPT组".to_string()),
+            ("Chrome.exe".to_string(), "direct".to_string()),
+        ]);
+        assert_eq!(rewrite_app_rule_outbounds(&mut app_rules, &tag_map), 1);
+        assert_eq!(app_rules.get("ChatGPT.exe").map(String::as_str), Some("custom-新加坡"));
+        assert_eq!(app_rules.get("Chrome.exe").map(String::as_str), Some("direct"));
     }
 
     #[test]

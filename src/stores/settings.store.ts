@@ -21,6 +21,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   hide_dock_on_close: false,
   show_tray_speed: true,
   allow_lan: false,
+  sync_git_proxy: true,
   inbound_mode: "none",
   tun_enabled: false,
   tun_interface_name: "Auroweave",

@@ -367,7 +367,8 @@
 
 <script setup lang="ts">
 import BaseIcon from "@/components/common/BaseIcon.vue";
-import { ref, computed, onMounted, onActivated } from "vue";
+import { ref, computed, onMounted, onUnmounted, onActivated } from "vue";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   getCustomRules,
   addCustomRule,
@@ -753,8 +754,22 @@ async function handleDeleteRule(id: string) {
   }
 }
 
-onMounted(() => {
+let unlistenGroupsUpdated: UnlistenFn | null = null;
+
+onMounted(async () => {
   fetchData();
+  try {
+    unlistenGroupsUpdated = await listen<string>("proxy-groups-updated", () => {
+      fetchData();
+    });
+  } catch {}
+});
+
+onUnmounted(() => {
+  if (unlistenGroupsUpdated) {
+    unlistenGroupsUpdated();
+    unlistenGroupsUpdated = null;
+  }
 });
 
 onActivated(() => {
