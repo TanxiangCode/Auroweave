@@ -74,9 +74,18 @@ pub fn fingerprint(nodes: &[ParsedOutbound], settings: &AppSettings) -> u64 {
     h.finish()
 }
 
+static LOOPBACK_PORTS: OnceLock<Mutex<HashMap<u16, u16>>> = OnceLock::new();
+
+/// 释放指定平面的节点 DNS 回环端口缓存（内核绑定失败或重建前调用，避免端口被占后死锁）
+pub fn reset_loopback_port(plane: u16) {
+    if let Some(lock) = LOOPBACK_PORTS.get() {
+        let mut ports = lock.lock().unwrap_or_else(|e| e.into_inner());
+        ports.remove(&plane);
+    }
+}
+
 fn loopback_port(plane: u16) -> Result<u16, AppError> {
-    static PORTS: OnceLock<Mutex<HashMap<u16, u16>>> = OnceLock::new();
-    let mut ports = PORTS
+    let mut ports = LOOPBACK_PORTS
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner());

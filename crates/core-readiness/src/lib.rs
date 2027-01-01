@@ -68,13 +68,26 @@ impl Endpoint {
             client,
         })
     }
+    fn parse_loopback_port(addr: &str) -> Option<u16> {
+        let addr = addr.trim();
+        let port_str = addr
+            .strip_prefix("127.0.0.1:")
+            .or_else(|| addr.strip_prefix("[::1]:"))
+            .or_else(|| {
+                addr.len()
+                    .checked_sub("localhost:".len())
+                    .filter(|_| addr[.."localhost:".len()].eq_ignore_ascii_case("localhost:"))
+                    .map(|_| &addr["localhost:".len()..])
+            })?;
+        port_str.parse::<u16>().ok().filter(|&p| p > 0)
+    }
+
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         let config: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         let api = &config["experimental"]["clash_api"];
         let port = api["external_controller"]
             .as_str()
-            .and_then(|v| v.strip_prefix("127.0.0.1:"))
-            .and_then(|v| v.parse::<u16>().ok())
+            .and_then(Self::parse_loopback_port)
             .ok_or("控制接口必须绑定回环地址")?;
         let mixed = config["inbounds"]
             .as_array()
@@ -174,5 +187,21 @@ mod tests {
         assert!(!simulated("200 OK", "{}", [5, 0]).await);
         assert!(!simulated("200 OK", good, [5, 255]).await);
         assert!(simulated("200 OK", good, [5, 0]).await);
+    }
+
+    #[test]
+    fn parse_accepts_loopback_hosts_and_rejects_non_loopback() {
+        for host in ["127.0.0.1:9090", "localhost:9090", "LOCALHOST:9090", "[::1]:9090"] {
+            let cfg = format!(
+                r#"{{"experimental":{{"clash_api":{{"external_controller":"{host}","secret":"s"}}}},"inbounds":[{{"type":"mixed","listen_port":7890}}]}}"#
+            );
+            assert!(Endpoint::parse(cfg.as_bytes()).is_ok(), "should accept {host}");
+        }
+        for bad in ["0.0.0.0:9090", "192.168.1.10:9090", ":9090", "127.0.0.1:0"] {
+            let cfg = format!(
+                r#"{{"experimental":{{"clash_api":{{"external_controller":"{bad}","secret":"s"}}}},"inbounds":[{{"type":"mixed","listen_port":7890}}]}}"#
+            );
+            assert!(Endpoint::parse(cfg.as_bytes()).is_err(), "should reject {bad}");
+        }
     }
 }
