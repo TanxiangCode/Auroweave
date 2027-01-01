@@ -1179,7 +1179,8 @@ impl ProbeScheduler {
                     count=self.run_once()=>count,
                     _=watch=>{
                         if self.loop_gen.load(Ordering::SeqCst)!=my_gen {break;}
-                        NETWORK_EPOCH.fetch_add(1,Ordering::AcqRel);
+                        let new_epoch = NETWORK_EPOCH.fetch_add(1,Ordering::AcqRel) + 1;
+                        crate::core::conn_timeline::record_network_change(new_epoch, "本机路由变化或设备休眠唤醒");
                         crate::core::clash_api::invalidate_instance();
                         self.table.write().await.reset_network(now_ms());
                         crate::system::proxy_guard::reconcile_soon();

@@ -408,6 +408,8 @@ export interface AppSettings {
   allow_lan?: boolean;
   /** 系统代理模式下自动同步 GitHub Git 代理 */
   sync_git_proxy?: boolean;
+  /** 受控 WebSocket 长连接诊断目标地址（可选，默认空） */
+  ws_diag_target_url?: string | null;
 
 
   // 延迟测量口径（平面级：后台探测与手动批共用同一套参数）

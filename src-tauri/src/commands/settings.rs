@@ -325,6 +325,9 @@ pub struct AppSettings {
     /// 默认为 false，切换时保留健康连接。故障转移单独处理失效连接。
     #[serde(default)]
     pub close_connections_on_switch: bool,
+    /// 受控 WebSocket 长连接诊断目标地址（默认为空，不预设公共回显或真实模型站点）
+    #[serde(default)]
+    pub ws_diag_target_url: Option<String>,
     #[serde(default = "default_udp_nat_max")]
     pub udp_nat_max: u64,
 
@@ -486,6 +489,7 @@ impl Default for AppSettings {
             migrated_dns_backup_udp_v2: true,
             tun_dns_mode: default_tun_dns_mode(),
             close_connections_on_switch: false,
+            ws_diag_target_url: None,
             udp_nat_max: default_udp_nat_max(),
 
             // 延迟测量口径：URL / 超时 / 并发是平面级配置（见 ProbeConfig），
@@ -1307,6 +1311,7 @@ pub fn update_settings_internal(
                     | "region_group_exclusions"
                     | "load_balance_enabled"
                     | "load_balance_interval_secs"
+                    | "ws_diag_target_url"
             )
         })
     });

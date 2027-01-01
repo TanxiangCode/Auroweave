@@ -41,6 +41,10 @@ urlencoding = "2.1"
 
 # 异步运行时
 futures-util = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
 tokio = { version = "1", features = ["full"] }
 
 # HTTP 客户端（订阅拉取、测速）

@@ -85,6 +85,9 @@
       <p>点击「立即检测」发起双路径出口探测</p>
       <p class="empty-sub">检测目标：ip-api.com · 判定依据：双路径出口 IP 对比</p>
     </div>
+
+    <!-- WebSocket 长连接质量诊断与本机连接时间线 -->
+    <WsDiagnosticsPanel />
   </div>
 </template>
 
@@ -100,6 +103,7 @@
  */
 import { ref } from "vue";
 import BaseIcon from "@/components/common/BaseIcon.vue";
+import WsDiagnosticsPanel from "./WsDiagnosticsPanel.vue";
 import { invokeWithTimeout } from "@/api/ipc/client";
 import { useToast } from "@/composables/useToast";
 import type { ApiResponse } from "@/types";

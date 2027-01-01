@@ -37,6 +37,7 @@ pub mod scheduler;
 pub mod selector;
 pub mod guard;
 pub mod load_balance;
+pub mod ws_diag;
 
 pub use guard::{ActiveHealthGuard, GuardOutcome, GuardStatus, HealthGuardConfig};
 pub use load_balance::{LoadBalanceConfig, LoadBalanceManager};

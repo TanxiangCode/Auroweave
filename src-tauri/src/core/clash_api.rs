@@ -64,7 +64,7 @@ pub(crate) fn invalidate_instance() {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Cleanup {
     Preserve,
     Idle,
@@ -523,6 +523,12 @@ impl ClashApiClient {
         {
             return Err(stale());
         }
+        crate::core::conn_timeline::record_group_switch(
+            group_tag,
+            from,
+            node_tag,
+            &format!("{cleanup:?}"),
+        );
         if !tracked.is_empty() {
             Shared::new(self.clone()).spawn_graceful_group_outbound_cleanup(
                 group_tag.to_string(),
@@ -946,6 +952,15 @@ impl ClashApiClient {
                 let ids = filter_matching_connection_ids(&d1, |c| {
                     c["id"].as_str().is_some_and(|id| tracked.contains_key(id))
                 });
+                if !ids.is_empty() {
+                    crate::core::conn_timeline::record_connection_cleanup(
+                        &group_tag,
+                        &outbound_tag,
+                        "Failed",
+                        ids.clone(),
+                        format!("故障切换强制清理 {} 条旧连接", ids.len()),
+                    );
+                }
                 self.close_connection_ids(ids).await;
                 return;
             }
@@ -961,6 +976,17 @@ impl ClashApiClient {
                     outbound_tag,
                     idle_ids.len(),
                     still_active.len()
+                );
+                crate::core::conn_timeline::record_connection_cleanup(
+                    &group_tag,
+                    &outbound_tag,
+                    "Idle",
+                    idle_ids.clone(),
+                    format!(
+                        "自动切换清理 {} 条空闲连接（保留 {} 条活跃传输）",
+                        idle_ids.len(),
+                        still_active.len()
+                    ),
                 );
                 self.close_connection_ids(idle_ids).await;
             } else if !still_active.is_empty() {

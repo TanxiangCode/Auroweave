@@ -71,6 +71,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   node_dns_policy: "adaptive",
   node_dual_stack: "auto",
   close_connections_on_switch: false,
+  ws_diag_target_url: null,
   udp_nat_max: 0,
   core: {
 

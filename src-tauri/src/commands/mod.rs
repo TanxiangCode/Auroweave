@@ -10,4 +10,4 @@ pub mod stats;
 pub mod singbox_update;
 pub mod unlock_check;
 pub mod config_editor;
-
+pub mod ws_diag;
