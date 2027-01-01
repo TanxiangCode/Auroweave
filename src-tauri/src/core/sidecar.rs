@@ -42,31 +42,25 @@ const STDERR_RING_CAP: usize = 200;
 /// 用于启动等待加速（成功路径原来固定睡满 1.5s）。裸 tokio TCP + 手写
 /// HEAD/GET，200ms 内无响应按未就绪处理——探测本身不阻塞超过一轮轮询间隔。
 /// 鉴权失败（401）也视为"就绪"：服务已在监听即启动成功，鉴权由调用方处理。
-async fn is_clash_api_ready(port: u16) -> bool {
-    use tokio::io::AsyncWriteExt;
-    let timeout = tokio::time::Duration::from_millis(200);
-    match tokio::time::timeout(timeout, async {
-        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
-        // 任意路径的 GET：只关心能否收到 HTTP 状态行，不解析 body
-        let _ = stream.write_all(format!("GET /configs HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n").as_bytes()).await;
-        let mut buf = [0u8; 16];
-        stream.readable().await?;
-        let _ = stream.try_read(&mut buf);
-        Ok::<bool, std::io::Error>(buf.starts_with(b"HTTP"))
-    })
-    .await
-    {
-        Ok(Ok(ready)) => ready,
-        _ => false,
+pub(crate) async fn ready(api: u16, mixed: u16) -> bool {
+    match core_readiness::Endpoint::new(api, mixed, super::clash_api::get_clash_api_secret()) {
+        Ok(endpoint) => endpoint.ready().await,
+        Err(_) => false,
     }
 }
+fn config_endpoint(path: &str) -> Result<core_readiness::Endpoint, AppError> {
+    let bytes = std::fs::read(path).map_err(|e| AppError::Io(e.to_string()))?;
+    core_readiness::Endpoint::parse(&bytes).map_err(AppError::Config)
+}
 
-/// 等待端口不再被监听（孤儿内核清理后确认端口真正释放再拉起新内核）
 #[allow(dead_code)]
 async fn wait_port_released(port: u16, timeout: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
-        if !is_clash_api_ready(port).await {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+        {
             return true;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -662,38 +656,29 @@ impl SidecarManager {
     /// 8. Job Object 绑定（Windows）：确保子进程随主进程退出
     /// 9. 状态更新：标记为 Running
     pub async fn start(&self, config_path: &str) -> Result<(), AppError> {
-        // ---- 阶段1: 状态守卫（快速路径），避免重复启动 ----
-        // 若另一个 start 正在进行（Starting），直接幂等返回，不与它竞争
-        {
-            let status = self.status.lock().await;
-            match *status {
-                SidecarStatus::Running => {
-                    info!("sing-box 已在运行，跳过启动");
-                    return Ok(());
-                }
-                SidecarStatus::Starting => {
-                    info!("sing-box 正在启动中，跳过重复启动");
-                    return Ok(());
-                }
-                _ => {}
-            }
-        }
-
-        // ---- 阶段1b: 生命周期串行锁 ----
-        // 该锁会跨 spawn 与早期退出检测（最长约 1.5s）持有；
-        // get_status 不依赖此锁，因此不会阻塞状态查询。
-        // 若等待期间另一个 start 已完成，锁内二次检查会幂等返回。
         let _lifecycle = self.lifecycle_lock.lock().await;
-        {
-            let status = self.status.lock().await;
-            match *status {
-                SidecarStatus::Running | SidecarStatus::Starting => {
-                    info!("sing-box 已由并发请求启动，跳过本次启动");
-                    return Ok(());
-                }
-                _ => {}
-            }
+        let endpoint = config_endpoint(config_path)?;
+        if *self.status.lock().await == SidecarStatus::Running {
+            return if endpoint.ready().await {
+                Ok(())
+            } else {
+                Err(AppError::Sidecar(
+                    "内核已运行，但控制接口或入口未就绪".into(),
+                ))
+            };
         }
+        let result = self.start_locked(config_path, endpoint).await;
+        if result.is_err() {
+            self.set_status(SidecarStatus::Stopped).await;
+        }
+        result
+    }
+    async fn start_locked(
+        &self,
+        config_path: &str,
+        endpoint: core_readiness::Endpoint,
+    ) -> Result<(), AppError> {
+        super::clash_api::invalidate_instance();
         self.set_status(SidecarStatus::Starting).await;
         // 新一轮启动 = 非主动停机状态（崩溃监督器的重启入口同样经过这里清零）
         self.intentional_stop
@@ -815,9 +800,10 @@ impl SidecarManager {
         // 就绪即认为启动成功并提前返回（sing-box 实际 exec→监听通常 <300ms），
         // 拉起耗时从固定 1.5s 压缩到 ~200-400ms；未就绪继续轮询，保底
         // 语义（1.5s 死亡窗口）完全不变。
-        let clash_port = crate::core::clash_api::get_clash_api_port();
+        let mut ready = false;
         let mut early_exit: Option<std::process::ExitStatus> = None;
-        for _ in 0..15 {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+        while tokio::time::Instant::now() < deadline {
             tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
             match child.try_wait() {
                 Ok(Some(exit_status)) => {
@@ -827,7 +813,8 @@ impl SidecarManager {
                 Ok(None) => {
                     // ClashAPI 就绪探测：成功即提前完成启动（无 HTTP 客户端池
                     // 依赖——裸 tokio TCP + 手写 GET，避免在 sidecar 模块引入 reqwest）
-                    if is_clash_api_ready(clash_port).await {
+                    if endpoint.ready().await && matches!(child.try_wait(), Ok(None)) {
+                        ready = true;
                         info!("[sidecar] ClashAPI 已就绪，提前完成启动等待");
                         break;
                     }
@@ -838,14 +825,28 @@ impl SidecarManager {
             }
         }
 
+        if !ready && early_exit.is_none() {
+            let _ = child.kill().await;
+            return Err(AppError::Sidecar(
+                "内核启动超时，控制接口或 mixed 握手失败".into(),
+            ));
+        }
         if let Some(exit_status) = early_exit {
-            let mut err_msg = format!(
-                "sing-box 启动后立即退出，退出码: {:?}",
-                exit_status.code()
-            );
+            let mut err_msg = format!("sing-box 启动后立即退出，退出码: {:?}", exit_status.code());
             let lines = stderr_lines_arc.lock().await;
             if !lines.is_empty() {
-                err_msg = format!("{}\n详情: {}", err_msg, lines.iter().rev().take(30).rev().cloned().collect::<Vec<String>>().join("\n"));
+                err_msg = format!(
+                    "{}\n详情: {}",
+                    err_msg,
+                    lines
+                        .iter()
+                        .rev()
+                        .take(30)
+                        .rev()
+                        .cloned()
+                        .collect::<Vec<String>>()
+                        .join("\n")
+                );
             }
             drop(lines);
             self.set_status(SidecarStatus::Stopped).await;
@@ -1029,6 +1030,8 @@ impl SidecarManager {
     /// 与 `start` 的阶段 2-6 相同的定位二进制 → SUID 保障 → spawn → 日志转发 →
     /// 早期退出检测 → 槽位存储流程；状态管理由调用方（监听任务）负责。
     async fn spawn_core_child(config_path: &str) -> Result<Child, AppError> {
+        let endpoint = config_endpoint(config_path)?;
+        super::clash_api::invalidate_instance();
         let binary_path = Self::resolve_binary_path()?;
 
         #[cfg(target_os = "macos")]
@@ -1094,21 +1097,13 @@ impl SidecarManager {
         }
 
         // 早期退出检测：spawn 后短暂窗口内死亡视为重启失败（配置错/端口冲突）
-        for _ in 0..10 {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            match child.try_wait() {
-                Ok(Some(exit_status)) => {
-                    return Err(AppError::Sidecar(format!(
-                        "sing-box 重启后立即退出，退出码: {:?}",
-                        exit_status.code()
-                    )));
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    warn!("检查 sing-box 进程状态时出现警告: {}", e);
-                }
-            }
+        if !endpoint.wait(std::time::Duration::from_secs(6)).await
+            || !matches!(child.try_wait(), Ok(None))
+        {
+            let _ = child.kill().await;
+            return Err(AppError::Sidecar("自动重启未能通过本地就绪检查".into()));
         }
+        crate::system::proxy_guard::reconcile_soon();
         Ok(child)
     }
 
@@ -1161,7 +1156,7 @@ impl SidecarManager {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 

@@ -1783,7 +1783,7 @@ pub fn set_system_proxy_with_backup(
     enabled: bool,
     port: u16,
 ) -> Result<(), String> {
-    set_system_proxy_with_backup_impl(app, enabled, port, true)
+    set_system_proxy_with_backup_impl(app, enabled, port, true, true)
 }
 
 /// 静默版写入口：**绝不弹提权框**
@@ -1801,7 +1801,11 @@ pub fn set_system_proxy_with_backup_silent(
     enabled: bool,
     port: u16,
 ) -> Result<(), String> {
-    set_system_proxy_with_backup_impl(app, enabled, port, false)
+    set_system_proxy_with_backup_impl(app, enabled, port, false, true)
+}
+
+pub(crate) fn release_during_recovery(app: &tauri::AppHandle) -> Result<(), String> {
+    set_system_proxy_with_backup_impl(app, false, 0, false, false)
 }
 
 fn set_system_proxy_with_backup_impl(
@@ -1809,6 +1813,7 @@ fn set_system_proxy_with_backup_impl(
     enabled: bool,
     port: u16,
     allow_prompt: bool,
+    change_intent: bool,
 ) -> Result<(), String> {
     // 归属判定要同时看"开关态"与"字段态"：
     // - 开关态：代理当前开着且指向我们写过的端点
@@ -1834,7 +1839,7 @@ fn set_system_proxy_with_backup_impl(
     } else {
         set_system_proxy_silent_impl(enabled, port)
     };
-    if result.is_ok() {
+    if change_intent && result.is_ok() {
         crate::system::proxy_guard::set_desired(enabled);
     }
 

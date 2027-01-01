@@ -2,6 +2,7 @@
 /// 作者: TanXiang
 pub mod sidecar;
 pub mod parser;
+pub mod node_dns;
 pub mod config_builder;
 pub mod clash_api;
 pub mod ipc_client;

@@ -199,6 +199,14 @@ pub async fn config_editor_restart_core(
     let config_path = crate::get_config_dir().join("config.json");
     let path_str = config_path.to_string_lossy().to_string();
 
+    let _apply = crate::system::startup::APPLY.lock().await;
+    let bytes = std::fs::read(&config_path).map_err(|e| AppError::Io(e.to_string()))?;
+    let binary = crate::core::sidecar::SidecarManager::resolve_binary_path()?;
+    core_readiness::Endpoint::parse(&bytes).map_err(AppError::Config)?;
+    core_readiness::validate(&binary, &bytes)
+        .await
+        .map_err(AppError::Config)?;
+    crate::system::startup::forget_applied();
     info!("[config-editor] 用户确认重启内核以应用编辑后的 config.json（纯重启，跳过 rebuild）");
 
     if settings.core.run_mode == "service" {

@@ -156,6 +156,7 @@ impl LoadBalanceManager {
         }
 
         // 一次 /proxies 同时取成员与当前选中（带 1s TTL 快照）
+        let ticket = self.client.ticket();
         let Some(proxies) = self.client.get_proxies().await.ok() else {
             return false;
         };
@@ -200,7 +201,34 @@ impl LoadBalanceManager {
             return false;
         };
 
-        match self.client.select_node("balance", &tag).await {
+        let policy = self.selector.config().await;
+        if self
+            .selector
+            .check_path(
+                &self.client,
+                &tag,
+                &policy.probe_url,
+                policy.preflight_timeout_ms,
+                false,
+            )
+            .await
+            .is_err()
+            || self.selector.is_suspended()
+        {
+            return false;
+        }
+        match self
+            .client
+            .commit(
+                ticket,
+                "balance",
+                Some(&current),
+                None,
+                &tag,
+                crate::core::clash_api::Cleanup::Preserve,
+            )
+            .await
+        {
             Ok(_) => {
                 let mut mem = self.last_rotated.write().unwrap_or_else(|e| e.into_inner());
                 *mem = Some(tag.clone());

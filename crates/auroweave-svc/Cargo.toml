@@ -9,6 +9,7 @@ name = "AuroDaemon"
 path = "src/main.rs"
 
 [dependencies]
+core-readiness = { path = "../core-readiness" }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

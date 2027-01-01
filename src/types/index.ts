@@ -379,7 +379,7 @@ export interface AppSettings {
   dns_remote_doh?: string;
   /** 节点域名解析专用直连 DNS（bootstrap）；支持 udp:// / tcp:// / https:// 前缀（缺省 https），默认 223.5.5.5 */
   dns_bootstrap_doh?: string;
-  /** bootstrap 备用直连 DNS（默认 udp://114.114.114.114，厂商+通道双异构对冲负缓存与 DoH 冷启动负答）；scheme 白名单同上 */
+  /** bootstrap 备用直连 DNS，默认为另一家 HTTPS 上游 */
   dns_bootstrap_backup_doh?: string;
   /** 自定义分组规则（CustomGroupRule JSON 数组；真实组类型由后端生成内核策略组） */
   custom_group_rules?: any[];
@@ -393,6 +393,10 @@ export interface AppSettings {
   /** TUN DNS 模式：hijack（默认劫持接口 DNS）/ disabled（不接管系统 DNS） */
   tun_dns_mode?: string;
   /** 切换节点时断开存量活跃连接（默认 true，避免长连接复用卡顿） */
+  group_configs?: Record<string, { interval?: number; tolerance?: number; url?: string; profile?: AppSettings["routing_profile"] }>;
+  routing_profile?: "adaptive" | "legacy" | "shadow" | "interactive" | "download" | "realtime";
+  node_dns_policy?: "primary" | "adaptive" | "parallel";
+  node_dual_stack?: "auto" | boolean;
   close_connections_on_switch?: boolean;
   /** UDP NAT 会话上限，0 = 内核按内存自适应 */
   udp_nat_max?: number;

@@ -1,6 +1,6 @@
+use log::{error, info, warn};
 use std::sync::Arc;
 use tauri::Manager;
-use log::{info, warn, error};
 
 /// 迁移旧版配置数据到统一配置目录
 ///
@@ -20,8 +20,11 @@ pub fn migrate_legacy_data(app_handle: &tauri::AppHandle) {
     // 步骤2: 清理旧版冗余的 config.json（仅 Windows 的 ProgramData 路径）
     #[cfg(target_os = "windows")]
     {
-        let program_data = std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_string());
-        let redundant_config = std::path::PathBuf::from(program_data).join("Auroweave").join("config.json");
+        let program_data =
+            std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_string());
+        let redundant_config = std::path::PathBuf::from(program_data)
+            .join("Auroweave")
+            .join("config.json");
         if redundant_config.exists() {
             let _ = std::fs::remove_file(redundant_config);
         }
@@ -44,7 +47,10 @@ pub fn migrate_legacy_data(app_handle: &tauri::AppHandle) {
         return;
     }
 
-    info!("[migrate] 检测到旧数据目录: {:?}，开始迁移至统一目录...", old_dir);
+    info!(
+        "[migrate] 检测到旧数据目录: {:?}，开始迁移至统一目录...",
+        old_dir
+    );
 
     // 步骤6: 逐个复制配置文件（仅在目标不存在时复制，避免覆盖）
     let files = vec!["config.json", "settings.json", "config.backup.json"];
@@ -88,10 +94,24 @@ pub fn migrate_legacy_data(app_handle: &tauri::AppHandle) {
 ///
 /// **竞态修复**：每次修改 settings 时，先重新从磁盘读取最新值，修改后立即持久化，
 /// 避免本地变量与磁盘不一致的竞态问题。
-pub async fn apply_core_mode_with_fallback(
-    app_handle: &tauri::AppHandle,
-) -> Result<(), String> {
+pub(crate) static APPLY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static APPLIED: std::sync::Mutex<Option<(u64, String, String)>> = std::sync::Mutex::new(None);
+pub(crate) fn forget_applied() {
+    *APPLIED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    crate::core::clash_api::invalidate_instance();
+}
+
+pub async fn apply_core_mode_with_fallback(app_handle: &tauri::AppHandle) -> Result<(), String> {
     // ---- 步骤1: 前置检查，确认 config.json 存在 ----
+    let _apply = APPLY.lock().await;
+    let result = apply_locked(app_handle).await;
+    if result.is_err() {
+        crate::system::proxy_guard::reconcile_soon();
+    }
+    result
+}
+
+pub(crate) async fn apply_locked(app_handle: &tauri::AppHandle) -> Result<(), String> {
     let config_dir = crate::get_config_dir();
     let config_path = config_dir.join("config.json");
     if !config_path.exists() {
@@ -104,28 +124,26 @@ pub async fn apply_core_mode_with_fallback(
         if let Ok(content) = serde_json::to_string_pretty(&default_config) {
             if let Err(e) = std::fs::write(&config_path, content) {
                 error!("[app] 创建默认 config.json 失败: {}", e);
-                return Ok(());
+                return Err(format!("创建默认配置失败: {e}"));
             }
             info!("[app] 默认 config.json 已创建");
         } else {
             error!("[app] 序列化默认配置失败");
-            return Ok(());
+            return Err("序列化默认配置失败".into());
         }
     }
 
     // ---- 步骤2: 根据最新 settings 重建 config.json ----
     // 端口、TUN 等配置可能已变化，需要重建后再拉起（失败记录详情，不再静默丢弃）
-    if let Err(e) = crate::commands::settings::rebuild_config_from_settings(app_handle) {
-        error!("[app] 重建 config.json 失败（将以现有配置继续启动）: {}", e);
-    }
-    // 每次读取最新的 settings，避免使用过期的本地缓存
+    crate::commands::settings::rebuild_config_from_settings(app_handle)
+        .map_err(|e| e.to_string())?;
     let mut settings = crate::commands::settings::settings_get_internal(app_handle);
 
     // 自动降级恢复：上次因一次性故障（慢机器/杀软扫描超时）被自动回退 local 时，
     // 本次启动仍先按服务模式尝试；再次失败才真正降级——旧实现首次失败即把
     // run_mode 永久写死为 local，造成「模式抖动后永不恢复服务模式」。
-    let auto_retry_service = settings.core.run_mode == "local"
-        && settings.core.service.last_fallback_reason.is_some();
+    let auto_retry_service =
+        settings.core.run_mode == "local" && settings.core.service.last_fallback_reason.is_some();
     if auto_retry_service {
         info!(
             "[app] 上次曾自动回退 local（原因: {:?}），本次重试服务模式",
@@ -136,10 +154,16 @@ pub async fn apply_core_mode_with_fallback(
         settings.core.run_mode = "service".to_string();
     }
 
-    let sm = app_handle.state::<Arc<crate::core::sidecar::SidecarManager>>().inner().clone();
+    let sm = app_handle
+        .state::<Arc<crate::core::sidecar::SidecarManager>>()
+        .inner()
+        .clone();
     let path_str = config_path.to_string_lossy().to_string();
 
-    info!("[app] 检测到 config.json，当前运行模式: {}", settings.core.run_mode);
+    info!(
+        "[app] 检测到 config.json，当前运行模式: {}",
+        settings.core.run_mode
+    );
 
     // ---- 步骤3: 统一清理旧状态 ----
     // 无论之前处于什么模式，先释放系统代理、停止 sing-box 进程
@@ -159,6 +183,33 @@ pub async fn apply_core_mode_with_fallback(
     // 确认确有残留才真正执行关闭/还原；无残留时零开销（绝大多数启动）。
     // 代价：确有残留时会多付一次探测（with_backup 内部会重算归属），
     // 但那本就是异常路径，换来常见路径完全零开销——值得。
+    let direct = settings.proxy_mode == "direct" && !settings.tun_enabled;
+    let signature = crate::commands::settings::config_file_hash().map(|hash| {
+        (
+            hash,
+            settings.core.run_mode.clone(),
+            settings.inbound_mode.clone(),
+        )
+    });
+    if !direct {
+        let candidate = std::fs::read(&config_path).map_err(|e| e.to_string())?;
+        core_readiness::Endpoint::parse(&candidate)?;
+        let bin = crate::core::sidecar::SidecarManager::resolve_binary_path()
+            .map_err(|e| e.to_string())?;
+        core_readiness::validate(&bin, &candidate).await?;
+        if std::fs::read(&config_path).ok().as_ref() != Some(&candidate) {
+            return Err("配置在检查时发生变化，请使用最新配置重试".into());
+        }
+        let unchanged =
+            signature.is_some() && signature == *APPLIED.lock().unwrap_or_else(|e| e.into_inner());
+        if unchanged
+            && crate::core::sidecar::ready(settings.clash_api_port, settings.mixed_port).await
+            && (!settings.tun_enabled || tun_present())
+        {
+            return finish_takeover(app_handle, &settings);
+        }
+    }
+    forget_applied();
     {
         // 目标态将继续持有系统代理（非直连/TUN）时，端点指向我们的代理状态
         // （无论开关态还是字段态判据）不是崩溃残留，而是我们自己的活的代理
@@ -187,19 +238,24 @@ pub async fn apply_core_mode_with_fallback(
             // 且内含回读校验，能暴露"以为清干净了其实没清"。
             // 必须用 _silent：普通版在 macOS 上会经 osascript 弹密码框，
             // 而启动期清理的既定约束是静默完成、不打扰用户
-            if let Err(e) = crate::system::sysproxy::set_system_proxy_with_backup_silent(
-                app_handle,
-                false,
-                0,
-            ) {
+            if let Err(e) =
+                crate::system::sysproxy::set_system_proxy_with_backup_silent(app_handle, false, 0)
+            {
                 // 失败不静默：残留代理 = 整机断网，必须留下线索
                 // （真正的兜底在 direct 快速路径的 finalize_direct_release）
                 error!("[app] 启动前清理系统代理失败: {}", e);
             }
         }
     }
-    let _ = sm.stop().await;
+    sm.stop().await.map_err(|e| e.to_string())?;
 
+    if settings.core.run_mode == "service" && direct {
+        let response = crate::core::ipc_client::send_ipc_request("SHUTDOWN_CORE", None).await?;
+        if !response.success {
+            return Err(response.error.unwrap_or_else(|| "无法停止服务内核".into()));
+        }
+        return finalize_direct_release(app_handle, &sm, &path_str, settings.mixed_port);
+    }
     if settings.core.run_mode == "service" {
         // ============ 服务模式路径 ============
         // ---- 步骤4a: 服务模式分支 ----
@@ -240,7 +296,9 @@ pub async fn apply_core_mode_with_fallback(
                     fallback = true;
                 } else {
                     info!("[app] 向系统服务同步配置文件...");
-                    if let Err(e) = crate::commands::settings::sync_config_to_service(app_handle).await {
+                    if let Err(e) =
+                        crate::commands::settings::sync_config_to_service(app_handle).await
+                    {
                         error!("[app] 配置同步至服务失败: {}，回退为本地运行模式", e);
                         persist_settings_patch(app_handle, |s| {
                             s.core.service.last_fallback_reason = Some("sync_failed".to_string());
@@ -259,236 +317,135 @@ pub async fn apply_core_mode_with_fallback(
             persist_settings_patch(app_handle, |s| {
                 s.core.run_mode = "local".to_string();
             });
-            info!("[app] 已回退为本地运行模式，开始 local 模式拉起流程...");
-
-            // 重新读取最新 settings 进行后续判断
-            let fb_settings = crate::commands::settings::settings_get_internal(app_handle);
-            let port = fb_settings.mixed_port;
-
-            if fb_settings.tun_enabled {
-                // local 模式 + TUN
-                #[cfg(target_os = "windows")]
-                {
-                    // Windows: 通过计划任务静默提权拉起 sing-box TUN
-                    if let Err(e) = crate::system::service_control::stop_direct_tun_task().await {
-                        warn!("[app] 回退前清理计划任务 TUN 残留失败: {}", e);
-                    }
-                    if let Err(e) = crate::system::service_control::run_direct_tun_task(app_handle) {
-                        error!("[app] 回退直接模式时静默拉起 TUN 失败: {}", e);
-                        persist_settings_patch(app_handle, |s| { s.tun_enabled = false; });
-                        spawn_local_start(app_handle, sm.clone(), path_str.clone(), port);
-                    } else {
-                        info!("[app] 回退直接模式 TUN 计划任务触发成功，等待进程启动...");
-                        if !wait_for_singbox_running().await {
-                            error!("[app] 本地运行模式下静默提权启动 TUN 失败: 进程未运行");
-                            #[cfg(target_os = "windows")]
-                            cleanup_tun_task_before_fallback().await;
-                            persist_settings_patch(app_handle, |s| { s.tun_enabled = false; });
-                            spawn_local_start(app_handle, sm.clone(), path_str.clone(), port);
-                        }
-                    }
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    // macOS: sing-box 通过 SUID 机制获得 root 特权，统一通过 sm.start 拉起
-                    if let Err(e) = sm.start(&path_str).await {
-                        error!("[app] 回退模式启动 sing-box TUN 失败: {}", e);
-                        persist_settings_patch(app_handle, |s| { s.tun_enabled = false; });
-                        spawn_local_start(app_handle, sm.clone(), path_str.clone(), port);
-                    } else {
-                        enforce_tun_invariant(app_handle);
-                    }
-                }
-                #[cfg(target_os = "linux")]
-                {
-                    // Linux: 直接启动 sing-box（TUN 需要应用以特权运行或使用 sudo）
-                    if let Err(e) = sm.start(&path_str).await {
-                        error!("[app] 回退模式启动 sing-box TUN 失败: {}", e);
-                        persist_settings_patch(app_handle, |s| { s.tun_enabled = false; });
-                        spawn_local_start(app_handle, sm.clone(), path_str.clone(), port);
-                    }
-                }
-            } else {
-                // local 模式无 TUN：直接启动子进程
-                let _ = sm.start(&path_str).await;
-                if let Err(e) =
-                    crate::system::sysproxy::set_system_proxy_with_backup(app_handle, true, port)
-                {
-                    error!(
-                        "[app] 回退模式设置系统代理失败（内核已起但流量未接管）: {}",
-                        e
-                    );
-                }
+            settings = crate::commands::settings::settings_get_internal(app_handle);
+            if settings.core.run_mode != "local" {
+                return Err("回退本地模式时未能保存设置".into());
             }
-            // 内核已拉起：按当前策略协调探测面生命周期（避免无谓唤醒与重复初始化）
-            crate::probe::spawn_probe_lifecycle_sync(app_handle);
+        } else {
+            if auto_retry_service {
+                persist_settings_patch(app_handle, |s| {
+                    s.core.run_mode = "service".into();
+                    s.core.service.last_fallback_reason = None;
+                });
+            }
+            wait_ready(&settings).await?;
+            finish_takeover(app_handle, &settings)?;
+            *APPLIED.lock().unwrap_or_else(|e| e.into_inner()) = signature;
             return Ok(());
-        }
-
-        // ---- 步骤4a-1: 服务模式成功路径上的直连快速路径 ----
-        // 放在 fallback 处理之后：若服务未安装/启动/同步失败，先走 run_mode=local 回退，
-        // 再判断 direct 快速路径，避免"提前 return 导致回退永不发生"。
-        // （direct 快速路径仅由成功的服务模式处理：通知服务停止内核即可，无需拉起）
-        let current_settings = crate::commands::settings::settings_get_internal(app_handle);
-        if current_settings.proxy_mode == "direct" && !current_settings.tun_enabled {
-            info!("[app] 服务模式下：系统处于直连且TUN关闭，通知服务停止内核");
-            let _ = crate::core::ipc_client::send_ipc_request("SHUTDOWN_CORE", None).await;
-            crate::system::sysproxy::restore_macos_tun_dns_silent();
-            // 收尾同 local 路径：内核都要停了，系统代理必须回读校验为已关闭
-            return crate::system::sysproxy::ensure_system_proxy_disabled(app_handle);
-        }
-
-        // ---- 步骤4a-3: 服务模式成功，设置系统代理 ----
-        info!("[app] 配置已成功同步至系统服务");
-        // 服务模式就绪：持久化 run_mode=service 并清除自动回退原因，
-        // 使「自动降级恢复」在下次启动不再误重试
-        if auto_retry_service {
-            persist_settings_patch(app_handle, |s| {
-                s.core.run_mode = "service".to_string();
-                s.core.service.last_fallback_reason = None;
-            });
-        }
-        let final_settings = crate::commands::settings::settings_get_internal(app_handle);
-        if final_settings.tun_enabled {
-            enforce_tun_invariant(app_handle);
-        } else if final_settings.inbound_mode == "none" {
-            // 仅代理模式（none）：仅作为代理端口服务，不接管系统网络
-            crate::system::sysproxy::restore_macos_tun_dns_silent();
-            let _ = crate::system::sysproxy::ensure_system_proxy_disabled(app_handle);
-            info!("[app] 服务模式处于仅代理模式 (none)，系统代理保持关闭");
-        } else {
-            crate::system::sysproxy::restore_macos_tun_dns_silent();
-            if let Err(e) = crate::system::sysproxy::set_system_proxy_with_backup(
-                app_handle,
-                true,
-                final_settings.mixed_port,
-            ) {
-                error!("[app] 服务模式设置系统代理失败: {}", e);
-            }
-        }
-    } else {
-        // ---- 步骤4b: 本地直接运行模式分支 ----
-        info!("[app] 直接运行模式 | TUN 已启用: {}", settings.tun_enabled);
-
-        // Windows：清理可能残留的 TUN 计划任务内核。
-        // 严禁提前到 run_mode 分支判断之前无条件调用——该函数按进程名
-        // 强杀 aurodaemon/sing-box，而服务模式的宿主正是 AuroDaemon.exe，
-        // 无条件调用等于每次启动/改设置/订阅刷新都先杀掉系统服务再重启，
-        // 人为放大每次变更的断流窗口，还可能导致服务模式被误降级。
-        #[cfg(target_os = "windows")]
-        if let Err(e) = crate::system::service_control::stop_direct_tun_task().await {
-            warn!("[app] 启动前清理计划任务 TUN 残留失败: {}", e);
-        }
-
-        // 直连且 TUN 关闭 → sing-box 保持停止，完全释放网络
-        // 这是纯直连模式，不启动任何代理进程
-        if settings.proxy_mode == "direct" && !settings.tun_enabled {
-            info!("[app] 系统处于直连且TUN关闭，sing-box 保持停止");
-            return finalize_direct_release(app_handle, &sm, &path_str, settings.mixed_port);
-        }
-
-        let port = settings.mixed_port;
-
-        if settings.tun_enabled {
-            // local 模式 + TUN
-            #[cfg(target_os = "windows")]
-            {
-                // Windows: 通过计划任务静默提权拉起 sing-box TUN
-                if let Err(e) = crate::system::service_control::run_direct_tun_task(app_handle) {
-                    error!("[app] 启动时直接模式下静默拉起 TUN 失败: {}", e);
-                    persist_settings_patch(app_handle, |s| { s.tun_enabled = false; });
-                    spawn_local_start(app_handle, sm.clone(), path_str.clone(), port);
-                    return Err(format!("静默提权任务启动失败，已回退为普通系统代理模式: {}", e));
-                } else {
-                    info!("[app] 计划任务 TUN 触发成功，等待进程启动...");
-                    if wait_for_singbox_running().await {
-                        info!("[app] 本地运行模式下通过计划任务静默提权启动 TUN 成功");
-                    } else {
-                        error!("[app] 本地运行模式下静默提权启动 TUN 失败: 进程未运行");
-                        #[cfg(target_os = "windows")]
-                        cleanup_tun_task_before_fallback().await;
-                        persist_settings_patch(app_handle, |s| { s.tun_enabled = false; });
-                        spawn_local_start(app_handle, sm.clone(), path_str.clone(), port);
-                        return Err("计划任务启动成功，但内核进程未见运行（可能配置错误或防病毒扫描延迟），已回退为系统代理".to_string());
-                    }
-                }
-            }
-            #[cfg(target_os = "macos")]
-            {
-                // macOS: sing-box 通过 SUID 机制获得 root 特权，统一通过 sm.start 拉起（永久免密）
-                if let Err(e) = sm.start(&path_str).await {
-                    error!("[app] macOS 启动 sing-box TUN 失败: {}", e);
-                    persist_settings_patch(app_handle, |s| { s.tun_enabled = false; });
-                    spawn_local_start(app_handle, sm.clone(), path_str.clone(), port);
-                    return Err(format!("TUN 模式启动失败: {}", e));
-                }
-            }
-            #[cfg(target_os = "linux")]
-            {
-                // Linux: 直接启动 sing-box（TUN 需要应用以特权运行或使用 sudo）
-                info!("[app] Linux 直接启动 sing-box TUN 模式");
-                if let Err(e) = sm.start(&path_str).await {
-                    error!("[app] 启动 sing-box TUN 失败: {}", e);
-                    persist_settings_patch(app_handle, |s| { s.tun_enabled = false; });
-                    spawn_local_start(app_handle, sm.clone(), path_str.clone(), port);
-                    return Err(format!("TUN 启动失败（可能需要管理员权限），已回退为系统代理: {}", e));
-                }
-            }
-
-            // 三条平台分支走到这里 = TUN 已成功接管
-            enforce_tun_invariant(app_handle);
-        } else {
-            // local 模式无 TUN：直接启动 sing-box 子进程
-            if let Err(e) = sm.start(&path_str).await {
-                warn!("[app] 启动 sing-box 失败: {}", e);
-                return Err(format!("启动内核进程失败: {}", e));
-            } else {
-                info!("[app] sing-box 进程已拉起");
-                if settings.inbound_mode == "none" {
-                    // 仅代理模式（none）：仅监听代理端口，不修改系统代理
-                    crate::system::sysproxy::restore_macos_tun_dns_silent();
-                    let _ = crate::system::sysproxy::ensure_system_proxy_disabled(app_handle);
-                    info!("[app] 处于仅代理模式 (none)，系统代理保持关闭");
-                } else if let Err(e) =
-                    crate::system::sysproxy::set_system_proxy_with_backup(app_handle, true, port)
-                {
-                    error!("[app] 设置系统代理失败（内核已运行但流量未接管）: {}", e);
-                }
-            }
         }
     }
 
-    // 内核成功接管（含服务模式与本地模式）后协调探测面生命周期（幂等+入口锁）
-    crate::probe::spawn_probe_lifecycle_sync(app_handle);
+    #[cfg(windows)]
+    if let Err(e) = crate::system::service_control::stop_direct_tun_task().await {
+        warn!("[app] 清理旧计划任务失败: {e}");
+    }
+    if direct {
+        return finalize_direct_release(app_handle, &sm, &path_str, settings.mixed_port);
+    }
+    if settings.tun_enabled {
+        #[cfg(windows)]
+        let started = crate::system::service_control::run_direct_tun_task(app_handle)
+            .map_err(|e| e.to_string());
+        #[cfg(not(windows))]
+        let started = sm.start(&path_str).await.map_err(|e| e.to_string());
+        let result = match started {
+            Ok(()) => wait_ready(&settings).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
+            warn!("[app] TUN 未就绪，重建普通代理配置后重试: {e}");
+            #[cfg(windows)]
+            cleanup_tun_task_before_fallback().await;
+            sm.stop().await.map_err(|e| e.to_string())?;
+            persist_settings_patch(app_handle, |s| {
+                s.tun_enabled = false;
+                s.inbound_mode = "system".into();
+            });
+            settings = crate::commands::settings::settings_get_internal(app_handle);
+            if settings.tun_enabled {
+                return Err("无法关闭 TUN，取消回退".into());
+            }
+            crate::commands::settings::rebuild_config_from_settings(app_handle)
+                .map_err(|e| e.to_string())?;
+            let bin = crate::core::sidecar::SidecarManager::resolve_binary_path()
+                .map_err(|e| e.to_string())?;
+            core_readiness::validate(
+                &bin,
+                &std::fs::read(&config_path).map_err(|e| e.to_string())?,
+            )
+            .await?;
+            sm.start(&path_str)
+                .await
+                .map_err(|err| format!("TUN 启动失败 ({e})，普通代理回退失败 ({err})"))?;
+        }
+    } else {
+        sm.start(&path_str)
+            .await
+            .map_err(|e| format!("启动内核进程失败: {e}"))?;
+    }
+    finish_takeover(app_handle, &settings)?;
+    *APPLIED.lock().unwrap_or_else(|e| e.into_inner()) =
+        crate::commands::settings::config_file_hash()
+            .map(|h| (h, settings.core.run_mode, settings.inbound_mode));
     Ok(())
 }
 
-/// TUN 接管的系统代理不变式：系统代理必须关闭
-///
-/// TUN 已在网卡层接管全部流量，系统代理同时开启会造成"双开"：流量先被 TUN
-/// 抓一次，再被系统代理送进 mixed 端口二次接管，表现为状态混乱、连接重复、
-/// 部分应用不走代理。
-///
-/// 此前 local TUN 分支与 config_editor 的 TUN 分支都不碰系统代理，只依赖启动
-/// 流程开头的清理（且被进程内期望态门控），"应用重启 + 有残留"的组合下会在
-/// 切换瞬间出现双开窗口。统一用 ensure_system_proxy_disabled 做回读校验，
-/// 且在 TUN 已接管后再执行一次，避免启动期清理与本次接管之间的时间差。
-fn enforce_tun_invariant(app_handle: &tauri::AppHandle) {
-    if let Err(e) = crate::system::sysproxy::ensure_system_proxy_disabled(app_handle) {
-        error!("[app] TUN 接管要求关闭系统代理，但关闭失败（双开风险）: {}", e);
-    }
-    // macOS TUN 模式下同步将系统 DNS 指向 172.19.0.2（TUN 对端），
-    // 强制 mDNSResponder 流量走 utun 隧道，彻底避免物理网卡 DNS 抢答投毒与 IPv6 泄漏
-    crate::system::sysproxy::set_macos_tun_dns();
+pub(crate) fn tun_present() -> bool {
+    // 绑定指定隧道地址，兼容 macOS 自动命名的 utun。
+    std::net::UdpSocket::bind(("172.19.0.1", 0)).is_ok()
 }
 
-/// 直连模式收尾：关停系统代理 + 回读校验残留 + 兜底保网
-///
-/// 系统代理停在 127.0.0.1 而内核已停 = 整机断网，因此"关闭代理"必须以
-/// **回读校验**为成功判据（见 sysproxy::ensure_system_proxy_disabled）。
-/// 万一关不掉（用户拒绝提权 / 个别网络服务拒绝写入），这里兜底把内核拉起：
-/// 系统代理本就指向本地 mixed 端口，内核在则网络照常可用，绝不留下
-/// "代理还开着、内核却没了"的静默断网状态，同时把失败原因上抛给调用方。
+async fn wait_ready(settings: &crate::commands::settings::AppSettings) -> Result<(), String> {
+    let endpoint = core_readiness::Endpoint::new(
+        settings.clash_api_port,
+        settings.mixed_port,
+        crate::core::clash_api::get_clash_api_secret(),
+    )?;
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    while tokio::time::Instant::now() < until {
+        if endpoint.ready().await && (!settings.tun_enabled || tun_present()) {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+    Err("控制接口、mixed 握手或 TUN 地址未就绪".into())
+}
+
+pub(crate) fn finish_takeover(
+    app: &tauri::AppHandle,
+    settings: &crate::commands::settings::AppSettings,
+) -> Result<(), String> {
+    use crate::system::sysproxy::*;
+    if settings.tun_enabled {
+        ensure_system_proxy_disabled(app)?;
+        if !tun_present() {
+            return Err("TUN 接管地址尚不可用".into());
+        }
+        set_macos_tun_dns();
+    } else {
+        restore_macos_tun_dns_silent();
+        if settings.inbound_mode == "none" {
+            ensure_system_proxy_disabled(app)?;
+        } else {
+            let port = settings.mixed_port;
+            let result = set_system_proxy_with_backup(app, true, port);
+            if result.is_err() || !get_system_proxy_status() || !is_own_proxy_endpoint(app, port) {
+                crate::system::proxy_guard::set_desired(false);
+                let reason = result
+                    .err()
+                    .unwrap_or_else(|| "写入代理后回读不一致".into());
+                if is_own_proxy_endpoint(app, port) || is_proxy_field_polluted(app) {
+                    set_system_proxy_with_backup_silent(app, false, 0)
+                        .map_err(|e| format!("{reason}，还原失败: {e}"))?;
+                }
+                return Err(reason);
+            }
+        }
+    }
+    crate::probe::spawn_probe_lifecycle_sync(app);
+    Ok(())
+}
+
 fn finalize_direct_release(
     app_handle: &tauri::AppHandle,
     sm: &Arc<crate::core::sidecar::SidecarManager>,
@@ -543,38 +500,17 @@ async fn wait_for_service_ipc_ready() -> bool {
     for delay in BACKOFFS_MS {
         tokio::time::sleep(tokio::time::Duration::from_millis(delay)).await;
         // 用一次轻量 GET_STATUS 探测 IPC 管道可用性（成功即视为就绪）
-        if crate::core::ipc_client::send_ipc_request("GET_STATUS", None).await.is_ok() {
+        if crate::core::ipc_client::send_ipc_request("GET_STATUS", None)
+            .await
+            .is_ok()
+        {
             return true;
         }
     }
     false
 }
 
-/// 在后台异步启动 sing-box 子进程并设置系统代理
-///
-/// 用于 TUN 拉起失败后的回退场景：在后台 spawn 一个任务启动普通代理模式，
-/// 避免阻塞当前调用链。
-fn spawn_local_start(
-    app_handle: &tauri::AppHandle,
-    sm: Arc<crate::core::sidecar::SidecarManager>,
-    path: String,
-    port: u16,
-) {
-    let handle = app_handle.clone();
-    tokio::spawn(async move {
-        crate::system::sysproxy::restore_macos_tun_dns_silent();
-        let _ = sm.start(&path).await;
-        // 走带快照的入口：TUN 回退同样是一次"接管"，必须先记录用户原配置
-        if let Err(e) = crate::system::sysproxy::set_system_proxy_with_backup(&handle, true, port) {
-            error!("[app] TUN 回退为系统代理时设置失败（用户以为已接管）: {}", e);
-        }
-    });
-}
-
-/// 仅拉起内核，**不触碰系统代理**
-///
-/// 与 spawn_local_start 的区别：系统代理已经处于开启态（且关不掉），
-/// 此处要做的只是让 127.0.0.1:mixed_port 上有人监听，避免整机断网。
+/// 直连释放失败时保留可用的本地监听，避免残留代理造成断网。
 fn spawn_core_only(sm: Arc<crate::core::sidecar::SidecarManager>, path: String) {
     tokio::spawn(async move {
         if let Err(e) = sm.start(&path).await {
@@ -586,27 +522,7 @@ fn spawn_core_only(sm: Arc<crate::core::sidecar::SidecarManager>, path: String) 
     });
 }
 
-/// 轮询等待 sing-box 进程启动（最多 10 秒）
-///
-/// 在通过计划任务静默提权启动 TUN 后，需要等待进程实际运行起来。
-/// 每 200ms 检测一次，最多检测 50 次（共 10 秒）。旧实现 5 秒在杀软扫描
-/// AuroDaemon.exe 的机器上不足——超时即降级会造成「计划任务内核稍后启动，
-/// 与降级拉起的 sidecar 实例争抢端口」的双内核竞争。
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-async fn wait_for_singbox_running() -> bool {
-    for _ in 0..50 {
-        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-        if crate::system::service_control::query_singbox_process_running() {
-            return true;
-        }
-    }
-    false
-}
-
-/// TUN 计划任务等待超时后的收尾：先清理计划任务内核再降级
-///
-/// 降级前必须 `schtasks /end` + 按名清场：计划任务可能仍在冷启动（杀软扫描），
-/// 直接 spawn_local_start 会稍后与新 sidecar 实例争抢 mixed/clash 端口。
+/// 确认降级前先取消可能延迟启动的计划任务。
 #[cfg(target_os = "windows")]
 async fn cleanup_tun_task_before_fallback() {
     warn!("[app] TUN 计划任务等待超时，先清理计划任务内核再降级为系统代理");

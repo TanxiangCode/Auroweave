@@ -41,6 +41,7 @@ impl Drop for AtomicFlagResetGuard {
 /// 批量延迟测试实时进度事件负载
 #[derive(Clone, serde::Serialize)]
 pub struct LatencyProgressPayload {
+    pub request_id: Option<u64>,
     pub current_index: usize,
     pub total: usize,
     pub current_node: String,
@@ -74,6 +75,9 @@ async fn dispatch_latency_wave<F>(
     window: usize,
     initial_stagger_ms: u64,
     refill_stagger_ms: u64,
+    batch: bool,
+    retry: bool,
+    version: (u64, u64),
     mut on_each: F,
 ) where
     F: FnMut(String, u16),
@@ -83,13 +87,13 @@ async fn dispatch_latency_wave<F>(
     let mut in_flight = 0usize;
     let window = window.max(1);
     while in_flight < window {
-        if LATENCY_CANCELLED.load(Ordering::Relaxed) {
+        if batch && LATENCY_CANCELLED.load(Ordering::Relaxed) {
             break;
         }
         let Some(tag) = queue.next() else { break };
         if in_flight > 0 && initial_stagger_ms > 0 {
             tokio::time::sleep(Duration::from_millis(initial_stagger_ms)).await;
-            if LATENCY_CANCELLED.load(Ordering::Relaxed) {
+            if batch && LATENCY_CANCELLED.load(Ordering::Relaxed) {
                 break;
             }
         }
@@ -100,21 +104,24 @@ async fn dispatch_latency_wave<F>(
             url.to_string(),
             timeout,
             reuse,
+            batch,
+            retry,
+            version,
         ));
     }
 
     while let Some(joined) = join_set.join_next().await {
-        if let Ok((tag, delay)) = joined {
+        if let Ok((tag, Some(delay))) = joined {
             on_each(tag, delay);
         }
         in_flight = in_flight.saturating_sub(1);
-        if LATENCY_CANCELLED.load(Ordering::Relaxed) {
+        if batch && LATENCY_CANCELLED.load(Ordering::Relaxed) {
             continue; // 取消后不再补位
         }
         if let Some(tag) = queue.next() {
             if refill_stagger_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(refill_stagger_ms)).await;
-                if LATENCY_CANCELLED.load(Ordering::Relaxed) {
+                if batch && LATENCY_CANCELLED.load(Ordering::Relaxed) {
                     continue;
                 }
             }
@@ -125,6 +132,9 @@ async fn dispatch_latency_wave<F>(
                 url.to_string(),
                 timeout,
                 reuse,
+                batch,
+                retry,
+                version,
             ));
         }
     }
@@ -146,8 +156,9 @@ pub async fn speedtest_run_latency(
     probe: State<'_, Arc<ProbeScheduler>>,
     group_tag: String,
     node_tags: Vec<String>,
+    request_id: Option<u64>,
 ) -> Result<ApiResponse<HashMap<String, u16>>, AppError> {
-    run_latency_batch_internal(app_handle, probe.inner().clone(), group_tag, node_tags, false).await
+    run_latency_batch_internal(app_handle, probe.inner().clone(), group_tag, node_tags, false, request_id).await
 }
 
 /// 批量延迟测试内部共享入口（供 IPC 命令与订阅更新后置自动检测复用）
@@ -157,6 +168,7 @@ pub(crate) async fn run_latency_batch_internal(
     group_tag: String,
     node_tags: Vec<String>,
     skip_clash_group_filter: bool,
+    request_id: Option<u64>,
 ) -> Result<ApiResponse<HashMap<String, u16>>, AppError> {
     log::info!(
         "触发 [{}] 分组共 {} 个节点的延迟测试（轻平面）",
@@ -246,7 +258,9 @@ pub(crate) async fn run_latency_batch_internal(
     };
 
     // 重置取消标志
-    LATENCY_CANCELLED.store(false, Ordering::Relaxed);
+    if is_multi_batch {
+        LATENCY_CANCELLED.store(false, Ordering::Relaxed);
+    }
 
     // 平面必须就绪且覆盖本批 tag：否则整批节点都拿不到端口，全部记失败。
     // 「就绪」只看进程活着，快照可能停在旧订阅（排他切换时内核未运行），
@@ -255,7 +269,7 @@ pub(crate) async fn run_latency_batch_internal(
         Ok(p) => p,
         Err(e) => {
             log::warn!("[speedtest] 探测面未就绪，延迟测试中止: {}", e);
-            emit_latency_terminal(&app_handle, node_tags.len());
+            emit_latency_terminal(&app_handle, node_tags.len(), request_id);
             return Ok(ApiResponse::err(
                 AppError::Sidecar(format!("探测面未就绪，无法测延迟: {}", e)),
                 503,
@@ -264,6 +278,7 @@ pub(crate) async fn run_latency_batch_internal(
     };
 
     let total = node_tags.len();
+    let version = plane.version().await;
     let (url, timeout, reuse, concurrency) = {
         let c = probe.config().await;
         (
@@ -295,10 +310,14 @@ pub(crate) async fn run_latency_batch_internal(
         window,
         LATENCY_INITIAL_STAGGER_MS,
         LATENCY_REFILL_STAGGER_MS,
+        is_multi_batch,
+        false,
+        version,
         |tag, delay| {
             record_latency_result(
                 &app_handle,
                 &mut done_index,
+                request_id,
                 total,
                 &mut results,
                 &mut pending_records,
@@ -309,29 +328,11 @@ pub(crate) async fn run_latency_batch_internal(
     )
     .await;
 
-    // 取消后未派发的节点、以及任务 panic 等异常未覆盖的节点，一律补 0，
-    // 保证进度事件数与 total 一致。与测速/解锁统一使用空节点终止哨兵：前端
-    // 不能只依赖 invoke Promise 的 finally——大批量任务若前端保护性超时，
-    // 迟到的进度事件仍会到达，必须有后端权威终止事件收尾。
-    for tag in &node_tags {
-        if !results.contains_key(tag) {
-            record_latency_result(
-                &app_handle,
-                &mut done_index,
-                total,
-                &mut results,
-                &mut pending_records,
-                tag.clone(),
-                0,
-            );
-        }
-    }
-
-    // 队尾低并发补测：仅批量场景且未取消时，对首轮超时节点以 3 并发 + 150ms 错峰复测一次
+    // 未派发、端口失效及旧世代的结果不参与补测、不落库。终止哨兵结束 UI 进度。
     if node_tags.len() > 1 && !LATENCY_CANCELLED.load(Ordering::Relaxed) {
         let retry_tags: Vec<String> = node_tags
             .iter()
-            .filter(|tag| results.get(*tag).copied().unwrap_or(0) == 0)
+            .filter(|tag| results.get(*tag) == Some(&0))
             .cloned()
             .collect();
         if !retry_tags.is_empty() {
@@ -351,6 +352,9 @@ pub(crate) async fn run_latency_batch_internal(
                 LATENCY_RETRY_CONCURRENCY,
                 LATENCY_RETRY_STAGGER_MS,
                 LATENCY_RETRY_STAGGER_MS,
+                true,
+                true,
+                version,
                 |tag, delay| {
                     if delay > 0 {
                         recovered_count += 1;
@@ -363,6 +367,7 @@ pub(crate) async fn run_latency_batch_internal(
                         let _ = app_handle.emit(
                             "latency-test-progress",
                             LatencyProgressPayload {
+                                request_id,
                                 current_index: total,
                                 total,
                                 current_node: tag,
@@ -379,9 +384,12 @@ pub(crate) async fn run_latency_batch_internal(
         }
     }
 
-    emit_latency_terminal(&app_handle, total);
+    emit_latency_terminal(&app_handle, total, request_id);
 
     // 攒批写库：300 节点原逐条 fsync，合并为单事务（spawn_blocking 不阻塞 async worker）
+    if plane.version().await != version {
+        return Ok(ApiResponse::ok(HashMap::new()));
+    }
     if !pending_records.is_empty() {
         let records: Vec<(String, u64, u64, Option<u64>)> = pending_records
             .into_iter()
@@ -392,28 +400,7 @@ pub(crate) async fn run_latency_batch_internal(
         });
     }
 
-    // 回灌探测表。手动批与后台探测现在同口径，回灌不会给表引入第二种样本。
-    // 失败用 record_manual_failure（不增 fail_streak、不进退避）：一次失败不
-    // 代表节点真死，指数退避会让健康节点长期缺席自动切换的候选池。退避是
-    // 后台探测的职责——它按 FailureClass 分类决定。
-    //
-    // 合流场景下同一次测量会被写两遍（后台那一遍带退避语义）：record_success
-    // 多推一个样本，32 窗口取中位数下影响可忽略。
-    {
-        let table = probe.table();
-        let mut t = table.write().await;
-        let now = chrono::Utc::now().timestamp_millis();
-        for (tag, delay) in &results {
-            if let Some(n) = t.get_mut(tag) {
-                if *delay > 0 {
-                    n.record_success(*delay, now);
-                } else {
-                    n.record_manual_failure(now);
-                }
-            }
-        }
-    }
-
+    // 探测面在物理测量完成时提交一次。批次收尾只保存展示记录。
     log::info!(
         "延迟测试完成: 成功 {} / 失败 {} / 总计 {}",
         results.values().filter(|&&d| d > 0).count(),
@@ -555,36 +542,54 @@ async fn measure_tag(
     url: String,
     timeout: Duration,
     reuse: bool,
-) -> (String, u16) {
-    if LATENCY_CANCELLED.load(Ordering::Relaxed) {
-        return (tag, 0);
+    batch: bool,
+    retry: bool,
+    version: (u64, u64),
+) -> (String, Option<u16>) {
+    let cancelled = || batch && LATENCY_CANCELLED.load(Ordering::Relaxed);
+    if cancelled() || plane.version().await != version {
+        return (tag, None);
     }
-    let started = std::time::Instant::now();
-    if let Some(ProbeOutcome::Success(rtt)) = plane.measure_node(&tag, &url, timeout, reuse).await {
-        return (tag, rtt);
-    }
-    // 首次探测快速失败（如 Hysteria2 常驻 QUIC 会话陈旧触发 502 Bad Gateway 重置、
-    // 同源中转 DNS 轮询偶发命中死 IP 或并发握手瞬时碰撞）且尚未耗尽超时预算时，
-    // 短暂退避 180ms 后自动重试一次，避免单点可通节点在批量测速中被误判超时。
-    if !LATENCY_CANCELLED.load(Ordering::Relaxed)
-        && started.elapsed() + Duration::from_millis(400) < timeout
-    {
-        tokio::time::sleep(Duration::from_millis(180)).await;
-        if !LATENCY_CANCELLED.load(Ordering::Relaxed) {
-            if let Some(ProbeOutcome::Success(rtt)) =
-                plane.measure_node(&tag, &url, timeout, reuse).await
-            {
-                return (tag, rtt);
+    let measurement = async {
+        let started = std::time::Instant::now();
+        let mut result = plane
+            .measure_attempt(&tag, &url, timeout, reuse, retry)
+            .await;
+        if matches!(result, Some(ProbeOutcome::Failure(_)))
+            && !cancelled()
+            && started.elapsed() + Duration::from_millis(400) < timeout
+        {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            if !cancelled() && plane.version().await == version {
+                result = plane
+                    .measure_attempt(&tag, &url, timeout, reuse, true)
+                    .await;
             }
         }
+        result
+    };
+    let result = tokio::select! {
+        biased;
+        _=async{while !cancelled(){tokio::time::sleep(Duration::from_millis(25)).await;}},if batch=>None,
+        r=measurement=>r,
+    };
+    if cancelled() || plane.version().await != version {
+        return (tag, None);
     }
-    (tag, 0)
+    (
+        tag,
+        result.map(|r| match r {
+            ProbeOutcome::Success(rtt) => rtt,
+            ProbeOutcome::Failure(_) => 0,
+        }),
+    )
 }
 
-fn emit_latency_terminal(app: &AppHandle, total: usize) {
+fn emit_latency_terminal(app: &AppHandle, total: usize, request_id: Option<u64>) {
     if let Err(e) = app.emit(
         "latency-test-progress",
         LatencyProgressPayload {
+            request_id,
             current_index: total,
             total,
             current_node: String::new(),
@@ -598,6 +603,7 @@ fn emit_latency_terminal(app: &AppHandle, total: usize) {
 fn record_latency_result(
     app: &AppHandle,
     done_index: &mut usize,
+    request_id: Option<u64>,
     total: usize,
     results: &mut HashMap<String, u16>,
     pending: &mut Vec<(String, u16)>,
@@ -608,6 +614,7 @@ fn record_latency_result(
     let _ = app.emit(
         "latency-test-progress",
         LatencyProgressPayload {
+            request_id,
             current_index: (*done_index).min(total),
             total,
             current_node: tag.clone(),
@@ -749,7 +756,7 @@ pub async fn speedtest_run_single(
     // 降级测的是用户真实出口，与平面测速同属重流量，并发即两边数字一起失真。
     let _rotation = crate::core::egress_rotation::rotation_lock().lock().await;
     let _suspend = crate::probe::full_suspend(&app_handle).await;
-    let client = ClashApiClient::default();
+    let client = ClashApiClient::default().rotation_client();
     let mut restored: Option<(String, String)> = None; // (group_tag, original_now)
     if let Ok(proxies) = client.get_proxies().await {
         if let Some(proxies) = proxies.get("proxies").and_then(|p| p.as_object()) {
@@ -791,6 +798,9 @@ pub async fn speedtest_run_single(
         })
         .await;
 
+    if client.interrupted() {
+        return Ok(ApiResponse::err("出口选择已变化，测速结果已丢弃", 409));
+    }
     // 持久化有效单节点测速历史（0 bps 失败不写库、不覆盖已有高速权重）
     if let Ok(ref res) = result {
         record_valid_throughput(&app_handle, &node_tag, res).await;
@@ -862,6 +872,7 @@ pub async fn speedtest_get_results(
         Ok(persisted) => {
             for (tag, record) in persisted {
                 results.entry(tag).or_insert_with(|| ThroughputResult {
+                    network: crate::probe::scheduler::network_epoch(),
                     download_bps: record.download_bps,
                     upload_bps: record.upload_bps,
                     tested_at: record.tested_at,
@@ -898,6 +909,75 @@ pub async fn speedtest_get_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancel_after_ten_keeps_remaining_ninety_healthy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let probe = crate::probe::ProbeScheduler::default();
+        let plane = probe.plane();
+        let names: Vec<_> = (0..100).map(|i| format!("node-{i}")).collect();
+        let table = probe.table();
+        {
+            let mut t = table.write().await;
+            t.reset_to(&names, 1);
+            for tag in &names {
+                t.get_mut(tag).unwrap().record_success(88, 2);
+            }
+        }
+        plane
+            .set_ports(names.iter().map(|n| (n.clone(), port)).collect())
+            .await;
+        LATENCY_CANCELLED.store(false, Ordering::SeqCst);
+        let mut done = 0;
+        dispatch_latency_wave(
+            &plane,
+            names.clone(),
+            "http://example.test/generate_204",
+            Duration::from_secs(1),
+            false,
+            1,
+            0,
+            0,
+            true,
+            false,
+            plane.version().await,
+            |_, delay| {
+                assert!(delay > 0);
+                done += 1;
+                if done == 10 {
+                    LATENCY_CANCELLED.store(true, Ordering::SeqCst);
+                }
+            },
+        )
+        .await;
+        LATENCY_CANCELLED.store(false, Ordering::SeqCst);
+        server.abort();
+        assert_eq!(done, 10);
+        let t = table.read().await;
+        for name in &names[10..] {
+            let n = t.get(name).unwrap();
+            assert_eq!(
+                (
+                    n.last_ok_at,
+                    n.rtt_ms,
+                    n.last_failed_at,
+                    n.evidence.measurement
+                ),
+                (Some(2), Some(88), None, 0)
+            );
+        }
+    }
 
     #[test]
     fn group_type_detection_covers_all_sing_box_group_kinds() {

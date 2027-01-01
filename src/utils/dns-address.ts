@@ -31,6 +31,30 @@ export function stripDnsScheme(value: string): string {
   return value.trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
 }
 
+function dnsIdentity(value: string): string {
+  const host = stripDnsScheme(value).toLowerCase().replace(/\.+$/, "");
+  if (host.includes(":")) {
+    try {
+      return new URL(`https://[${host}]`).hostname;
+    } catch {
+      return host;
+    }
+  }
+  return host;
+}
+
+export function sameDnsServer(a: string, b: string): boolean {
+  return dnsIdentity(a) === dnsIdentity(b);
+}
+
+/** 与后端自动策略一致。无前缀的已保存地址使用 HTTPS。 */
+export function canRaceDns(primary: string, backup: string): boolean {
+  return [primary, backup].every(value => {
+    const address = value.trim();
+    return !!address && (!address.includes("://") || address.startsWith("https://"));
+  }) && !sameDnsServer(primary, backup);
+}
+
 /**
  * 规整并校验用户输入的 DNS 地址。
  *

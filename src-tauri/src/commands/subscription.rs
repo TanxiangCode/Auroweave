@@ -3,7 +3,7 @@
 ///
 /// 订阅信息持久化到 config_dir/subscriptions.json
 /// 流程: 导入 → 拉取 → 解析 → 生成config.json → 拉起/热重载 → 持久化订阅元数据
-use crate::core::clash_api::ClashApiClient;
+use crate::core::clash_api::{ClashApiClient, ProxyActivity};
 use crate::core::config_builder::{
     ConfigBuilder, RULE_SET_URL_GEOIP_CN, RULE_SET_URL_GEOSITE_CN,
 };
@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct SubscriptionUserInfo {
     pub upload_bytes: u64,
     pub download_bytes: u64,
@@ -32,7 +32,7 @@ pub struct SubscriptionFilterRule {
     pub rename_replace: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Subscription {
     pub id: String,
     pub name: String,
@@ -478,19 +478,18 @@ fn is_private_network_url(url: &str) -> bool {
     }
 }
 
-/// 内部核心函数：拉取订阅 URL 内容并解析为 outbounds 与 userinfo
+/// 一次订阅下载的格式、节点、流量信息和原文。
+type FetchedSubscription = (
+    SubscriptionFormat,
+    Vec<crate::core::parser::ParsedOutbound>,
+    Option<SubscriptionUserInfo>,
+    String,
+);
+
 async fn fetch_and_parse(
     url: &str,
     custom_ua: Option<&str>,
-) -> Result<
-    (
-        SubscriptionFormat,
-        Vec<crate::core::parser::ParsedOutbound>,
-        Option<SubscriptionUserInfo>,
-        String,
-    ),
-    AppError,
-> {
+) -> Result<FetchedSubscription, AppError> {
     let ua = custom_ua.unwrap_or(DEFAULT_SUBSCRIPTION_UA);
 
     // 内网订阅源（NAS / 路由器 / 自建订阅管理器）跳过一切代理直连。
@@ -651,6 +650,13 @@ pub fn collect_active_outbounds() -> Result<Vec<crate::core::parser::ParsedOutbo
 fn collect_active_outbounds_with_sub_tags(
     target_sub_id: Option<&str>,
 ) -> Result<(Vec<crate::core::parser::ParsedOutbound>, Vec<String>), AppError> {
+    collect_with_sources(target_sub_id, &mut std::collections::HashMap::new())
+}
+
+pub(crate) fn collect_with_sources(
+    target_sub_id: Option<&str>,
+    sources: &mut std::collections::HashMap<String, String>,
+) -> Result<(Vec<crate::core::parser::ParsedOutbound>, Vec<String>), AppError> {
     let subs = load_subscriptions();
     let mut outbounds: Vec<crate::core::parser::ParsedOutbound> = Vec::new();
     let mut sub_tags: Vec<String> = Vec::new();
@@ -696,6 +702,7 @@ fn collect_active_outbounds_with_sub_tags(
                     {
                         sub_tags.push(node.tag.clone());
                     }
+                    sources.insert(node.tag.clone(), sub.id.clone());
                     outbounds.push(node);
                 }
             }
@@ -968,15 +975,25 @@ async fn build_and_apply_config(
     let config_json = config_builder.build()?;
 
     let config_path = config_dir.join("config.json");
+    let _apply = crate::system::startup::APPLY.lock().await;
     let backup_path = config_dir.join("config.backup.json");
 
     // 读取写盘前的既有最终配置字节（已包含 rebuild_config_from_settings 叠加项），
     // 用于运行态判定新配置是否与当前生效配置完全一致。
-    let previous_config_bytes = fs::read(&config_path).ok();
+    let previous_config_bytes = if config_path.exists() {
+        Some(fs::read(&config_path).map_err(|e| AppError::Io(format!("读取旧配置失败: {e}")))?)
+    } else {
+        None
+    };
+    let core_running = crate::commands::settings::core_query_running(app_handle.clone())
+        .await
+        .data
+        .ok_or_else(|| AppError::Sidecar("内核状态未知，原配置未变更".into()))?;
 
     // 备份当前配置文件
-    if config_path.exists() {
-        let _ = fs::copy(&config_path, &backup_path);
+    if let Some(previous) = previous_config_bytes.as_ref() {
+        crate::fs_utils::atomic_write(&backup_path, previous)
+            .map_err(|e| AppError::Io(format!("备份旧配置失败: {e}")))?;
     }
 
     // 原子写（tmp+rename）+ 序列化失败即报错：旧实现直接 fs::write 覆盖主
@@ -999,13 +1016,33 @@ async fn build_and_apply_config(
     //    才能操作"的观感来源；
     // 3. 运行态每次操作都 stop+start+3s API 等待+系统代理往返，叠加冷缓存
     //    rule-set 下载，整体表现为"非常慢"。
-    let core_running = crate::commands::settings::core_query_running(app_handle.clone())
-        .await
-        .data
-        .unwrap_or(false);
+    let restore = || -> Result<(), AppError> {
+        if let Some(previous) = previous_config_bytes.as_ref() {
+            crate::fs_utils::atomic_write(&config_path, previous)
+                .map_err(|e| AppError::Io(format!("旧配置写回失败: {e}")))
+        } else {
+            std::fs::remove_file(&config_path)
+                .map_err(|e| AppError::Io(format!("撤销首次配置失败: {e}")))
+        }
+    };
+    let prepare = async {
+        crate::commands::settings::rebuild_config_from_settings(app_handle)?;
+        let bytes = fs::read(&config_path).map_err(|e| AppError::Io(e.to_string()))?;
+        let bin = crate::core::sidecar::SidecarManager::resolve_binary_path()?;
+        core_readiness::validate(&bin, &bytes)
+            .await
+            .map_err(AppError::Config)?;
+        Ok::<_, AppError>(bytes)
+    }
+    .await;
+    let bytes = match prepare {
+        Ok(v) => v,
+        Err(e) => {
+            restore().map_err(|r| AppError::Config(format!("配置失败 ({e})，回滚失败 ({r})")))?;
+            return Err(e);
+        }
+    };
     if !core_running {
-        // 应用 TUN / 端口等设置覆写（运行态由 apply_core_mode_with_fallback 内部统一执行，避免重复写盘）
-        let _ = crate::commands::settings::rebuild_config_from_settings(app_handle);
         log::info!(
             "[subscription] 内核未运行，新配置已写入 config.json（{} 个节点），将在内核下次启动时生效",
             node_count
@@ -1021,37 +1058,23 @@ async fn build_and_apply_config(
 
     // 运行态先将设置覆写落盘得到最终 config.json，再与修改前内容对比：
     // 若订阅更新后节点与规则完全未变，跳过内核与 TUN 重启，避免每小时闪断。
-    if let Err(e) = crate::commands::settings::rebuild_config_from_settings(app_handle) {
-        log::warn!("[subscription] 叠加设置覆写失败（继续走常规重启应用）: {}", e);
-    } else {
-        let next_config_bytes = fs::read(&config_path).ok();
-        if previous_config_bytes.is_some() && previous_config_bytes == next_config_bytes {
-            log::info!(
-                "[subscription] 聚合配置内容未变化，跳过内核重启（{} 个节点）",
-                node_count
-            );
-            let _ = app_handle.emit("proxy-groups-updated", "config-unchanged");
-            return Ok(node_count);
-        }
+    if previous_config_bytes.as_ref() == Some(&bytes) {
+        let _ = app_handle.emit("proxy-groups-updated", "config-unchanged");
+        return Ok(node_count);
     }
-
     let clash_client = ClashApiClient::default();
-    if let Err(e) = crate::system::startup::apply_core_mode_with_fallback(app_handle).await {
-        log::error!(
-            "[subscription] 拉起 sing-box 失败 ({})，尝试自动回滚备份...",
-            e
-        );
-        if backup_path.exists() {
-            let _ = fs::copy(&backup_path, &config_path);
-            let _ = crate::system::startup::apply_core_mode_with_fallback(app_handle).await;
+    if let Err(e) = crate::system::startup::apply_locked(app_handle).await {
+        restore().map_err(|r| AppError::Sidecar(format!("启动失败 ({e})，回滚失败 ({r})")))?;
+        if previous_config_bytes.is_none() {
+            return Err(AppError::Sidecar(format!("启动失败 ({e})，无旧配置")));
         }
-        return Err(AppError::Sidecar(format!(
-            "启动核心失败，已自动回滚备份: {}",
-            e
-        )));
+        return Err(AppError::Sidecar(
+            match crate::system::startup::apply_locked(app_handle).await {
+                Ok(()) => format!("新配置启动失败 ({e})，旧配置已恢复并通过就绪检查"),
+                Err(r) => format!("新配置启动失败 ({e})，恢复旧配置也失败 ({r})"),
+            },
+        ));
     }
-
-    // 等待 ClashAPI 完全就绪（热重载后需要短暂时间让新配置生效）
     let mut api_ready = false;
     for i in 0..10 {
         tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
@@ -1467,12 +1490,88 @@ pub async fn subscription_delete_all(app_handle: AppHandle) -> ApiResponse<()> {
     ApiResponse::ok(())
 }
 
+/// 定时刷新只在内存中暂存已下载的轮换，应用前不改写磁盘或更新上次成功时间。
+struct DeferredRotation {
+    subscription: Subscription,
+    fetched_at: i64,
+    raw_text: String,
+    user_info: Option<SubscriptionUserInfo>,
+    activity: ProxyActivity,
+}
+
+impl DeferredRotation {
+    fn still_current(&self, sub: &Subscription, now: i64) -> bool {
+        &self.subscription == sub
+            && sub.is_active
+            && effective_auto_update_interval_ms(sub)
+                .is_some_and(|interval| (0..interval).contains(&(now - self.fetched_at)))
+    }
+}
+
+/// 最多等待十分钟或订阅周期的四分之一，向下取整至轮询节拍。
+fn rotation_can_wait(age_ms: i64, interval_ms: i64) -> bool {
+    const MAX_WAIT_MS: i64 = 10 * 60_000;
+    let tick = AUTO_UPDATE_POLL_SECS as i64 * 1000;
+    let budget = (interval_ms / 4).min(MAX_WAIT_MS) / tick * tick;
+    (0..budget).contains(&age_ms)
+}
+
+/// 严格比较每个节点。仅泛解析域名首段批量变化时才允许短暂推迟，
+/// IP、端口、认证、协议参数、成员或次序发生变化均按正常流程立即应用。
+fn only_wildcard_prefixes_rotated(
+    old: &[crate::core::parser::ParsedOutbound],
+    new: &[crate::core::parser::ParsedOutbound],
+) -> bool {
+    if old.len() != new.len() {
+        return false;
+    }
+    let DomainChangeCheck::NeedsWildcardIpCheck(parents) =
+        compare_node_domains_sync(Some(old), new)
+    else {
+        return false;
+    };
+    old.iter().zip(new).all(|(a, b)| {
+        if a.tag != b.tag || a.r#type != b.r#type || a.server_port != b.server_port {
+            return false;
+        }
+        if a.server == b.server {
+            return a.raw_json == b.raw_json;
+        }
+        let (Some((_, left)), Some((_, right))) = (
+            a.server.as_deref().and_then(split_host_parent),
+            b.server.as_deref().and_then(split_host_parent),
+        ) else {
+            return false;
+        };
+        if left != right || !parents.iter().any(|(parent, _, _)| parent == left) {
+            return false;
+        }
+        let (Some(before), Some(after)) = (a.raw_json.as_object(), b.raw_json.as_object()) else {
+            return false;
+        };
+        before.len() == after.len()
+            && before.get("server").and_then(|v| v.as_str()) == a.server.as_deref()
+            && after.get("server").and_then(|v| v.as_str()) == b.server.as_deref()
+            && before.iter().all(|(k, v)| k == "server" || after.get(k) == Some(v))
+    })
+}
+
 /// 刷新订阅（重新拉取 URL 并更新节点）
 #[tauri::command]
 pub async fn subscription_refresh(
     app_handle: AppHandle,
     id: String,
     sidecar_manager: State<'_, Arc<SidecarManager>>,
+) -> Result<ApiResponse<Subscription>, AppError> {
+    refresh_subscription_inner(app_handle, id, sidecar_manager, None).await
+}
+
+/// 手动刷新、域名故障恢复直接执行。只有定时刷新会传入等待空闲的任务表。
+async fn refresh_subscription_inner(
+    app_handle: AppHandle,
+    id: String,
+    sidecar_manager: State<'_, Arc<SidecarManager>>,
+    mut pending: Option<&mut std::collections::HashMap<String, DeferredRotation>>,
 ) -> Result<ApiResponse<Subscription>, AppError> {
     if let Err(e) = validate_subscription_id(&id) {
         return Ok(ApiResponse::err(e, 400));
@@ -1485,8 +1584,23 @@ pub async fn subscription_refresh(
         None => return Ok(ApiResponse::err("找不到对应的订阅记录", 404)),
     };
 
-    // 本地文件订阅不通过 HTTP 拉取，直接读取本地文件内容
-    let (format, outbounds, user_info, raw_text) = if is_local_file_source(&sub) {
+    let scheduled = pending.is_some() && sub.source_type == "remote";
+    let now = chrono::Utc::now().timestamp_millis();
+    if scheduled && should_auto_update_subscription(&sub, now, None).is_none() {
+        return Ok(ApiResponse::ok(sub));
+    }
+    let queued = pending.as_mut().and_then(|map| map.remove(&id));
+    let mut previous_activity = None;
+    let mut fetched_at = now;
+    // 订阅被修改、手动刷新或停用后，不得再应用先前下载的内容。
+    let (format, outbounds, user_info, raw_text) = if let Some(job) =
+        queued.filter(|job| job.still_current(&sub, now))
+    {
+        previous_activity = Some(job.activity);
+        fetched_at = job.fetched_at;
+        let (format, nodes) = parse_subscription_content(&job.raw_text)?;
+        (format, nodes, job.user_info, job.raw_text)
+    } else if is_local_file_source(&sub) {
         let content = match read_local_subscription_file(&sub) {
             Ok(c) => c,
             Err(e) => {
@@ -1513,8 +1627,6 @@ pub async fn subscription_refresh(
         .and_then(|old_raw| parse_subscription_content(&old_raw).ok())
         .map(|(_, parsed)| apply_filter_rules(parsed, sub.filter_rule.as_ref()));
 
-    save_raw_subscription(&id, &raw_text);
-
     let format_str = match format {
         SubscriptionFormat::SingboxJson => "singbox",
         SubscriptionFormat::ClashYaml => "clash",
@@ -1526,6 +1638,52 @@ pub async fn subscription_refresh(
     // 当前订阅的过滤结果用于本订阅的 node_count 统计（自身节点数，
     // 而非聚合总数）；实际配置使用所有活跃订阅的聚合结果
     let own_outbounds = apply_filter_rules(outbounds, sub.filter_rule.as_ref());
+    if let Some(queue) = pending.filter(|_| scheduled) {
+        let interval_ms = effective_auto_update_interval_ms(&sub).unwrap_or_default();
+        if sub.is_active
+            && format_str == sub.format
+            && rotation_can_wait(now - fetched_at, interval_ms)
+            && old_own_outbounds.as_deref().is_some_and(|old| {
+                only_wildcard_prefixes_rotated(old, &own_outbounds)
+            })
+        {
+            let client = ClashApiClient::default();
+            if let Ok(Ok(snapshot)) =
+                tokio::time::timeout(Duration::from_millis(800), client.get_connections()).await
+            {
+                let activity = ProxyActivity::from_snapshot(&snapshot);
+                if activity.busy_since(previous_activity.as_ref()) {
+                    if previous_activity.is_none() {
+                        log::info!("[auto_updater] 仅节点域名随机前缀轮换，等待代理传输空闲再应用");
+                    }
+                    // 暂存原文，下次用原始解析结果重新过滤，不能对过滤后的节点二次改名。
+                    queue.insert(
+                        id,
+                        DeferredRotation {
+                            subscription: sub.clone(),
+                            fetched_at,
+                            raw_text,
+                            user_info,
+                            activity,
+                        },
+                    );
+                    return Ok(ApiResponse::ok(sub));
+                }
+            }
+        }
+        all_subs = load_subscriptions();
+        if !all_subs.iter().any(|current| current == &sub) {
+            log::info!("[auto_updater] 下载期间订阅已变更，放弃本次旧结果");
+            return Ok(ApiResponse::ok(sub));
+        }
+        if previous_activity.is_some() {
+            log::info!(
+                "[auto_updater] 结束等待，准备应用已缓存的域名轮换（已等待 {} 秒）",
+                (now - fetched_at) / 1000
+            );
+        }
+    }
+    save_raw_subscription(&id, &raw_text);
 
     // 刷新只影响本订阅的活跃状态，不动其他订阅（多订阅聚合语义）：
     // 被刷新的订阅保持其原有 is_active 值
@@ -2628,6 +2786,7 @@ fn spawn_post_update_auto_tests(
                     "proxy".to_string(),
                     target_tags.clone(),
                     true,
+                    None,
                 )
                 .await;
                 if let Err(e) = res {
@@ -3045,6 +3204,7 @@ pub fn start_auto_update_scheduler(app_handle: AppHandle) {
 
         let mut retry_backoff: std::collections::HashMap<String, (u32, i64)> =
             std::collections::HashMap::new();
+        let mut pending = std::collections::HashMap::<String, DeferredRotation>::new();
         let mut last_alert_check_ms = chrono::Utc::now().timestamp_millis();
         let mut last_dns_check_ms = last_alert_check_ms;
         // 设为 0 让首个 tick 立即检查一次规则集是否超过 24h 未更新
@@ -3056,6 +3216,9 @@ pub fn start_auto_update_scheduler(app_handle: AppHandle) {
             interval.tick().await;
             let subs = load_subscriptions();
             let now_ms = chrono::Utc::now().timestamp_millis();
+            pending.retain(|id, job| {
+                subs.iter().any(|sub| &sub.id == id && job.still_current(sub, now_ms))
+            });
 
             for sub in &subs {
                 let retry_after = retry_backoff.get(&sub.id).map(|&(_, ts)| ts);
@@ -3063,16 +3226,18 @@ pub fn start_auto_update_scheduler(app_handle: AppHandle) {
                     continue;
                 };
 
-                let mins = interval_ms / 60_000;
-                log::info!(
-                    "[auto_updater] 订阅 {} 到达静默更新周期 ({} 分钟)，开始后台更新...",
-                    sub.name,
-                    mins
-                );
+                if !pending.contains_key(&sub.id) {
+                    log::info!(
+                        "[auto_updater] 订阅 {} 到达静默更新周期 ({} 分钟)，开始后台更新...",
+                        sub.name, interval_ms / 60_000
+                    );
+                }
                 let app_clone = app_handle.clone();
                 let sub_id = sub.id.clone();
                 if let Some(sidecar_mgr) = app_handle.try_state::<Arc<SidecarManager>>() {
-                    match subscription_refresh(app_clone, sub_id.clone(), sidecar_mgr).await {
+                    match refresh_subscription_inner(
+                        app_clone, sub_id.clone(), sidecar_mgr, Some(&mut pending),
+                    ).await {
                         Ok(resp) if resp.success => {
                             retry_backoff.remove(&sub_id);
                         }
@@ -3281,9 +3446,8 @@ mod tests {
         assert!(err2.to_string().contains("不存在"));
     }
 
-    #[test]
-    fn effective_interval_prefers_minutes_and_falls_back_to_legacy_hours() {
-        let mut sub = Subscription {
+    fn scheduled_subscription() -> Subscription {
+        Subscription {
             id: "test-sub".to_string(),
             name: "测试".to_string(),
             url: "https://example.com".to_string(),
@@ -3303,7 +3467,79 @@ mod tests {
             auto_test_latency_on_update: false,
             auto_test_speed_on_update: false,
             auto_test_unlock_on_update: false,
+        }
+    }
+
+    #[test]
+    fn scheduled_rotation_expires_and_cannot_overwrite_manual_changes() {
+        let mut sub = scheduled_subscription();
+        let job = DeferredRotation {
+            subscription: sub.clone(),
+            fetched_at: 1000,
+            raw_text: String::new(),
+            user_info: None,
+            activity: ProxyActivity::default(),
         };
+        assert!(job.still_current(&sub, 61_000));
+        assert!(!job.still_current(&sub, 999));
+        assert!(!job.still_current(&sub, 1000 + 12 * 3600 * 1000));
+        sub.last_updated = Some(5000);
+        assert!(!job.still_current(&sub, 61_000));
+        sub.last_updated = None;
+        sub.is_active = false;
+        assert!(!job.still_current(&sub, 61_000));
+        assert!(rotation_can_wait(9 * 60_000, 120 * 60_000));
+        assert!(!rotation_can_wait(10 * 60_000, 120 * 60_000));
+        assert!(rotation_can_wait(0, 5 * 60_000));
+        assert!(!rotation_can_wait(60_000, 5 * 60_000));
+    }
+
+    #[test]
+    fn defer_only_a_pure_batch_rotation_and_never_an_endpoint_or_protocol_edit() {
+        let nodes = |prefix: &str| {
+            let values: Vec<_> = (0..318)
+                .map(|i| {
+                    let parent = match i {
+                        0..=2 => "small",
+                        3..=11 => "middle",
+                        _ => "large",
+                    };
+                    serde_json::json!({
+                        "tag": format!("node-{i}"),
+                        "type": if i % 2 == 0 { "anytls" } else { "hysteria2" },
+                        "password": "fixture",
+                        "server": format!("{prefix}{i:05}.{parent}.pool.test"),
+                        "server_port": 443
+                    })
+                })
+                .collect();
+            parse_subscription_content(&serde_json::to_string(&values).unwrap())
+                .unwrap().1
+        };
+        let old = nodes("alpha");
+        let mut new = nodes("bravo");
+        assert!(only_wildcard_prefixes_rotated(&old, &new));
+        assert!(!only_wildcard_prefixes_rotated(&old, &old));
+        assert!(!only_wildcard_prefixes_rotated(&old, &new[1..]));
+        new.swap(1, 2);
+        assert!(!only_wildcard_prefixes_rotated(&old, &new));
+        new.swap(1, 2);
+        new[0].raw_json["password"] = serde_json::json!("updated");
+        assert!(!only_wildcard_prefixes_rotated(&old, &new));
+        new[0].raw_json["password"] = serde_json::json!("fixture");
+        new[0].raw_json["tls"] = serde_json::json!({"enabled":true});
+        assert!(!only_wildcard_prefixes_rotated(&old, &new));
+        new[0].raw_json.as_object_mut().unwrap().remove("tls");
+        new[0].server_port = Some(80);
+        assert!(!only_wildcard_prefixes_rotated(&old, &new));
+        new[0].server_port = Some(443);
+        new[0].server = Some("bravo00000.other.test".into());
+        assert!(!only_wildcard_prefixes_rotated(&old, &new));
+    }
+
+    #[test]
+    fn effective_interval_prefers_minutes_and_falls_back_to_legacy_hours() {
+        let mut sub = scheduled_subscription();
 
         // 未填 minutes 时回退兼容 hours=12 -> 720 分钟
         assert_eq!(effective_auto_update_interval_ms(&sub), Some(12 * 3600 * 1000));

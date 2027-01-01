@@ -93,7 +93,7 @@ fn default_dns_bootstrap_doh() -> String {
     "223.5.5.5".to_string()
 }
 fn default_dns_bootstrap_backup_doh() -> String {
-    "udp://114.114.114.114".to_string()
+    crate::core::config_builder::DEFAULT_BOOTSTRAP_BACKUP.to_owned()
 }
 fn default_dns_timeout_secs() -> u64 {
     5
@@ -161,31 +161,16 @@ fn apply_settings_migrations(settings: &mut AppSettings) {
         settings.migrated_dns_fail_sub_v1 = true;
     }
 
-    if !settings.migrated_dns_backup_udp_v1 {
-        // 旧默认 backup 1.12.12.12(https) 与主用 223.5.5.5 后端同源、DoH 通道存在冷启动
-        // 竞速负答窗口（2026-12-10 实录），值仍等于旧默认（用户未自定义）时升级为
-        // UDP 承载的 114DNS，与主用形成厂商+通道双异构
-        if settings.dns_bootstrap_backup_doh.trim() == "1.12.12.12" {
-            settings.dns_bootstrap_backup_doh = "udp://114.114.114.114".to_string();
-            log::info!("[settings] 节点域名备用 DNS 升级为 udp://114.114.114.114（厂商+通道双异构）");
+    if !settings.migrated_dns_backup_udp_v1 || !settings.migrated_dns_backup_udp_v2 {
+        // 兼容尚未完成旧迁移的 DNSPod IP 配置，直接更新至同一服务的 DoH 域名。
+        // 已保存的 UDP 地址可能是用户指定的，不能根据地址推断其意图。
+        let legacy_backup = settings.dns_bootstrap_backup_doh.trim();
+        if legacy_backup == "1.12.12.12"
+            || (!settings.migrated_dns_backup_udp_v2 && legacy_backup == "https://1.12.12.12")
+        {
+            settings.dns_bootstrap_backup_doh = default_dns_bootstrap_backup_doh();
         }
         settings.migrated_dns_backup_udp_v1 = true;
-    }
-
-    if !settings.migrated_dns_backup_udp_v2 {
-        // v1 的漏网状态：标记已置位但值仍停在旧默认 1.12.12.12。
-        // 2026-12-11 实录：settings.json 里 migrated_dns_backup_udp_v1=true 而
-        // dns_bootstrap_backup_doh 仍是 1.12.12.12，生成的 config.json 里
-        // bootstrap-backup 仍是 {"type":"https","server":"1.12.12.12"}——
-        // 备用腿与主用 223.5.5.5 同族，负答对冲形同虚设。此处按「值仍是旧默认」
-        // 补做一次升级，用户自定义过的任何其它写法都不动。
-        let legacy_backup = settings.dns_bootstrap_backup_doh.trim();
-        if legacy_backup == "1.12.12.12" || legacy_backup == "https://1.12.12.12" {
-            settings.dns_bootstrap_backup_doh = "udp://114.114.114.114".to_string();
-            log::info!(
-                "[settings] 节点域名备用 DNS 补迁移为 udp://114.114.114.114（v1 标记已置位但值未升级）"
-            );
-        }
         settings.migrated_dns_backup_udp_v2 = true;
     }
 
@@ -277,10 +262,7 @@ pub struct AppSettings {
     /// 节点域名解析专用直连 DoH（bootstrap）：不经代理防回环、不经运营商递归防污染
     #[serde(default = "default_dns_bootstrap_doh")]
     pub dns_bootstrap_doh: String,
-    /// bootstrap 的备用直连 DNS（默认 udp://114.114.114.114，与主用 https 通道+厂商双异构）：
-    /// 主解析器负缓存毒化（机场子域轮换删除窗口被 SOA 600s 负缓存放大）或 DoH 冷启动
-    /// 竞速窗口负答时，由 response_rcode=NXDOMAIN/SERVFAIL 规则切到备用解析器对冲；
-    /// 地址支持 scheme 前缀（udp:// / https://，缺省 https）
+    /// 默认使用直连 DoH 作为备用。已有明文上游只在显式并行时参与节点竞速。
     #[serde(default = "default_dns_bootstrap_backup_doh")]
     pub dns_bootstrap_backup_doh: String,
     #[serde(default = "default_dns_timeout_secs")]
@@ -334,8 +316,8 @@ pub struct AppSettings {
     // TUN 进阶选项（sing-box 1.14.0：dns_mode 显式化 + UDP NAT 上限）
     #[serde(default = "default_tun_dns_mode")]
     pub tun_dns_mode: String,
-    /// 切换节点时断开所有存量活跃长连接（默认 true，避免浏览器复用旧连接挂起卡顿）
-    #[serde(default = "default_true")]
+    /// 默认为 false，切换时保留健康连接。故障转移单独处理失效连接。
+    #[serde(default)]
     pub close_connections_on_switch: bool,
     #[serde(default = "default_udp_nat_max")]
     pub udp_nat_max: u64,
@@ -350,6 +332,12 @@ pub struct AppSettings {
     /// 关闭后第二次探测使用全新冷连接，仅用于对照连接复用带来的差异。
     #[serde(default = "default_true")]
     pub latency_persistent_reuse: bool,
+    #[serde(default)]
+    pub routing_profile: crate::probe::quality::Profile,
+    #[serde(default)]
+    pub node_dns_policy: crate::core::node_dns::Policy,
+    #[serde(default)]
+    pub node_dual_stack: crate::core::node_dns::DualStack,
 
     /// 置顶收藏的节点 tag 列表（节点卡片星标，排序时恒排最前）
     #[serde(default)]
@@ -419,6 +407,8 @@ pub struct AppSettings {
 /// 单个分组的测速配置覆盖项（未设置的字段保持内置默认值）
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
 pub struct GroupTestConfig {
+    #[serde(default)]
+    pub profile: Option<crate::probe::quality::Profile>,
     /// 自动测速心跳间隔（秒），前端已把 "3m"/"1h" 归一为秒
     pub interval: Option<u64>,
     /// 测速容差（毫秒）
@@ -486,11 +476,14 @@ impl Default for AppSettings {
             migrated_dns_backup_udp_v1: true,
             migrated_dns_backup_udp_v2: true,
             tun_dns_mode: default_tun_dns_mode(),
-            close_connections_on_switch: true,
+            close_connections_on_switch: false,
             udp_nat_max: default_udp_nat_max(),
 
             // 延迟测量口径：URL / 超时 / 并发是平面级配置（见 ProbeConfig），
             // 用户入口只剩「第二次 RTT 是否复用预热连接」这一个开关
+            routing_profile: Default::default(),
+            node_dns_policy: Default::default(),
+            node_dual_stack: Default::default(),
             latency_persistent_reuse: true,
 
             // 置顶收藏节点（默认空）
@@ -819,6 +812,10 @@ pub fn rebuild_config_from_settings(
             .get_mut("clash_api")
             .and_then(|c| c.as_object_mut())
         {
+            clash_api.insert(
+                "secret".into(),
+                serde_json::json!(crate::core::clash_api::get_clash_api_secret()),
+            );
             clash_api.insert(
                 "external_controller".to_string(),
                 serde_json::json!(format!("127.0.0.1:{}", settings.clash_api_port)),
@@ -1176,6 +1173,17 @@ pub fn rebuild_config_from_settings(
         }
     }
 
+    crate::core::node_dns::configure(&mut config_val, &settings, 0)?;
+    // 重建时会先删除再插入自动生成的入站和路由规则。
+    // 只比较最终 JSON，避免中间状态引发不必要的重启。
+    if serde_json::from_str::<serde_json::Value>(&content)
+        .ok()
+        .as_ref()
+        == Some(&config_val)
+    {
+        return Ok(());
+    }
+    modified |= config_val.get("dns").is_some();
     if modified {
         let new_content = serde_json::to_string_pretty(&config_val).map_err(|e| {
             crate::error::AppError::Config(format!("序列化 config.json 失败: {}", e))
@@ -1244,6 +1252,8 @@ pub fn update_settings_internal(
             }
         }
 
+        serde_json::from_value::<AppSettings>(merged.clone())
+            .map_err(|e| format!("设置格式错误，未写入: {e}"))?;
         let content =
             serde_json::to_string_pretty(&merged).map_err(|e| format!("序列化设置失败: {}", e))?;
         crate::fs_utils::atomic_write(&path, content.as_bytes())
@@ -1334,14 +1344,25 @@ pub async fn settings_save(
     app_handle: tauri::AppHandle,
     patch: serde_json::Value,
 ) -> ApiResponse<()> {
-    log::info!("[settings] 保存设置，补丁: {:?}", patch);
+    let _apply = crate::system::startup::APPLY.lock().await;
+    log::info!("[settings] 保存设置");
 
     // 记录保存前的设置与配置文件内容哈希
     let old_settings = settings_get_internal(&app_handle);
     let old_config_hash = config_file_hash();
-
+    let mut previous = serde_json::to_value(&old_settings).unwrap_or_default();
+    if let Some(fields) = previous.as_object_mut() {
+        fields.retain(|k, _| patch.get(k).is_some());
+    }
     if let Err(e) = update_settings_internal(&app_handle, patch) {
-        return ApiResponse::err(format!("写入设置失败: {}", e), 500);
+        let rollback = update_settings_internal(&app_handle, previous);
+        return ApiResponse::err(
+            match rollback {
+                Ok(()) => format!("设置未生效，已恢复旧值: {e}"),
+                Err(r) => format!("设置写入失败 ({e})，旧值恢复失败 ({r})"),
+            },
+            500,
+        );
     }
 
     // 读取保存后的设置与配置文件内容哈希
@@ -1364,9 +1385,18 @@ pub async fn settings_save(
 
     if core_changed {
         log::info!("[settings] 检测到配置内容变化，触发配置重载和内核重启");
-        // 统一通过自愈恢复逻辑应用配置和重载内核
-        if let Err(e) = crate::system::startup::apply_core_mode_with_fallback(&app_handle).await {
-            return ApiResponse::err(e, 500);
+        if let Err(e) = crate::system::startup::apply_locked(&app_handle).await {
+            let rollback = match update_settings_internal(&app_handle, previous) {
+                Ok(()) => crate::system::startup::apply_locked(&app_handle).await,
+                Err(write) => Err(write),
+            };
+            return ApiResponse::err(
+                match rollback {
+                    Ok(()) => format!("新设置应用失败 ({e})，已恢复原配置"),
+                    Err(r) => format!("新设置应用失败 ({e})，原配置恢复失败 ({r})"),
+                },
+                500,
+            );
         }
     } else {
         log::info!("[settings] 配置内容未变化，跳过内核重启");
@@ -1382,7 +1412,15 @@ pub async fn settings_save(
     // 分组测速配置（interval/tolerance/url）作用于探测面/选点器而非内核：
     // 变化时无需重启内核，但必须同步进探测管线（ensure_pipeline 幂等；
     // 探测管线尚未启动时按需补建，兼作启动失败后的补齐入口）
-    if old_settings.group_configs != new_settings.group_configs {
+    if old_settings.group_configs != new_settings.group_configs
+        || old_settings.routing_profile != new_settings.routing_profile
+        || old_settings.node_dns_policy != new_settings.node_dns_policy
+        || old_settings.node_dual_stack != new_settings.node_dual_stack
+        || old_settings.dns_bootstrap_doh != new_settings.dns_bootstrap_doh
+        || old_settings.dns_bootstrap_backup_doh != new_settings.dns_bootstrap_backup_doh
+        || old_settings.latency_persistent_reuse != new_settings.latency_persistent_reuse
+        || old_settings.close_connections_on_switch != new_settings.close_connections_on_switch
+    {
         log::info!("[settings] 分组测速配置变化，同步探测调度参数");
         let handle = app_handle.clone();
         tauri::async_runtime::spawn(async move {
@@ -1781,10 +1819,16 @@ pub async fn core_query_running(app_handle: tauri::AppHandle) -> ApiResponse<boo
     let settings = settings_get_internal(&app_handle);
     if settings.core.run_mode == "service" {
         match crate::core::ipc_client::send_ipc_request("GET_STATUS", None).await {
+            Ok(resp) if !resp.success => {
+                ApiResponse::err(resp.error.unwrap_or_else(|| "服务状态未知".into()), 503)
+            }
+            Ok(resp) if resp.status == "starting" => ApiResponse::err("服务内核正在启动", 503),
             Ok(resp) => ApiResponse::ok(
-                resp.success && (resp.status == "running" || resp.status == "starting"),
+                resp.status == "running"
+                    && crate::core::sidecar::ready(settings.clash_api_port, settings.mixed_port)
+                        .await,
             ),
-            Err(_) => ApiResponse::ok(false),
+            Err(e) => ApiResponse::err(format!("无法查询服务内核: {e}"), 503),
         }
     } else {
         let sidecar_manager = app_handle
@@ -1792,48 +1836,14 @@ pub async fn core_query_running(app_handle: tauri::AppHandle) -> ApiResponse<boo
             .inner()
             .clone();
         let status = sidecar_manager.get_status();
-        let is_running = status == crate::core::sidecar::SidecarStatus::Running
-            || status == crate::core::sidecar::SidecarStatus::Starting;
-
-        let is_tun_process_running = if settings.tun_enabled {
-            // Windows: 通过计划任务检测；macOS: 检查 PID 文件与进程存活；Linux: 检查 sidecar 状态
-            #[cfg(target_os = "windows")]
-            {
-                crate::system::service_control::query_singbox_process_running()
-            }
-            #[cfg(target_os = "macos")]
-            {
-                // 性能：sidecar 内存态已是 Running/Starting 时无需再做进程表级校验
-                // （macOS TUN 同样由 SidecarManager 拉起，状态即事实源）——
-                // 避免 Dashboard 每 3s 一次 sysinfo 全进程表刷新（~20-80ms/次）。
-                // 仅状态显示已停但 PID 文件存在时才做 sysinfo 单 PID 校验
-                // （覆盖外部拉起/状态漂移的兜底场景）。
-                if is_running {
-                    true
-                } else {
-                    let pid_file = std::env::temp_dir().join("auroweave-singbox.pid");
-                    if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
-                        if let Ok(pid) = pid_str.trim().parse::<u32>() {
-                            let mut sys = sysinfo::System::new();
-                            sys.refresh_processes(sysinfo::ProcessesToUpdate::All);
-                            sys.process(sysinfo::Pid::from_u32(pid)).is_some()
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                }
-            }
-            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-            {
-                false
-            }
-        } else {
-            false
-        };
-
-        ApiResponse::ok(is_running || is_tun_process_running)
+        if status == crate::core::sidecar::SidecarStatus::Starting {
+            return ApiResponse::err("内核正在启动", 503);
+        }
+        let is_running = status == crate::core::sidecar::SidecarStatus::Running;
+        ApiResponse::ok(
+            (is_running || settings.tun_enabled)
+                && crate::core::sidecar::ready(settings.clash_api_port, settings.mixed_port).await,
+        )
     }
 }
 
@@ -1884,6 +1894,9 @@ pub async fn core_start(app_handle: tauri::AppHandle) -> ApiResponse<()> {
 #[tauri::command]
 pub async fn core_stop(app_handle: tauri::AppHandle) -> ApiResponse<()> {
     log::info!("[core] 用户请求停止代理核心并完全释放网络");
+    let _apply = crate::system::startup::APPLY.lock().await;
+    crate::system::startup::forget_applied();
+    crate::system::proxy_guard::set_desired(false);
 
     let settings = settings_get_internal(&app_handle);
     let sm = app_handle
@@ -1996,17 +2009,13 @@ pub async fn group_update_config(
         let trimmed = url.trim();
         if !trimmed.is_empty() {
             match reqwest::Url::parse(trimmed) {
-                Ok(u) if u.scheme() == "http" || u.scheme() == "https" => {}
-                _ => {
-                    return ApiResponse::err(
-                        "测速 URL 必须是合法的 http/https 地址".to_string(),
-                        400,
-                    )
-                }
+                Ok(u) if u.scheme() == "https" && u.host().is_some() => {}
+                _ => return ApiResponse::err("主实例测速 URL 必须使用 HTTPS".to_string(), 400),
             }
         }
     }
 
+    let _apply = crate::system::startup::APPLY.lock().await;
     // 读-改-写 settings.group_configs（持久化锁 + 原子写由 update_settings_internal 保证）
     let mut settings = settings_get_internal(&app_handle);
     settings.group_configs.insert(group_tag.clone(), parsed);
@@ -2023,6 +2032,15 @@ pub async fn group_update_config(
         return ApiResponse::err(format!("配置已保存，但同步内核配置失败: {}", e), 500);
     }
 
+    if let Some(state) = app_handle.try_state::<std::sync::Arc<crate::probe::ProbeScheduler>>() {
+        let probe = state.inner().clone();
+        let (policy, mut selection) = crate::probe::pipeline_configs_from_settings(&settings);
+        probe.update_config(policy).await;
+        if let Some(sel) = probe.selector_arc().await {
+            selection.routing_auto_groups = sel.config().await.routing_auto_groups;
+            sel.update_config(selection).await;
+        }
+    }
     log::info!("[settings] 分组 [{}] 测速配置已更新并同步", group_tag);
     ApiResponse::ok(true)
 }
@@ -2042,7 +2060,7 @@ mod tests {
         };
         let mut migrated = legacy.clone();
         apply_settings_migrations(&mut migrated);
-        assert_eq!(migrated.dns_bootstrap_backup_doh, "udp://114.114.114.114");
+        assert_eq!(migrated.dns_bootstrap_backup_doh, "https://doh.pub");
         assert!(migrated.migrated_dns_backup_udp_v1);
 
         for custom in ["doh.pub", "https://doh.pub", "1.12.12.12:443", "1.1.1.1"] {
@@ -2076,7 +2094,7 @@ mod tests {
             };
             apply_settings_migrations(&mut settings);
             assert_eq!(
-                settings.dns_bootstrap_backup_doh, "udp://114.114.114.114",
+                settings.dns_bootstrap_backup_doh, "https://doh.pub",
                 "卡在旧默认的备用解析器 {stuck:?} 必须被 v2 补迁移"
             );
             assert!(settings.migrated_dns_backup_udp_v2);

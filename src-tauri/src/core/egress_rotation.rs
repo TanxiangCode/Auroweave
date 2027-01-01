@@ -34,7 +34,7 @@ pub async fn restore_egress(
     original_now: &str,
     context: &str,
 ) {
-    if original_now.is_empty() {
+    if original_now.is_empty() || client.interrupted() {
         return;
     }
     if let Err(e) = client.select_node(group_tag, original_now).await {

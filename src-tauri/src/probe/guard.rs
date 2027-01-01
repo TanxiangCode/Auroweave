@@ -337,6 +337,8 @@ pub struct ActiveHealthGuard {
     /// 自适应超时：按节点自身历史 RTT 推导本次探测预算
     adaptive: AdaptiveTimeout,
     fails: AtomicU32,
+    suspect_since: std::sync::atomic::AtomicI64,
+    generation: std::sync::atomic::AtomicU64,
     /// 滑动窗口：间歇性坏死节点的失败率判据
     window: std::sync::Mutex<FailureWindow>,
     /// 最近一次解析出的生效出口（诊断用：前端展示「优选在管谁」）
@@ -379,6 +381,8 @@ impl ActiveHealthGuard {
             selector,
             adaptive,
             fails: AtomicU32::new(0),
+            suspect_since: Default::default(),
+            generation: Default::default(),
             window: std::sync::Mutex::new(FailureWindow::default()),
             last_path: RwLock::new(None),
             stopped: AtomicBool::new(false),
@@ -395,6 +399,7 @@ impl ActiveHealthGuard {
     /// 用户手选节点或手动切换时调用：复位连续失败计数与滑动窗口，
     /// 确保新选择的节点获得完全干净的观察窗口，绝不被前一个节点的历史失败误判
     pub fn reset_observation(&self) {
+        self.suspect_since.store(0, Ordering::Release);
         self.fails.store(0, Ordering::Relaxed);
         self.no_candidate_logged.store(false, Ordering::Relaxed);
         if let Ok(mut w) = self.window.lock() {
@@ -504,6 +509,11 @@ impl ActiveHealthGuard {
         // 1. 问内核：用户流量此刻真正经过哪个节点
         //    （proxy → 地区组/auto → 叶子。旧实现只读 auto.now——用户切到
         //    地区组时守卫盯的组根本不是出口，节点坏死也毫无反应）
+        let ticket = self.client.ticket();
+        let generation = self.table.read().await.generation;
+        if self.generation.swap(generation, Ordering::AcqRel) != generation {
+            self.reset_observation();
+        }
         let Some(path) = self
             .client
             .resolve_effective_path(&self.cfg.root_group, 8)
@@ -544,17 +554,25 @@ impl ActiveHealthGuard {
         let timeout = self
             .adaptive
             .timeout_ms_for_with(node_snapshot.as_ref(), samples.as_deref());
-        let now = now_ms();
         // 墙钟余量：主实例 ClashAPI /delay 属于新建冷连接（含节点域名实时解析 + 代理握手 + 目标 TLS 握手）。
         // 高丢包晚高峰一次 TCP/TLS 重传即可达 3.3s~5.5s，因此放宽预算避免误杀可用节点；
         // 彻底坏死的节点会由 outbound connect_timeout=4s 在 ~4.1s 提前返回 503，不会拖慢真死检测。
         let consecutive = self.fails.load(Ordering::Relaxed);
         let kernel_cut = compute_guard_kernel_cut(timeout, consecutive);
-        match self
-            .client
-            .get_node_delay_typed(&current, &self.cfg.url, kernel_cut)
-            .await
+        let policy = self.selector.config().await;
+        let url = policy.target(path.host_group().unwrap_or("auto"));
+        let outcome = self
+            .selector
+            .check_path(&self.client, &current, url, kernel_cut, true)
+            .await;
+        if self.client.ticket() != ticket
+            || self.table.read().await.generation != generation
+            || self.selector.is_guard_suspended()
         {
+            return GuardOutcome::Skipped;
+        }
+        let now = now_ms();
+        match outcome {
             Ok(rtt) => {
                 self.fails.store(0, Ordering::Relaxed);
                 self.no_candidate_logged.store(false, Ordering::Relaxed);
@@ -598,6 +616,52 @@ impl ActiveHealthGuard {
             }
             Err(DelayTestError::NodeFailure { status, .. }) => {
                 let n = self.fails.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 {
+                    self.suspect_since.store(now, Ordering::Release);
+                    if let Some(node) = self.table.write().await.get_mut(&current) {
+                        node.next_due_at = now;
+                    }
+                    // 可疑阶段只预热一个不同入口的备选，不触发切换。
+                    let group = path.host_group().unwrap_or("auto").to_string();
+                    let client = self.client.clone();
+                    let selector = self.selector.clone();
+                    let active = current.clone();
+                    let table = self.table.clone();
+                    tokio::spawn(async move {
+                        let Some(members) = client.get_group_members(&group).await else {
+                            return;
+                        };
+                        let cfg = selector.config().await;
+                        let reserve = {
+                            let t = table.read().await;
+                            let ranked = t.ranked_scored(&members, now_ms(), cfg.fresh_ms);
+                            t.candidates(&ranked, &active, true, now_ms(), 1).pop()
+                        };
+                        if let Some(tag) = reserve {
+                            if let Ok(ms) = selector
+                                .check_path(
+                                    &client,
+                                    &tag,
+                                    cfg.target(&group),
+                                    cfg.preflight_timeout_ms,
+                                    false,
+                                )
+                                .await
+                            {
+                                let mut t = table.write().await;
+                                if t.generation == generation && client.ticket() == ticket {
+                                    if let Some(node) = t.get_mut(&tag) {
+                                        if node.last_failed_at.is_none_or(|at| at < now)
+                                            && node.hot_rtt_at.is_none_or(|at| at < now)
+                                        {
+                                            node.record_hot_rtt(ms, now_ms());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
                 {
                     let mut w = self.window.lock().unwrap_or_else(|e| e.into_inner());
                     w.prune(now, self.cfg.window_ms);
@@ -614,7 +678,13 @@ impl ActiveHealthGuard {
                 // 确认阈值翻倍、并暂停窗口失败率判据，给主实例探测链路一次自证机会；
                 // 若延长确认后仍连续失败，照常切换，避免困守死节点。
                 let fresh_ms = self.selector.config().await.fresh_ms;
-                let cross_ok = cross_validation_fresh(self.table.read().await.get(&current), now, fresh_ms);
+                let since = self.suspect_since.load(Ordering::Acquire);
+                let cross_ok = n > 1
+                    && cross_validation_fresh(
+                        self.table.read().await.get(&current),
+                        now,
+                        fresh_ms.min(now.saturating_sub(since)),
+                    );
                 let base_threshold = self.cfg.fail_threshold.max(1);
                 let threshold = if cross_ok {
                     base_threshold.saturating_mul(CROSS_CONFIRM_THRESHOLD_MULT)
@@ -685,7 +755,14 @@ impl ActiveHealthGuard {
     /// emergency 语义）与仅窗口失败率（间歇性坏死）。**手选 pin 只被
     /// emergency 越过**——2026-10-19 实录：用户手选节点两次探测失败就被
     /// 顶层切回 auto，显式意图被静默覆盖。
-    pub(crate) async fn failover(&self, path: &EffectivePath, reason: &str, confirmed_dead: bool, class: FailureClass) -> GuardOutcome {
+    pub(crate) async fn failover(
+        &self,
+        path: &EffectivePath,
+        reason: &str,
+        confirmed_dead: bool,
+        class: FailureClass,
+    ) -> GuardOutcome {
+        let ticket = self.client.ticket();
         let from = path.leaf.clone();
         // 组级熔断：短时间内反复切换说明整组都不健康（或主实例探测链路自身异常），
         // 继续轮换只会反复切断用户连接。熔断期间保持当前出口，仅保留探测与告警；
@@ -732,7 +809,7 @@ impl ActiveHealthGuard {
         //     auto 组的手选 pin 由 selector 内部按组查询，此处不重复判断。
         if host == selector_group {
             return match self.selector.run_emergency_failover().await {
-                Decision::Switch { to, emergency, .. } => {
+                Decision::Switch { to, .. } => {
                     self.no_candidate_logged.store(false, Ordering::Relaxed);
                     if let Ok(mut s) = self.suspect_suppressed_for.lock() {
                         *s = None;
@@ -745,9 +822,7 @@ impl ActiveHealthGuard {
                     }
                     // selector.run_once() 在 emergency=true 时已清理失效节点连接；
                     // 若因节点不在表等边界情况走了非 emergency 分支但守卫已确认失效，补一次定向清理。
-                    if !emergency {
-                        self.client.cleanup_failed_outbound_connections(&from).await;
-                    }
+
                     self.note_failover_switch();
                     GuardOutcome::Failover { from, to }
                 }
@@ -776,9 +851,7 @@ impl ActiveHealthGuard {
                 );
                 return GuardOutcome::UserPinned { node: from };
             }
-            // 获取与 AutoSelector 共用的切换互斥锁，并在锁内刷新内核状态做 TOCTOU 二次核验，
-            // 防止探测/等锁期间 selector 或用户已切走而对同一子组并发下发二次 PUT。
-            let _switch_guard = self.selector.acquire_switch_lock().await;
+            // 提前识别已完成的切换，最终提交仍在分组锁内复核。
             self.client.invalidate_proxies_snapshot();
             if let Some(actual_now) = self.client.get_group_now(&host).await {
                 if actual_now != from {
@@ -786,12 +859,11 @@ impl ActiveHealthGuard {
                         let mut t = self.table.write().await;
                         t.demote_failed_active(&from, class, now_ms());
                     }
-                    self.client.cleanup_failed_outbound_connections(&from).await;
+
                     log::info!(
                         "[guard] 子组 {} 当前已由其他路径切换为 {}，跳过对旧节点 {} 的重复故障转移",
                         host, actual_now, from
                     );
-                    self.note_failover_switch();
                     return GuardOutcome::Failover {
                         from,
                         to: actual_now,
@@ -823,11 +895,35 @@ impl ActiveHealthGuard {
                 };
                 if let Some((to, _)) = best {
                     if to != from {
-                        match self.client.select_node(&host, &to).await {
+                        let Some(to) = self
+                            .selector
+                            .emergency_target(&self.client, &host, &from, &members, Some(to))
+                            .await
+                        else {
+                            return GuardOutcome::NoCandidate { node: from };
+                        };
+                        if self.client.ticket() != ticket || self.selector.is_guard_suspended() {
+                            return GuardOutcome::Skipped;
+                        }
+                        let root = root_group_now(path);
+                        match self
+                            .client
+                            .commit(
+                                ticket,
+                                &host,
+                                Some(&from),
+                                Some((&self.cfg.root_group, &root)),
+                                &to,
+                                crate::core::clash_api::Cleanup::Failed,
+                            )
+                            .await
+                        {
                             Ok(()) => {
                                 // 组选择已变：清除旧手选 pin 并刷新 selector 驻留计时，防止兜底节点被过早切回
                                 let now = now_ms();
-                                self.selector.notify_external_failover(&host, &to, now).await;
+                                self.selector
+                                    .notify_external_failover(&host, &to, now)
+                                    .await;
                                 self.no_candidate_logged.store(false, Ordering::Relaxed);
                                 if let Ok(mut s) = self.suspect_suppressed_for.lock() {
                                     *s = None;
@@ -839,7 +935,7 @@ impl ActiveHealthGuard {
                                 }
                                 // 地区组/自定义组均配置为 interrupt_exist_connections=false，
                                 // 故障转移后需定向切断仍挂在已失效叶子节点上的存量连接。
-                                self.client.cleanup_failed_outbound_connections(&from).await;
+
                                 log::warn!(
                                     "[guard] 故障转移（子组 {}）: {} -> {}（{}）",
                                     host, from, to, reason
@@ -870,16 +966,27 @@ impl ActiveHealthGuard {
         let is_system_group = crate::commands::speedtest::is_builtin_or_special_group(&root_now);
 
         if !is_system_group && !table_contains_root_now {
-            if let Err(e) = self.client.select_node(&self.cfg.root_group, &selector_group).await {
+            if let Err(e) = self
+                .client
+                .commit(
+                    ticket,
+                    &self.cfg.root_group,
+                    Some(&root_now),
+                    None,
+                    &selector_group,
+                    crate::core::clash_api::Cleanup::Failed,
+                )
+                .await
+            {
                 log::warn!("[guard] 自愈切换回 [{}] 失败: {}", selector_group, e);
-            } else {
-                self.client.cleanup_failed_outbound_connections(&from).await;
+                return GuardOutcome::NoCandidate { node: from };
             }
             self.selector.clear_pin(&self.cfg.root_group).await;
             self.reset_observation();
             log::warn!(
                 "[guard] 用户手选节点 [{}] 已在订阅池中下线删除，自愈切换回 [{}]",
-                root_now, selector_group
+                root_now,
+                selector_group
             );
             self.note_failover_switch();
             return GuardOutcome::Failover {
@@ -1024,10 +1131,7 @@ fn cross_validation_fresh(
     let Some(n) = node else {
         return false;
     };
-    if n.rtt_samples.is_empty() {
-        return false;
-    }
-    n.last_ok_at.is_some_and(|ok| now - ok <= fresh_ms)
+    n.evidence.light_ok.is_some_and(|ok| ok<=now && now-ok<=fresh_ms)
 }
 
 /// 计算健康守卫在主实例发起 ClashAPI `/delay` 冷建连探测的超时预算（毫秒）
@@ -1308,7 +1412,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failover_heals_to_auto_when_pinned_node_deleted_from_table() {
+    async fn failed_put_preserves_pin_when_node_deleted() {
         let table = Arc::new(RwLock::new(ProbeTable::new()));
         let sel = Arc::new(AutoSelector::new(
             super::super::selector::SelectorConfig::default(),
@@ -1327,17 +1431,17 @@ mod tests {
             leaf: "node-deleted".to_string(),
         };
 
-        let outcome = g.failover(&path, "连续 2 次探测失败", true, FailureClass::Unreachable).await;
+        let outcome = g
+            .failover(&path, "连续 2 次探测失败", true, FailureClass::Unreachable)
+            .await;
         // 验证：触发自愈切换回 auto
         assert_eq!(
             outcome,
-            GuardOutcome::Failover {
-                from: "node-deleted".to_string(),
-                to: "auto".to_string(),
+            GuardOutcome::NoCandidate {
+                node: "node-deleted".into()
             }
         );
-        // 验证：proxy 上的手选 pin 已被清理
-        assert!(!sel.is_pinned("proxy", "node-deleted", now_ms()).await);
+        assert!(sel.is_pinned("proxy", "node-deleted", now_ms()).await);
     }
 
     #[tokio::test]
@@ -1412,12 +1516,15 @@ mod tests {
         let deleted = Arc::new(Mutex::new(Vec::<String>::new()));
         let deleted_srv = deleted.clone();
 
+        let committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = committed.clone();
         let server = tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
                 let deleted_srv = deleted_srv.clone();
+                let observed = observed.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
@@ -1434,7 +1541,7 @@ mod tests {
                         let body = serde_json::json!({
                             "proxies": {
                                 "proxy": { "type": "Selector", "now": "HK-auto", "all": ["auto", "HK-auto"] },
-                                "HK-auto": { "type": "Selector", "now": "hk-dead", "all": ["hk-dead", "hk-alive"] }
+                                "HK-auto": { "type": "Selector", "now": (if observed.load(Ordering::Acquire) {"hk-alive"}else{"hk-dead"}), "all": ["hk-dead", "hk-alive"] }
                             }
                         })
                         .to_string();
@@ -1443,8 +1550,12 @@ mod tests {
                             body.len(),
                             body
                         )
+                    } else if method == "GET" && path.contains("/hk-alive/delay") {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"delay\":80}".to_string()
                     } else if method == "PUT" && path == "/proxies/HK-auto" {
-                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        observed.store(true, Ordering::Release);
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
                     } else if method == "GET" && path == "/connections" {
                         let body = serde_json::json!({
                             "connections": [
@@ -1503,6 +1614,13 @@ mod tests {
                 to: "hk-alive".to_string(),
             }
         );
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while deleted.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(
             *deleted.lock().unwrap(),
             vec!["conn-hk-dead".to_string()],
@@ -1523,12 +1641,15 @@ mod tests {
         let selected = Arc::new(Mutex::new(Vec::<String>::new()));
         let selected_srv = selected.clone();
 
+        let committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = committed.clone();
         let server = tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
                 let selected_srv = selected_srv.clone();
+                let observed = observed.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
@@ -1545,7 +1666,7 @@ mod tests {
                         let body = serde_json::json!({
                             "proxies": {
                                 "proxy": { "type": "Selector", "now": "custom-Gemini可用", "all": ["auto", "custom-Gemini可用"] },
-                                "custom-Gemini可用": { "type": "Selector", "now": "node-1", "all": ["node-1", "node-2", "node-3"] }
+                                "custom-Gemini可用": { "type": "Selector", "now": (if observed.load(Ordering::Acquire) {"node-2"}else{"node-1"}), "all": ["node-1", "node-2", "node-3"] }
                             }
                         })
                         .to_string();
@@ -1554,11 +1675,15 @@ mod tests {
                             body.len(),
                             body
                         )
+                    } else if method == "GET" && path.contains("/node-2/delay") {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"delay\":80}".to_string()
                     } else if method == "PUT" && path.starts_with("/proxies/") {
+                        observed.store(true, Ordering::Release);
                         if let Some(body_str) = req.split("\r\n\r\n").nth(1) {
                             selected_srv.lock().unwrap().push(body_str.to_string());
                         }
-                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
                     } else if method == "GET" && path == "/connections" {
                         let body = serde_json::json!({ "connections": [] }).to_string();
                         format!(
@@ -1753,8 +1878,8 @@ mod tests {
         );
         assert_eq!(
             *deleted.lock().unwrap(),
-            vec!["conn-old".to_string()],
-            "仍应清理失效旧节点 node-old 的存量连接"
+            Vec::<String>::new(),
+            "没有切换前快照时不能替其他路径清理存量连接"
         );
         assert_eq!(
             table.read().await.get("node-old").unwrap().tier,
@@ -1920,12 +2045,15 @@ mod tests {
         let put_count = Arc::new(AtomicUsize::new(0));
         let put_srv = put_count.clone();
 
+        let committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = committed.clone();
         let server = tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
                 let put_srv = put_srv.clone();
+                let observed = observed.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
@@ -1942,7 +2070,7 @@ mod tests {
                         let body = serde_json::json!({
                             "proxies": {
                                 "proxy": { "type": "Selector", "now": "HK-auto", "all": ["auto", "HK-auto"] },
-                                "HK-auto": { "type": "Selector", "now": "hk-dead", "all": ["hk-dead", "hk-alive"] }
+                                "HK-auto": { "type": "Selector", "now": (if observed.load(Ordering::Acquire) {"hk-alive"}else{"hk-dead"}), "all": ["hk-dead", "hk-alive"] }
                             }
                         })
                         .to_string();
@@ -1951,9 +2079,13 @@ mod tests {
                             body.len(),
                             body
                         )
+                    } else if method == "GET" && path.contains("/hk-alive/delay") {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"delay\":80}".to_string()
                     } else if method == "PUT" && path.starts_with("/proxies/") {
+                        observed.store(true, Ordering::Release);
                         put_srv.fetch_add(1, AtomicOrdering::SeqCst);
-                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
                     } else if method == "GET" && path == "/connections" {
                         let body = serde_json::json!({ "connections": [] }).to_string();
                         format!(
@@ -1991,6 +2123,7 @@ mod tests {
         // 连续判死：窗口内第 N 次切换后熔断，后续轮次不得再下发 PUT
         let mut last = GuardOutcome::Skipped;
         for _ in 0..(FAILOVER_STORM_THRESHOLD + 2) {
+            committed.store(false, Ordering::Release);
             last = g
                 .failover(&path, "连续 3 次探测失败", true, FailureClass::Timeout)
                 .await;
@@ -2022,14 +2155,12 @@ mod tests {
         // 从未成功：无交叉校验依据
         assert!(!cross_validation_fresh(t.get("A"), now, fresh));
         // 新鲜成功：成立
+        t.get_mut("A").unwrap().record_hot_rtt(120, now);
+        assert!(!cross_validation_fresh(t.get("A"), now, fresh));
         t.get_mut("A").unwrap().record_success(120, now);
         assert!(cross_validation_fresh(t.get("A"), now, fresh));
         // 成功记录已陈旧：不成立
-        assert!(!cross_validation_fresh(
-            t.get("A"),
-            now + fresh + 1,
-            fresh
-        ));
+        assert!(!cross_validation_fresh(t.get("A"), now + fresh + 1, fresh));
         // 已判失败作废 last_ok_at：不成立
         t.get_mut("A")
             .unwrap()
@@ -2050,12 +2181,15 @@ mod tests {
         let put_count = Arc::new(AtomicUsize::new(0));
         let put_srv = put_count.clone();
 
+        let committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = committed.clone();
         let server = tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
                 let put_srv = put_srv.clone();
+                let observed = observed.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
@@ -2071,7 +2205,7 @@ mod tests {
                         let body = serde_json::json!({
                             "proxies": {
                                 "proxy": { "type": "Selector", "now": "custom-Gemini可用", "all": ["auto", "custom-Gemini可用"] },
-                                "custom-Gemini可用": { "type": "Selector", "now": "node-1", "all": ["node-1", "node-2"] },
+                                "custom-Gemini可用": { "type": "Selector", "now": (if observed.load(Ordering::Acquire) {"node-2"}else{"node-1"}), "all": ["node-1", "node-2"] },
                                 "node-1": { "type": "AnyTLS" },
                                 "node-2": { "type": "AnyTLS" }
                             }
@@ -2082,7 +2216,7 @@ mod tests {
                             body.len(),
                             body
                         )
-                    } else if method == "GET" && path.contains("/delay") {
+                    } else if method == "GET" && path.contains("/node-1/delay") {
                         // 主实例对当前节点的冷建连探测始终失败
                         let body = serde_json::json!({ "message": "connect failed" }).to_string();
                         format!(
@@ -2090,9 +2224,13 @@ mod tests {
                             body.len(),
                             body
                         )
+                    } else if method == "GET" && path.contains("/node-2/delay") {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"delay\":80}".to_string()
                     } else if method == "PUT" && path.starts_with("/proxies/") {
+                        observed.store(true, Ordering::Release);
                         put_srv.fetch_add(1, AtomicOrdering::SeqCst);
-                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
                     } else if method == "GET" && path == "/connections" {
                         let body = serde_json::json!({ "connections": [] }).to_string();
                         format!(
@@ -2148,6 +2286,7 @@ mod tests {
         assert_eq!(put_count.load(AtomicOrdering::SeqCst), 1);
 
         // 场景 B：当前节点有新鲜轻平面成功样本 → 延长到 6 次，且窗口判据不得提前触发切换
+        committed.store(false, Ordering::Release);
         let (gb, tb) = build_guard();
         let now = now_ms();
         tb.write()
@@ -2157,6 +2296,13 @@ mod tests {
             .record_success(120, now);
         client.invalidate_proxies_snapshot();
         for expect in 1..=5 {
+            if expect == 2 {
+                tb.write()
+                    .await
+                    .get_mut("node-1")
+                    .unwrap()
+                    .record_success(120, now_ms());
+            }
             let out = gb.run_once().await;
             assert_eq!(
                 out,

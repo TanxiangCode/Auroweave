@@ -102,7 +102,14 @@ pub async fn proxy_select_node(
     node_tag: String,
 ) -> ApiResponse<()> {
     let client = ClashApiClient::default();
-    match client.select_node(&group_tag, &node_tag).await {
+    match client
+        .manual_select(
+            &group_tag,
+            &node_tag,
+            crate::commands::settings::settings_get_cached().close_connections_on_switch,
+        )
+        .await
+    {
         Ok(()) => {
             // 手选保护：通知选点器记录 pin 并重置守卫观测窗口，避免旧节点失败污染新手选节点
             crate::probe::notify_user_selection(&app_handle, &group_tag, &node_tag).await;
@@ -134,7 +141,16 @@ pub async fn proxy_select_node(
 /// 管理」，避免用户对着一个没在管自己路径的功能干等。
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct PipelineStatus {
-    /// 探测面健康节点数（新鲜且成功）
+    /// 系统代理期望、本地入口和外部探测分别报告。
+    pub desired_proxy: bool,
+    pub local_ready: bool,
+    pub takeover: String,
+    pub application_verified: Option<bool>,
+    pub sample_count: u64,
+    pub brier: Option<f64>,
+    pub recovered_retries: u64,
+    pub retry_count: u64,
+    pub network_epoch: u64,
     pub healthy: usize,
     /// 探测面节点总数
     pub total: usize,
@@ -208,7 +224,57 @@ pub async fn proxy_get_pipeline_status(
         .map(|h| h == selector_group)
         .unwrap_or(false);
 
+    let settings = crate::commands::settings::settings_get_internal(&app_handle);
+    let local_ready =
+        crate::core::sidecar::ready(settings.clash_api_port, settings.mixed_port).await;
+    let takeover = if !local_ready {
+        "unavailable"
+    } else if settings.tun_enabled {
+        if crate::system::startup::tun_present() {
+            "tun"
+        } else {
+            "unavailable"
+        }
+    } else if settings.inbound_mode == "none" {
+        "mixed"
+    } else if crate::system::sysproxy::get_system_proxy_status()
+        && crate::system::sysproxy::is_own_proxy_endpoint(&app_handle, settings.mixed_port)
+    {
+        "system"
+    } else {
+        "unavailable"
+    };
+    let t = table.read().await;
+    let application_verified = guard_leaf
+        .as_deref()
+        .and_then(|leaf| t.get(leaf))
+        .and_then(|n| {
+            let e = &n.evidence;
+            let recent = e.application_ok.max(e.application_failed)?;
+            (local_ready && now - recent < 60_000)
+                .then_some(e.application_ok > e.application_failed)
+        });
+    let mut sample_count = 0;
+    let mut loss = 0.;
+    let mut retry_count = 0;
+    let mut recovered_retries = 0;
+    for n in t.iter() {
+        let (count, score) = n.evidence.calibration();
+        sample_count += count;
+        loss += count as f64 * score;
+        retry_count += n.evidence.retries;
+        recovered_retries += n.evidence.rescued;
+    }
     ApiResponse::ok(Some(PipelineStatus {
+        desired_proxy: crate::system::proxy_guard::is_desired_enabled(),
+        local_ready,
+        takeover: takeover.into(),
+        application_verified,
+        sample_count,
+        brier: (sample_count > 0).then(|| loss / sample_count as f64),
+        recovered_retries,
+        retry_count,
+        network_epoch: crate::probe::scheduler::network_epoch(),
         healthy,
         total,
         guard_leaf,
@@ -270,10 +336,14 @@ pub async fn proxy_set_mode(app_handle: tauri::AppHandle, mode: String) -> ApiRe
     let settings = crate::commands::settings::settings_get_internal(&app_handle);
 
     // 重新构建 config.json
-    let _ = crate::commands::settings::rebuild_config_from_settings(&app_handle);
+    if let Err(e) = crate::commands::settings::rebuild_config_from_settings(&app_handle) {
+        return ApiResponse::err(e, 500);
+    }
 
     let running_res = crate::commands::settings::core_query_running(app_handle.clone()).await;
-    let is_running = running_res.data.unwrap_or(false);
+    let Some(is_running) = running_res.data else {
+        return ApiResponse::err("内核状态暂时不可用", 503);
+    };
 
     // 若进程在运行中：无论是 TUN 模式还是非 TUN 模式，通过 Clash API 运行时热切换 mode
     // 无需重启 sing-box 进程，无需重建 TUN 网卡，实现零弹窗、毫秒级平滑切换。
@@ -287,30 +357,29 @@ pub async fn proxy_set_mode(app_handle: tauri::AppHandle, mode: String) -> ApiRe
             "direct" => "Direct",
             _ => "Rule",
         };
-        if let Err(e) = client.patch_configs(serde_json::json!({ "mode": clash_mode })).await {
+        if let Err(e) = client
+            .patch_configs(serde_json::json!({ "mode": clash_mode }))
+            .await
+        {
             // sing-box 不存在配置热重载 API（PUT /configs 恒 204 空实现），
             // PATCH 失败说明内核异常（刚重启 API 未就绪/已崩溃）——走统一自愈重启
-            log::warn!("[proxy] 通过 ClashAPI 热切换 mode 失败: {}，通过核心自愈流程恢复...", e);
-            if let Err(re_err) = crate::system::startup::apply_core_mode_with_fallback(&app_handle).await {
-                return ApiResponse::err(format!("切换模式失败且核心恢复失败: {} / {}", e, re_err), 500);
+            log::warn!(
+                "[proxy] 通过 ClashAPI 热切换 mode 失败: {}，通过核心自愈流程恢复...",
+                e
+            );
+            if let Err(re_err) =
+                crate::system::startup::apply_core_mode_with_fallback(&app_handle).await
+            {
+                return ApiResponse::err(
+                    format!("切换模式失败且核心恢复失败: {} / {}", e, re_err),
+                    500,
+                );
             }
         }
 
-        if settings.tun_enabled {
-            // TUN 接管下必须关系统代理（双开=流量双重接管+状态混乱）。
-            // 用 ensure_* 做回读校验：只写不验会留下"以为关了其实还开着"，
-            // 此时 TUN 已接管全部流量，残留的 127.0.0.1 代理指向 mixed 端口
-            // 尚能转发，但状态与统计都会失真。
-            if let Err(e) = crate::system::sysproxy::ensure_system_proxy_disabled(&app_handle) {
-                log::error!("[proxy] TUN 模式下关闭系统代理失败: {}（可能残留双开状态）", e);
-            }
-        } else {
-            crate::system::proxy_guard::set_desired(true);
-            if let Err(e) =
-                crate::system::sysproxy::set_system_proxy_with_backup(&app_handle, true, settings.mixed_port)
-            {
-                log::error!("[proxy] 设置系统代理失败: {}", e);
-            }
+        let settings = crate::commands::settings::settings_get_internal(&app_handle);
+        if let Err(e) = crate::system::startup::finish_takeover(&app_handle, &settings) {
+            return ApiResponse::err(e, 500);
         }
         log::info!("[proxy] 代理模式已热切换为: {}", mode);
         crate::system::tray::sync_tray_menu_state(&app_handle);
@@ -337,20 +406,19 @@ pub async fn proxy_set_mode(app_handle: tauri::AppHandle, mode: String) -> ApiRe
             // 不调用 apply_core_mode_with_fallback（它对 direct+无TUN 会停止 sing-box）
             // 这样 direct 模式下流量仍走 sing-box（route.final=direct），可统计流量
             log::info!("[proxy] direct 模式 + 无 TUN，直接拉起 sing-box 用于流量统计...");
-            let sm = app_handle.state::<std::sync::Arc<crate::core::sidecar::SidecarManager>>().inner().clone();
+            let sm = app_handle
+                .state::<std::sync::Arc<crate::core::sidecar::SidecarManager>>()
+                .inner()
+                .clone();
             let config_dir = crate::get_config_dir();
             let config_path = config_dir.join("config.json");
             let config_path_str = config_path.to_string_lossy().to_string();
             match sm.start(&config_path_str).await {
                 Ok(_) => {
-                    if let Err(e) = crate::system::sysproxy::set_system_proxy_with_backup(
-                        &app_handle,
-                        true,
-                        settings.mixed_port,
-                    ) {
-                        log::error!("[proxy] direct 模式设置系统代理失败: {}", e);
+                    if let Err(e) = crate::system::startup::finish_takeover(&app_handle, &settings)
+                    {
+                        return ApiResponse::err(e, 500);
                     }
-                    log::info!("[proxy] direct 模式 sing-box 已启动，系统代理已设置");
                     ApiResponse::ok(())
                 }
                 Err(e) => ApiResponse::err(format!("启动内核失败: {}", e), 500),
@@ -538,10 +606,9 @@ pub struct ConnectivityPathResult {
 pub struct ConnectivityReport {
     pub direct: ConnectivityPathResult,
     pub proxied: ConnectivityPathResult,
-    /// DNS 出口判定：直连与代理出口 IP 是否不同（不同=流量确实经代理出去）
+    /// 检测站点返回的直连和 mixed 路径出口 IP 是否不同。
     pub traffic_proxied: bool,
-    /// 泄漏判定：若 direct 成功且其 IP 与 proxied 相同，说明代理路径泄漏直连
-    /// （仅当两条路径都成功才有效；任一失败时 leak_suspect=ok=false 路径的 error）
+    /// 兼容原字段名。出口相同也可能由分流规则或 TUN 接管造成。
     pub leak_suspect: bool,
     /// 内核是否在运行（proxied 结果的解释依据）
     pub kernel_running: bool,
@@ -550,7 +617,10 @@ pub struct ConnectivityReport {
 /// 探测单条路径：直连 或 经 mixed 端口，取出口 IP 与归属地
 async fn probe_path(proxy_url: Option<String>) -> ConnectivityPathResult {
     let start = std::time::Instant::now();
-    let builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(8));
+    // 禁用自动继承的系统及环境代理，只有 mixed 测试显式添加代理。
+    let builder = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(8));
     let client = match &proxy_url {
         Some(url) => match reqwest::Proxy::all(url) {
             Ok(p) => builder.proxy(p).build(),
@@ -637,7 +707,7 @@ pub async fn proxy_connectivity_check(app_handle: tauri::AppHandle) -> ApiRespon
         && !direct.egress_ip.is_empty()
         && direct.egress_ip != proxied.egress_ip;
 
-    // 泄漏判定：两条路径都成功且 IP 相同 → 代理路径实际走了直连出口
+    // 对比只覆盖当前测试站点，不能据此推断其他业务的路由。
     let leak_suspect = direct.ok && proxied.ok && direct.egress_ip == proxied.egress_ip;
 
     log::info!(

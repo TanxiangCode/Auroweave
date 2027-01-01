@@ -462,20 +462,29 @@ impl SpeedTestScheduler {
 
     /// 取消当前正在运行的批量测速
     pub fn cancel(&self) {
-        if let Some(tx) = self.cancel_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(tx) = self
+            .cancel_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             let _ = tx.try_send(());
         }
     }
 
     /// 获取缓存结果
     pub fn get_results(&self) -> HashMap<String, ThroughputResult> {
-        self.results_cache.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.results_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
 /// 测速失败的零值结果（保持 tested_at 真实，前端据此区分「已测但失败」）
 fn zero_result() -> ThroughputResult {
     ThroughputResult {
+        network: crate::probe::scheduler::network_epoch(),
         download_bps: 0,
         upload_bps: 0,
         tested_at: chrono::Utc::now().timestamp_millis(),
@@ -521,8 +530,14 @@ async fn run_selector_loop(
     // Full 挂起句柄：随本函数作用域 drop 自动解除（布尔接口需要每个 return 路径
     // 都记得写回 false，这里没有那种路径）
     let _suspend = crate::probe::full_suspend(app).await;
-    let original_now: Option<String> = clash_client.get_proxies().await.ok()
-        .and_then(|json| json.get("proxies")?.get(&group_tag)?.get("now")?.as_str().map(|s| s.to_string()));
+    let clash_client = &clash_client.rotation_client();
+    let original_now: Option<String> = clash_client.get_proxies().await.ok().and_then(|json| {
+        json.get("proxies")?
+            .get(&group_tag)?
+            .get("now")?
+            .as_str()
+            .map(|s| s.to_string())
+    });
     let original_now = original_now.filter(|s| !s.is_empty());
 
     for (idx, node_tag) in node_tags.into_iter().enumerate() {
@@ -543,9 +558,15 @@ async fn run_selector_loop(
         // 1. 切换选择器节点。失败时跳过该节点（记录 0 结果），
         //    避免把当前节点（上一个节点）的测速结果错误归属到目标节点名下
         if let Err(e) = clash_client.select_node(group_tag, &node_tag).await {
+            if clash_client.interrupted() {
+                break;
+            }
             warn!("[speedtest] 切换节点 [{}] 失败，跳过测速: {}", node_tag, e);
             let res = zero_result();
-            cache.lock().unwrap_or_else(|e| e.into_inner()).insert(node_tag.clone(), res.clone());
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(node_tag.clone(), res.clone());
             *done_index += 1;
             let _ = app.emit(
                 "speedtest-progress",
@@ -575,11 +596,17 @@ async fn run_selector_loop(
                 DEFAULT_DOWNLOAD_STREAMS,
             )
             .await
-                .unwrap_or_else(|_| zero_result())
+            .unwrap_or_else(|_| zero_result())
         };
 
+        if clash_client.interrupted() {
+            break;
+        }
         // 3. 更新缓存 + 仅对有效测速落库与联动探测表测速权重
-        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(node_tag.clone(), res.clone());
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(node_tag.clone(), res.clone());
         record_valid_result(app, &node_tag, &res);
         *done_index += 1;
 

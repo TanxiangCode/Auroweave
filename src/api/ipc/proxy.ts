@@ -87,6 +87,15 @@ export interface SelectionExplain {
 
 /** 优选管线状态快照（后端 proxy_get_pipeline_status） */
 export interface PipelineStatus {
+  desired_proxy: boolean;
+  local_ready: boolean;
+  takeover: "mixed" | "tun" | "system" | "unavailable";
+  application_verified: boolean | null;
+  sample_count: number;
+  brier: number | null;
+  retry_count: number;
+  recovered_retries: number;
+  network_epoch: number;
   /** 探测面健康节点数（新鲜且成功） */
   healthy: number;
   /** 探测面节点总数 */
@@ -160,6 +169,7 @@ export { getSingboxVersion } from "./settings";
 
 /** 分组测速配置项 */
 export interface GroupConfigPayload {
+  profile?: import("@/types").AppSettings["routing_profile"];
   interval?: number;
   tolerance?: number;
   url?: string;

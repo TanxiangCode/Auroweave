@@ -222,6 +222,7 @@ describe("批量延迟测试进度", () => {
       () => new Promise((resolve) => { resolveLatency = resolve; })
     );
 
+    store.latencyMap.b = 93;
     const testing = store.testLatency("proxy", ["a", "b"]);
     hub.latencyProgressCb!({ current_index: 1, total: 2, current_node: "a", delay: 10 });
     await store.cancelLatencyBatch();
@@ -236,6 +237,25 @@ describe("批量延迟测试进度", () => {
 
     resolveLatency!({ success: true, data: { a: 10, b: 0 } });
     await testing;
+    expect(store.latencyMap.b).toBe(93);
+  });
+
+  it("重叠请求的旧事件、旧批尾及控制面故障均不覆盖较新结果", async () => {
+    const store = useSpeedtestStore();
+    await store.init();
+    let finish!: (v: any) => void;
+    vi.mocked(runLatencyTest).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const old = store.testLatency("proxy", ["a", "b"]);
+    const oldId = vi.mocked(runLatencyTest).mock.calls.at(-1)![2];
+    vi.mocked(runLatencyTest).mockResolvedValueOnce({ success: true, data: { a: 30 } });
+    await store.testLatency("proxy", ["a"]);
+    hub.latencyProgressCb!({ request_id: oldId, current_index: 1, total: 2, current_node: "a", delay: 0 });
+    finish({ success: true, data: { a: 0 } });
+    await old;
+    expect(store.latencyMap.a).toBe(30);
+    vi.mocked(runLatencyTest).mockRejectedValueOnce(new Error("IPC"));
+    await expect(store.testLatency("proxy", ["a"])).rejects.toThrow("IPC");
+    expect(store.latencyMap.a).toBe(30);
   });
 });
 

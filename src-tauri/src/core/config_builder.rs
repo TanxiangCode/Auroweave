@@ -299,7 +299,7 @@ pub struct ConfigBuilder {
     dns_remote_doh: String,
     /// 节点域名解析专用直连 DoH（bootstrap；空串回退默认 223.5.5.5）
     dns_bootstrap_doh: String,
-    /// bootstrap 备用直连 DNS（空串回退默认 udp://114.114.114.114；与主用厂商+通道双异构）
+    /// bootstrap 备用直连 DNS（空串回退默认 DoH）
     dns_bootstrap_backup_doh: String,
     /// DNS 查询超时秒数（1.14.0 optimistic/timeout；timeout<=0 用默认 5s）
     dns_timeout_secs: u64,
@@ -390,7 +390,7 @@ impl ConfigBuilder {
         self
     }
 
-    /// 设置 bootstrap 备用直连 DNS（空串回退默认 udp://114.114.114.114）
+    /// 设置 bootstrap 备用直连 DNS（空串回退默认 DoH）
     pub fn with_bootstrap_backup_doh(mut self, addr: String) -> Self {
         self.dns_bootstrap_backup_doh = addr;
         self
@@ -1590,14 +1590,11 @@ pub fn canonical_bootstrap_server(addr: &str) -> Value {
     canonical_direct_dns_server("bootstrap", addr, "223.5.5.5")
 }
 
-/// 节点域名解析备用解析器。
-///
-/// 默认 udp://114.114.114.114：与主用 223.5.5.5(https) 同时异构厂商与承载通道。
-/// 2026-12-10 实录：223/1.12 两台 DoH 对同一机场域名返回完全相同的应答组（后端同源），
-/// 且 DoH 冷启动存在 TTL=1s 竞速窗口，期间可能给出负答（日志中 NXDOMAIN，而同 IP 的
-/// UDP 入口正常）。备用腿走裸 UDP + 独立厂商后，「主用 DoH 抽风」不再直接打穿到 local。
+/// 使用 DNSPod 公布的 DoH 域名。其地址由 local 引导，节点名走 HTTPS。
+pub const DEFAULT_BOOTSTRAP_BACKUP: &str = "https://doh.pub";
+
 pub fn canonical_bootstrap_backup_server(addr: &str) -> Value {
-    canonical_direct_dns_server("bootstrap-backup", addr, "udp://114.114.114.114")
+    canonical_direct_dns_server("bootstrap-backup", addr, DEFAULT_BOOTSTRAP_BACKUP)
 }
 
 /// 生成 local DNS server 配置。
@@ -1787,7 +1784,7 @@ pub fn build_dns_rules_with_custom(
         // 节点域名主备对冲链（带 disable_cache: true 防本地固化负缓存死区）：
         // 1. evaluate 先查主直连 DoH (bootstrap，默认 223.5.5.5)；
         // 2. 响应为 NXDOMAIN/SERVFAIL 时继续 evaluate 备用直连 DNS (bootstrap-backup，
-        //    默认 udp://114.114.114.114：与主用 https 通道+厂商双异构)；
+        //    默认使用另一个运营商的 DoH)；
         // 3. 双 DoH 仍负答 → route 回退 local（系统/运营商递归）；
         // 4. respond 采纳答案；
         // 5. 兜底 route -> bootstrap，保证链内必定闭合，绝不泄漏至 proxy 回环！
@@ -2624,19 +2621,20 @@ mod tests {
             "bootstrap 不得 detour 经代理（用代理解析代理地址会回环）"
         );
 
-        // 备用解析器：bootstrap-backup（默认 udp://114.114.114.114，厂商+通道双异构对冲负缓存与 DoH 冷启动负答）
+        // 备用解析器使用域名，必须带独立的引导解析器，防止依赖代理。
         let backup_srv = servers
             .iter()
             .find(|s| s.get("tag").and_then(|t| t.as_str()) == Some("bootstrap-backup"))
             .expect("应该包含 bootstrap-backup dns");
         assert_eq!(
             backup_srv.get("type").and_then(|t| t.as_str()),
-            Some("udp")
+            Some("https")
         );
         assert_eq!(
             backup_srv.get("server").and_then(|s| s.as_str()),
-            Some("114.114.114.114")
+            Some("doh.pub")
         );
+        assert_eq!(backup_srv["domain_resolver"], "local");
         assert!(
             backup_srv.get("detour").is_none(),
             "bootstrap-backup 不得 detour 经代理"

@@ -80,6 +80,10 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
 
   // 并发延迟测试计数：支持多批次同时进行
   let activeLatencyTests = 0;
+  let latencySequence = 0;
+  let activeLatencyBatch: number | undefined;
+  const latencyOwners = new Map<string, number>();
+  const cancelledRequests = new Set<number>();
 
   // 批量测速预铺 loading 的节点快照：终止事件/启动失败据此清理
   let activeBatchTags: string[] = [];
@@ -175,6 +179,11 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
 
       if (!unlistenLatencyProgress) {
         unlistenLatencyProgress = await listenLatencyTestProgress((payload) => {
+          const id = payload.request_id;
+          if (id != null && payload.current_node && latencyOwners.get(payload.current_node) !== id) return;
+          if (id != null && !payload.current_node && id !== activeLatencyBatch) return;
+          if (id != null && cancelledRequests.has(id) && payload.current_node) return;
+          if (id === null && activeLatencyTests > 0) return;
           const isTerminal =
             payload.current_index === payload.total &&
             payload.total > 0 &&
@@ -249,18 +258,16 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
     // 避免批次 A 结束时误删批次 B 仍在测试中的标记
     const batchTags = [...nodeTags];
 
-    // 2026-10-20：启动即清除本批旧结果——旧数值顶着"已完成"的观感，
-    // 新批次逐个出结果前用户看到的还是上一轮的数字（上一轮全失败时
-    // 就是一排红色「超时」赖着不走的直接观感来源）。清除后未测节点
-    // 显示灰色「未测」+ 转圈，新结果到达即替换。
-    // 键级清除本批旧结果：避免整体替换让全部卡片重渲染
-    batchTags.forEach((tag) => {
-      delete latencyMap.value[tag];
-    });
+    const requestId = ++latencySequence;
+    // 保留上次观测值。加载态单独显示，缺测和取消不会清空健康记录。
+    for (const tag of batchTags) latencyOwners.set(tag, requestId);
+    if (batchTags.length > 1) {
+      activeLatencyBatch = requestId;
+      latencyBatchCancelled.value = false;
+    }
 
     activeLatencyTests++;
     isTestingLatency.value = true;
-    latencyBatchCancelled.value = false;
     batchTags.forEach((tag) => testingLatencyNodes.value.add(tag));
     testingLatencyNodes.value = new Set(testingLatencyNodes.value);
 
@@ -274,30 +281,28 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
     }
 
     try {
-      const res = await runLatencyTest(groupTag, nodeTags);
-
-      if (res.success && res.data) {
-        // 后端现在返回所有测试过的节点：delay > 0 为成功，delay = 0 为失败。
-        // 键级回填：与实时事件同一粒度，避免整表替换引发全列表重渲染
-        Object.entries(res.data).forEach(([tag, delay]) => {
-          latencyMap.value[tag] = delay as number;
-        });
-      } else {
-        // IPC 层面失败（如 sing-box 未运行），所有节点标记为 -1
-        batchTags.forEach((tag) => {
-          latencyMap.value[tag] = -1;
-        });
+      const res = await runLatencyTest(groupTag, nodeTags, requestId);
+      if (res.success && res.data && !cancelledRequests.has(requestId)) {
+        // 已通过事件回填的节点可能有更新的后台观测，批尾只补漏。
+        for (const [tag, delay] of Object.entries(res.data)) {
+          if (latencyOwners.get(tag) === requestId && testingLatencyNodes.value.has(tag)) {
+            latencyMap.value[tag] = delay;
+          }
+        }
       }
-
       return res;
-    } catch (e) {
-      // 捕获异常：将本批次测速节点强制设为 -1
-      batchTags.forEach((tag) => {
-        latencyMap.value[tag] = -1;
-      });
-      throw e;
     } finally {
-      batchTags.forEach((tag) => testingLatencyNodes.value.delete(tag));
+      cancelledRequests.delete(requestId);
+      for (const tag of batchTags) {
+        if (latencyOwners.get(tag) !== requestId) continue;
+        latencyOwners.delete(tag);
+        testingLatencyNodes.value.delete(tag);
+      }
+      if (activeLatencyBatch === requestId) {
+        activeLatencyBatch = undefined;
+        latencyBatchProgress.value = null;
+        latencyBatchCancelled.value = false;
+      }
       activeLatencyTests--;
       if (activeLatencyTests <= 0) {
         activeLatencyTests = 0; // 容错：异常路径下防止负数
@@ -311,8 +316,13 @@ export const useSpeedtestStore = defineStore("speedtest", () => {
   /** 取消批量延迟测试 */
   async function cancelLatencyBatch() {
     latencyBatchCancelled.value = true;
+    const id = activeLatencyBatch;
+    if (id != null) cancelledRequests.add(id);
     const res = await cancelLatencyTest();
-    if (!res.success) latencyBatchCancelled.value = false;
+    if (!res.success && activeLatencyBatch === id) {
+      latencyBatchCancelled.value = false;
+      if (id != null) cancelledRequests.delete(id);
+    }
     return res;
   }
 

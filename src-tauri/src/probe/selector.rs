@@ -23,11 +23,12 @@
 ///    p50=803ms / 候选间差距常在几十毫秒量级，阈值过小会天天切。
 /// 2. **最小驻留时间**：切过之后 `hold_ms` 内不再动，给连接建立留出稳定窗口。
 use super::table::ProbeTable;
-use crate::core::clash_api::{ClashApiClient, DelayTestError};
+use crate::core::clash_api::{ClashApiClient, Cleanup, DelayTestError, Ticket};
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::Arc;
 use tokio::sync::RwLock;
 
 /// 紧急回退的陈旧数据宽限倍数：当前节点确认失效且无新鲜候选时，允许使用
@@ -35,9 +36,10 @@ use tokio::sync::RwLock;
 /// 的历史宽限同量级）。困守已确认死亡的节点 = 100% 断网，不如试陈旧节点。
 const EMERGENCY_STALE_FACTOR: i64 = 10;
 
-/// 切换前最多预检几个候选（按等效评分从优到劣）。预检失败的候选会记入
-/// 节点表并顺延到下一名，兼顾「避开只在测试面快的节点」与切换延迟预算。
+/// 单组首批和最大并发数。紧急切换出现连续明确失败时，最多补齐一批。
 const PREFLIGHT_CANDIDATES: usize = 3;
+const EMERGENCY_CANDIDATES: usize = PREFLIGHT_CANDIDATES * 2;
+const PREFLIGHT_SLACK_MS: u64 = 500;
 
 /// 自适应增益比例（当前分数的 20%）：全分段按 `max(min_gain_ms, cur * 20%)` 生效，
 /// 250ms 以下由 `min_gain_ms=50` 兜底，中高延迟段按比例提高门槛以滤除跨境抖动
@@ -55,7 +57,7 @@ pub(crate) fn required_gain_ms(cur_score: u16, min_gain_ms: u16) -> u16 {
 }
 
 /// 选点参数
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SelectorConfig {
     /// 被控的组 tag
     pub group_tag: String,
@@ -66,6 +68,11 @@ pub struct SelectorConfig {
     pub root_group: String,
     /// 需要由 AutoSelector 驱动自动优选的自定义策略组 tag 集合（`group_type == "urltest"` 的 `custom-*` 组）
     pub auto_custom_groups: HashSet<String>,
+    /// 被已启用分流规则（custom_rules / app_rules）引用的 urltest 自定义组列表：
+    /// 即使顶层 proxy 未直接指向它们，也复用同一份 ProbeTable 与单次 GET /proxies 快照自动优选，
+    /// 不产生任何额外的内核重复探测。
+    pub routing_auto_groups: Vec<String>,
+    pub groups: std::collections::HashMap<String, crate::commands::settings::GroupTestConfig>,
     /// 新候选至少要比当前快这么多毫秒才值得切换
     pub min_gain_ms: u16,
     /// 两次切换之间的最小间隔（防止连续抖动）
@@ -77,6 +84,28 @@ pub struct SelectorConfig {
     /// 切换预检的单节点超时（毫秒）。默认 4000：略高于内核对失效出站的
     /// connect_timeout（4s），让真死节点以 503 及时返回而不是被预检超时截断。
     pub preflight_timeout_ms: u64,
+    /// 自动切换成功后是否按组精准切断旧节点上的空闲连接（正在传输的连接跳过并后台空闲收尾）
+    pub close_connections_on_switch: bool,
+}
+
+impl SelectorConfig {
+    pub fn target(&self, group: &str) -> &str {
+        self.groups
+            .get(group)
+            .and_then(|g| g.url.as_deref())
+            .map(str::trim)
+            .filter(|u| u.starts_with("https://"))
+            .unwrap_or(&self.probe_url)
+    }
+    fn profile(&self, group: &str) -> Option<super::quality::Profile> {
+        self.groups.get(group).and_then(|g| g.profile)
+    }
+    fn gain(&self, group: &str) -> u16 {
+        self.groups
+            .get(group)
+            .and_then(|g| g.tolerance)
+            .map_or(self.min_gain_ms, |v| v.clamp(1, 1000) as u16)
+    }
 }
 
 impl Default for SelectorConfig {
@@ -85,6 +114,8 @@ impl Default for SelectorConfig {
             group_tag: "auto".to_string(),
             root_group: "proxy".to_string(),
             auto_custom_groups: HashSet::new(),
+            routing_auto_groups: Vec::new(),
+            groups: Default::default(),
             // 实测候选间延迟差异常在几十毫秒；50ms 阈值过滤噪声，
             // 又不至于让明显更快的节点（差 200ms+）被忽略
             min_gain_ms: 50,
@@ -94,6 +125,7 @@ impl Default for SelectorConfig {
             fresh_ms: super::effective_fresh_ms(super::DEFAULT_STANDBY_INTERVAL_MS),
             probe_url: super::DEFAULT_PROBE_URL.to_string(),
             preflight_timeout_ms: 4_000,
+            close_connections_on_switch: false,
         }
     }
 }
@@ -472,6 +504,39 @@ impl Drop for SuspendGuard {
     }
 }
 
+/// 分流规则引用的次级托管组（urltest 自定义组）的独立运行态：
+/// 与主托管组共用同一份 `ProbeTable` 与单次 `GET /proxies` 快照，但驻留期、
+/// 扫池收敛与预检退避按组隔离，互不干扰。
+#[derive(Debug, Default)]
+struct SecondaryGroupState {
+    last_switch_at: Option<i64>,
+    last_current: Option<String>,
+    convergence_armed_at: i64,
+    preflight_cooldown_until: i64,
+    preflight_fail_streak: u32,
+    no_candidate_logged: bool,
+}
+
+impl SecondaryGroupState {
+    fn reset_preflight_cooldown(&mut self) {
+        self.preflight_cooldown_until = 0;
+        self.preflight_fail_streak = 0;
+    }
+
+    fn arm_preflight_cooldown(&mut self, now: i64) -> i64 {
+        if self.preflight_cooldown_until > 0
+            && now.saturating_sub(self.preflight_cooldown_until) >= PREFLIGHT_COOLDOWN_MAX_MS
+        {
+            self.preflight_fail_streak = 0;
+        }
+        self.preflight_fail_streak = self.preflight_fail_streak.saturating_add(1);
+        let shift = self.preflight_fail_streak.saturating_sub(1).min(3);
+        let cooldown = (PREFLIGHT_COOLDOWN_BASE_MS << shift).min(PREFLIGHT_COOLDOWN_MAX_MS);
+        self.preflight_cooldown_until = now.saturating_add(cooldown);
+        cooldown
+    }
+}
+
 /// 自动选点器
 pub struct AutoSelector {
     cfg: RwLock<SelectorConfig>,
@@ -488,10 +553,16 @@ pub struct AutoSelector {
     /// proxy 切回 auto（日志 8 连发「顶层 proxy -> auto」），用户的手选
     /// 被静默覆盖。pin 按组记录后，任何组的手选都在驻留窗口内受保护。
     user_pins: RwLock<HashMap<String, (String, i64)>>,
-    /// 切换互斥锁：run_once 的「读内核 → 读表 → 决策 → PUT → 写时间戳」
-    /// 全程串行。probe 调度 tick 与健康守卫故障转移并发调用本方法时，
-    /// 无锁会产生双重 PUT（last-write-wins 连切）并令驻留检查形同虚设。
-    switch_lock: tokio::sync::Mutex<()>,
+    /// 预检复用在途任务，提交由 ClashAPI 分组串行。
+    plane: Option<super::scheduler::ProbePlane>,
+    checks: tokio::sync::Mutex<
+        std::collections::HashMap<
+            (String, String, u64, u64, Ticket, u64),
+            Arc<tokio::sync::OnceCell<Result<u16, DelayTestError>>>,
+        >,
+    >,
+    normal_budget: tokio::sync::Semaphore,
+    urgent_budget: tokio::sync::Semaphore,
     /// 挂起状态，见 [`Suspend`]：run_once 在 Switching/Full 下恒 Hold，
     /// 守卫只在 Full 下 Skipped。
     suspend: Arc<SuspendState>,
@@ -512,6 +583,8 @@ pub struct AutoSelector {
     preflight_cooldown_until: AtomicI64,
     /// 连续常规预检失败次数（用于指数退避 60s -> 120s -> 240s -> 300s）
     preflight_fail_streak: AtomicU32,
+    /// 分流规则引用的次级 urltest 自定义组独立运行态（按 group_tag 隔离）
+    secondary_states: RwLock<HashMap<String, SecondaryGroupState>>,
 }
 
 /// 解析目标策略组状态时的 Hold 原因
@@ -548,7 +621,10 @@ impl AutoSelector {
             last_switch_at: RwLock::new(None),
             last_current: RwLock::new(None),
             user_pins: RwLock::new(HashMap::new()),
-            switch_lock: tokio::sync::Mutex::new(()),
+            plane: None,
+            checks: Default::default(),
+            normal_budget: tokio::sync::Semaphore::new(6),
+            urgent_budget: tokio::sync::Semaphore::new(3),
             suspend: Arc::new(SuspendState::default()),
             no_candidate_logged: AtomicBool::new(false),
             taken_over: AtomicBool::new(false),
@@ -557,6 +633,7 @@ impl AutoSelector {
             last_explain: RwLock::new(None),
             preflight_cooldown_until: AtomicI64::new(0),
             preflight_fail_streak: AtomicU32::new(0),
+            secondary_states: RwLock::new(HashMap::new()),
         }
     }
 
@@ -582,6 +659,10 @@ impl AutoSelector {
     }
 
     /// 注入自定义 ClashAPI（测试指向受控内核实例时使用）
+    pub fn with_plane(mut self, plane: super::scheduler::ProbePlane) -> Self {
+        self.plane = Some(plane);
+        self
+    }
     pub fn with_client(mut self, client: Arc<ClashApiClient>) -> Self {
         self.client = client;
         self
@@ -589,8 +670,18 @@ impl AutoSelector {
 
     /// 更新选点参数（分组测速设置的 tolerance 变化时同步）
     pub async fn update_config(&self, cfg: SelectorConfig) {
+        if *self.cfg.read().await == cfg {
+            return;
+        }
+        let active_routing: HashSet<String> = cfg.routing_auto_groups.iter().cloned().collect();
         *self.cfg.write().await = cfg;
+        self.client.supersede();
         self.reset_preflight_cooldown();
+        let mut sec = self.secondary_states.write().await;
+        sec.retain(|k, _| active_routing.contains(k));
+        for st in sec.values_mut() {
+            st.reset_preflight_cooldown();
+        }
     }
 
     /// 参数快照（内部使用：避免逐字段读锁）
@@ -605,8 +696,15 @@ impl AutoSelector {
     pub async fn set_members(&self, members: Vec<String>) {
         let changed = *self.members.read().await != members;
         if changed {
-            self.convergence_armed_at.store(now_ms(), Ordering::Relaxed);
+            self.client.supersede();
+            let now = now_ms();
+            self.convergence_armed_at.store(now, Ordering::Relaxed);
             self.reset_preflight_cooldown();
+            let mut sec = self.secondary_states.write().await;
+            for st in sec.values_mut() {
+                st.convergence_armed_at = now;
+                st.reset_preflight_cooldown();
+            }
         }
 
         // 清理幽灵 Pin：如果被 pin 的节点已不在新 members 中（且不是保留策略组如 auto/balance/地区组等），
@@ -646,16 +744,10 @@ impl AutoSelector {
     /// - 顶层存在且指向受托管自动组（`auto` / `*-auto` / `urltest` 型 `custom-*`）→ 跟随该组优选；
     /// - 顶层存在但指向非托管目标（裸节点 / `balance` / `selector` 型自定义组）→ 返回 `TakenOver`；
     /// - 顶层不存在（自定义拓扑）→ 退回默认 `cfg.group_tag`。
-    async fn resolve_target_group_state(
-        &self,
+    fn resolve_target_group_state_from_proxies(
+        proxies: &serde_json::Value,
         cfg: &SelectorConfig,
     ) -> Result<(String, String, Vec<String>), TargetGroupHold> {
-        let json = self
-            .client
-            .get_proxies()
-            .await
-            .map_err(|_| TargetGroupHold::Unavailable)?;
-        let proxies = json.get("proxies").ok_or(TargetGroupHold::Unavailable)?;
         let root_now = proxies
             .get(&cfg.root_group)
             .and_then(|g| g.get("now"))
@@ -713,6 +805,14 @@ impl AutoSelector {
             *self.last_current.write().await = Some(node_tag.to_string());
             self.reset_preflight_cooldown();
             self.table.write().await.clear_switch_out(node_tag);
+        } else {
+            let mut sec = self.secondary_states.write().await;
+            if let Some(st) = sec.get_mut(group_tag) {
+                st.last_switch_at = Some(now);
+                st.last_current = Some(node_tag.to_string());
+                st.reset_preflight_cooldown();
+                self.table.write().await.clear_switch_out(node_tag);
+            }
         }
         log::info!(
             "[selector] 用户手选 {}@{}，{}ms 内常规优选不覆盖",
@@ -723,11 +823,6 @@ impl AutoSelector {
     }
 
     /// 获取切换互斥锁（供健康守卫在子组切换时与优选串行执行）
-    pub(crate) async fn acquire_switch_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.switch_lock.lock().await
-    }
-
-    /// 判断目标组当前是否处于自动选点器托管范围（`auto` / `*-auto` / `urltest` 型 `custom-*`）
     pub async fn is_managed_group(&self, group: &str) -> bool {
         let cfg = self.cfg.read().await;
         is_managed_auto_group(group, &cfg)
@@ -742,6 +837,13 @@ impl AutoSelector {
         if is_managed {
             *self.last_current.write().await = Some(to_node.to_string());
             self.reset_preflight_cooldown();
+            self.table.write().await.clear_switch_out(to_node);
+        }
+        let mut sec = self.secondary_states.write().await;
+        if let Some(st) = sec.get_mut(group_tag) {
+            st.last_switch_at = Some(now);
+            st.last_current = Some(to_node.to_string());
+            st.reset_preflight_cooldown();
             self.table.write().await.clear_switch_out(to_node);
         }
     }
@@ -802,6 +904,22 @@ impl AutoSelector {
         self.last_current.read().await.clone()
     }
 
+    /// 最近一轮 run_once 观测到的次级分流托管组当前选择列表（去重，无网络请求），
+    /// 供 ProbeScheduler 将其一并纳入 Active 档位（物理节点去重，不重复探测）
+    pub async fn last_seen_extra_currents(&self) -> Vec<String> {
+        let sec = self.secondary_states.read().await;
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for st in sec.values() {
+            if let Some(ref cur) = st.last_current {
+                if seen.insert(cur.clone()) {
+                    out.push(cur.clone());
+                }
+            }
+        }
+        out
+    }
+
     /// 最近一轮选点决策的解释快照（无网络请求）
     pub async fn last_explain(&self) -> Option<SelectionExplain> {
         self.last_explain.read().await.clone()
@@ -829,8 +947,7 @@ impl AutoSelector {
 
     /// 执行一轮选点：读表 → 决策 → 下发
     ///
-    /// 全程持 [`Self::switch_lock`]：probe 调度 tick 与健康守卫的 emergency
-    /// 切换可能并发进入，串行化保证「读-决策-写」原子，杜绝双重 PUT 连切。
+    /// 快照与测量均在提交锁外，写入前重新核对用户意图和组状态。
     pub async fn run_once(&self) -> Decision {
         let (d, explain) = self.run_once_inner(false).await;
         *self.last_explain.write().await = Some(explain);
@@ -879,7 +996,7 @@ impl AutoSelector {
             ex.outcome = SelectionOutcome::HoldJustReleased;
             return (Decision::Hold, ex);
         }
-        let _switch_guard = self.switch_lock.lock().await;
+        let ticket = self.client.ticket();
         let cfg = self.cfg_snapshot().await;
         let members = self.members.read().await.clone();
         if members.is_empty() {
@@ -888,9 +1005,25 @@ impl AutoSelector {
             return (Decision::Hold, ex);
         }
 
-        // 当前目标组与选中节点以内核为准（用户可能手动切过）；非托管接管或内核不可用则本轮不动
+        // 单次 GET /proxies 快照同时服务主托管组与分流规则引用的次级 urltest 自定义组
+        let proxies_json = match self.client.get_proxies().await {
+            Ok(j) => j,
+            Err(_) => {
+                log::debug!("[selector] Hold：内核托管优选组状态不可用");
+                ex.outcome = SelectionOutcome::HoldKernelUnavailable;
+                return (Decision::Hold, ex);
+            }
+        };
+        let Some(proxies_map) = proxies_json.get("proxies") else {
+            log::debug!("[selector] Hold：内核托管优选组状态不可用");
+            ex.outcome = SelectionOutcome::HoldKernelUnavailable;
+            return (Decision::Hold, ex);
+        };
+
+        // 当前目标组与选中节点以内核为准（用户可能手动切过）；非托管接管或内核不可用则本轮主组不动，
+        // 但被分流规则引用的 urltest 自定义组仍可继续在同一份快照上独立优选。
         let (target_group, current, group_members) =
-            match self.resolve_target_group_state(&cfg).await {
+            match Self::resolve_target_group_state_from_proxies(proxies_map, &cfg) {
                 Ok(state) => state,
                 Err(TargetGroupHold::TakenOver(root_now)) => {
                     if !self.taken_over.swap(true, Ordering::Relaxed) {
@@ -900,17 +1033,80 @@ impl AutoSelector {
                             root_now.as_deref().unwrap_or("?")
                         );
                     }
+                    if !emergency_bypass_switching && !cfg.routing_auto_groups.is_empty() {
+                        self.run_secondary_routing_groups(
+                            proxies_map,
+                            None,
+                            &members,
+                            &cfg,
+                            now,
+                            ticket,
+                        )
+                        .await;
+                    }
                     ex.outcome = SelectionOutcome::HoldTakenOver;
-                    ex.detail = root_now
-                        .map(|root| format!("顶层 {} 当前指向 {}", cfg.root_group, root));
+                    ex.detail =
+                        root_now.map(|root| format!("顶层 {} 当前指向 {}", cfg.root_group, root));
                     return (Decision::Hold, ex);
                 }
                 Err(TargetGroupHold::Unavailable) => {
+                    if !emergency_bypass_switching && !cfg.routing_auto_groups.is_empty() {
+                        self.run_secondary_routing_groups(
+                            proxies_map,
+                            None,
+                            &members,
+                            &cfg,
+                            now,
+                            ticket,
+                        )
+                        .await;
+                    }
                     log::debug!("[selector] Hold：内核托管优选组状态不可用");
                     ex.outcome = SelectionOutcome::HoldKernelUnavailable;
                     return (Decision::Hold, ex);
                 }
             };
+        let root = proxies_map[&cfg.root_group]["now"].as_str();
+        let primary = self.evaluate_primary_group(
+            target_group.clone(),
+            current,
+            group_members,
+            &members,
+            &cfg,
+            now,
+            ex,
+            ticket,
+            root,
+        );
+        let secondary = async {
+            if !emergency_bypass_switching && !cfg.routing_auto_groups.is_empty() {
+                self.run_secondary_routing_groups(
+                    proxies_map,
+                    Some(&target_group),
+                    &members,
+                    &cfg,
+                    now,
+                    ticket,
+                )
+                .await;
+            }
+        };
+        tokio::join!(primary, secondary).0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn evaluate_primary_group(
+        &self,
+        target_group: String,
+        current: String,
+        group_members: Vec<String>,
+        members: &[String],
+        cfg: &SelectorConfig,
+        now: i64,
+        mut ex: SelectionExplain,
+        ticket: Ticket,
+        root: Option<&str>,
+    ) -> (Decision, SelectionExplain) {
         ex.group = target_group.clone();
         ex.current = Some(current.clone());
         *self.last_current.write().await = Some(current.clone());
@@ -934,11 +1130,12 @@ impl AutoSelector {
         // PUT 会被内核 400 拒绝，紧急回退选中时表现为"切换失败→无候选"。
         // 内核未披露成员列表（异常）时退回全量，保持旧行为。
         let selectable: Vec<String> = if group_members.is_empty() {
-            members.clone()
+            members.to_vec()
         } else {
+            let allowed: HashSet<&String> = group_members.iter().collect();
             members
                 .iter()
-                .filter(|m| group_members.contains(m))
+                .filter(|m| allowed.contains(*m))
                 .cloned()
                 .collect()
         };
@@ -969,6 +1166,7 @@ impl AutoSelector {
             best_light_score,
         ) = {
             let t = self.table.read().await;
+            let t = t.scores(cfg.profile(&target_group));
             let node = t.get(&current);
             let cur = t
                 .effective_score_for_current(&current, now, cfg.fresh_ms)
@@ -1096,7 +1294,7 @@ impl AutoSelector {
             screen_current_score,
             current_failed,
             screen_best_ref,
-            &cfg,
+            cfg,
             *self.last_switch_at.read().await,
             now,
             user_pinned,
@@ -1161,7 +1359,15 @@ impl AutoSelector {
                 }
             }
             match self
-                .preflight_candidates(&ranked, &current, require_gain, &cfg)
+                .preflight_candidates(
+                    &self.client,
+                    &ranked,
+                    &current,
+                    require_gain,
+                    *emergency,
+                    cfg,
+                    &target_group,
+                )
                 .await
             {
                 PreflightOutcome::Pass { tag, rtt } => {
@@ -1251,8 +1457,45 @@ impl AutoSelector {
             }
         }
 
-        if let Decision::Switch { from, to, rtt_ms, emergency, fast } = &d {
-            match self.client.select_node(&target_group, to).await {
+        if let Decision::Switch {
+            from,
+            to,
+            rtt_ms,
+            emergency,
+            fast,
+        } = &d
+        {
+            if self.is_guard_suspended()
+                || (!*emergency && self.is_suspended())
+                || (*emergency
+                    && self
+                        .table
+                        .read()
+                        .await
+                        .get(from)
+                        .is_some_and(|n| !n.last_probe_failed()))
+            {
+                return (Decision::Hold, ex);
+            }
+            let cleanup = if *emergency {
+                Cleanup::Failed
+            } else if cfg.close_connections_on_switch {
+                Cleanup::Idle
+            } else {
+                Cleanup::Preserve
+            };
+            match self
+                .client
+                .commit(
+                    ticket,
+                    &target_group,
+                    Some(from),
+                    root.map(|r| (cfg.root_group.as_str(), r)),
+                    to,
+                    cleanup,
+                )
+                .await
+            {
                 Ok(()) => {
                     // 预检可能耗时数秒，记账用下发完成时刻，避免驻留期被提前起算
                     let switch_at = now_ms();
@@ -1262,14 +1505,19 @@ impl AutoSelector {
                     *self.last_current.write().await = Some(to.clone());
                     // 切换成功即作废该组的手选 pin（内核选择已变，pin 失去对象）
                     self.user_pins.write().await.remove(&target_group);
-                    self.table.write().await.clear_switch_out(to);
+                    {
+                        let mut table = self.table.write().await;
+                        table.clear_switch_out(to);
+                        if let Some(n) = table.get_mut(to) {
+                            n.next_due_at = switch_at + 2_000;
+                        }
+                    }
                     ex.target = Some(to.clone());
                     if *emergency {
                         // 仅在故障转移（当前节点已确认失效）时定向切断仍挂在旧节点上的连接；
                         // 常规优选与 fast 切换保留存量健康连接，避免长连接被无故打断。
                         // 同步降级旧节点为 Cooling（作废延迟并刷新 last_failed_at）且将新节点置为 Active，
                         // 防止健康守卫兜底轮换随后把刚判死的节点在数秒内弹回。
-                        self.client.cleanup_failed_outbound_connections(from).await;
                         {
                             let mut t = self.table.write().await;
                             t.demote_failed_active(from, super::table::FailureClass::Unknown, switch_at);
@@ -1325,6 +1573,357 @@ impl AutoSelector {
         (d, ex)
     }
 
+    /// 对被已启用分流规则引用的次级 urltest 自定义组执行自动优选：
+    /// 复用本轮已拉取的 `proxies` 快照与共享 `ProbeTable`（稳态零额外网络请求），
+    /// 仅在某个组真正决定切换时对该组候选按需执行主实例预检。
+    async fn run_secondary_routing_groups(
+        &self,
+        proxies: &serde_json::Value,
+        primary_group: Option<&str>,
+        members: &[String],
+        cfg: &SelectorConfig,
+        now: i64,
+        ticket: Ticket,
+    ) {
+        let active_set: HashSet<&str> =
+            cfg.routing_auto_groups.iter().map(String::as_str).collect();
+        {
+            let mut sec = self.secondary_states.write().await;
+            sec.retain(|k, _| active_set.contains(k.as_str()));
+        }
+
+        let mut groups = FuturesUnordered::new();
+        for group_tag in &cfg.routing_auto_groups {
+            if groups.len() >= 3 {
+                groups.next().await;
+            }
+            groups.push(async move {
+            if primary_group == Some(group_tag.as_str()) {
+                return;
+            }
+            let Some((current, group_members)) = extract_group_state(proxies, group_tag) else {
+                return;
+            };
+            let selectable: Vec<String> = if group_members.is_empty() {
+                members.to_vec()
+            } else {
+                let allowed:HashSet<&String>=group_members.iter().collect();
+                members.iter().filter(|m| allowed.contains(*m))
+                    .cloned()
+                    .collect()
+            };
+            if selectable.is_empty() {
+                return;
+            }
+
+            let (last_switch_at, armed_at) = {
+                let mut sec = self.secondary_states.write().await;
+                let st = sec.entry(group_tag.clone()).or_insert_with(|| SecondaryGroupState {
+                    convergence_armed_at: now,
+                    ..SecondaryGroupState::default()
+                });
+                st.last_current = Some(current.clone());
+                (st.last_switch_at, st.convergence_armed_at)
+            };
+
+            let (
+                current_score,
+                current_light_score,
+                current_failed,
+                ranked,
+                current_detail,
+                best_detail,
+                best_light_score,
+            ) = {
+                let t = self.table.read().await;
+                let t=t.scores(cfg.profile(group_tag));
+            let node = t.get(&current);
+                let cur = t
+                    .effective_score_for_current(&current, now, cfg.fresh_ms)
+                    .map(|(_, score)| score);
+                let cur_light = t
+                    .light_score_for_current(&current, now, cfg.fresh_ms)
+                    .map(|(_, score)| score);
+                let failed = node.map(|n| n.last_probe_failed()).unwrap_or(false);
+                let mut r = t.ranked_scored(&selectable, now, cfg.fresh_ms);
+                if r.is_empty() && failed {
+                    if let Some(tag) = t.emergency_candidate(
+                        &selectable,
+                        now,
+                        cfg.fresh_ms * EMERGENCY_STALE_FACTOR,
+                    ) {
+                        r.push((tag, 0, 0));
+                    }
+                }
+                let cur_detail = t.score_detail(&current, now, cfg.fresh_ms);
+                let best_detail = r
+                    .first()
+                    .map(|(tag, _, _)| t.score_detail(tag, now, cfg.fresh_ms));
+                let best_light = r
+                    .first()
+                    .and_then(|(tag, _, _)| t.light_score_for(tag, now, cfg.fresh_ms))
+                    .map(|(_, score)| score);
+                (
+                    cur,
+                    cur_light,
+                    failed,
+                    r,
+                    cur_detail,
+                    best_detail,
+                    best_light,
+                )
+            };
+
+            let best_scored = ranked.first().cloned();
+            let best_score_ref = best_scored
+                .as_ref()
+                .map(|(tag, _, score)| (tag.as_str(), *score));
+            let best_real_rtt = best_scored.as_ref().map(|(_, real_rtt, _)| *real_rtt);
+
+            {
+                let mut sec = self.secondary_states.write().await;
+                if let Some(st) = sec.get_mut(group_tag) {
+                    if best_scored.is_none() {
+                        if !st.no_candidate_logged {
+                            st.no_candidate_logged = true;
+                            log::debug!(
+                                "[selector] 分流组 {} 无新鲜候选（current_failed={}，可选 {}）",
+                                group_tag,
+                                current_failed,
+                                selectable.len()
+                            );
+                        }
+                    } else {
+                        st.no_candidate_logged = false;
+                    }
+                }
+            }
+
+            let user_pinned = {
+                let pins = self.user_pins.read().await;
+                matches!(
+                    pins.get(group_tag.as_str()),
+                    Some((tag, at)) if tag == &current && now - at < cfg.hold_ms
+                )
+            };
+
+            let convergence_ready = armed_at > 0 && {
+                let covered = {
+                    let t = self.table.read().await;
+                    t.convergence_covered_count(&selectable, armed_at, now, cfg.fresh_ms)
+                };
+                if covered >= selectable.len() {
+                    if let Some(st) = self.secondary_states.write().await.get_mut(group_tag) {
+                        st.convergence_armed_at = 0;
+                    }
+                    log::info!(
+                        "[selector] 分流组 {} 扫池完成（{} 节点全部探明或退避），执行收敛判定",
+                        group_tag,
+                        selectable.len()
+                    );
+                    true
+                } else {
+                    false
+                }
+            };
+
+            let current_hot_severely_degraded = current_detail.hot_ms.is_some_and(|hot| {
+                hot >= ACTIVE_HOT_DEGRADED_FLOOR_MS
+                    || current_detail.light_ms.is_some_and(|light| {
+                        (hot as u32) > (light as u32) * 3 / 2 + 150
+                            || hot.saturating_sub(light) >= 300
+                    })
+            });
+            let use_light_screening = !current_failed
+                && current_detail.hot_ms.is_some()
+                && current_detail.light_ms.is_some()
+                && current_light_score.is_some()
+                && !current_hot_severely_degraded
+                && best_detail.is_some_and(|d| d.hot_ms.is_none())
+                && best_light_score.is_some();
+            let (screen_current_score, screen_best_ref) = if use_light_screening {
+                let best_ref = match (best_score_ref, best_light_score) {
+                    (Some((tag, _)), Some(ls)) => Some((tag, ls)),
+                    (other, _) => other,
+                };
+                (current_light_score, best_ref)
+            } else {
+                (current_score, best_score_ref)
+            };
+
+            let (raw, _) = decide_explained(
+                &current,
+                screen_current_score,
+                current_failed,
+                screen_best_ref,
+                cfg,
+                last_switch_at,
+                now,
+                user_pinned,
+            );
+            let mut d = upgrade_hold_for_event(
+                &raw,
+                convergence_ready,
+                user_pinned,
+                best_score_ref,
+                &current,
+            );
+            if let Decision::Switch { ref mut rtt_ms, .. } = d {
+                if let Some(real) = best_real_rtt {
+                    *rtt_ms = real;
+                }
+            }
+
+            if let Decision::Switch {
+                emergency, fast, ..
+            } = &d
+            {
+                let require_gain = !emergency && !fast;
+                if require_gain {
+                    let cooldown_until = self
+                        .secondary_states
+                        .read()
+                        .await
+                        .get(group_tag)
+                        .map(|s| s.preflight_cooldown_until)
+                        .unwrap_or(0);
+                    if now < cooldown_until {
+                        return;
+                    }
+                }
+                match self
+                    .preflight_candidates(&self.client,&ranked, &current, require_gain, *emergency,cfg,group_tag)
+                    .await
+                {
+                    PreflightOutcome::Pass { tag, rtt } => {
+                        if let Some(st) = self.secondary_states.write().await.get_mut(group_tag) {
+                            st.reset_preflight_cooldown();
+                        }
+                        if let Decision::Switch { to, rtt_ms, .. } = &mut d {
+                            *to = tag;
+                            *rtt_ms = rtt;
+                        }
+                    }
+                    PreflightOutcome::InsufficientGain {
+                        tried,
+                        skipped,
+                        unreachable,
+                    } => {
+                        let cd_sec = if require_gain {
+                            self.secondary_states
+                                .write()
+                                .await
+                                .get_mut(group_tag)
+                                .map(|st| st.arm_preflight_cooldown(now_ms()) / 1000)
+                        } else {
+                            None
+                        };
+                        log::info!(
+                            "[selector] 分流组 {} 预检未通过（{} 候选中 {} 获益不足、{} 不可达），保持当前 {}{}",
+                            group_tag,
+                            tried,
+                            skipped,
+                            unreachable,
+                            current,
+                            cd_sec.map(|s| format!("（冷却 {}s）", s)).unwrap_or_default()
+                        );
+                        return;
+                    }
+                    PreflightOutcome::AllUnreachable { tried } => {
+                        let cd_sec = if require_gain {
+                            self.secondary_states
+                                .write()
+                                .await
+                                .get_mut(group_tag)
+                                .map(|st| st.arm_preflight_cooldown(now_ms()) / 1000)
+                        } else {
+                            None
+                        };
+                        log::warn!(
+                            "[selector] 分流组 {} 预检：{} 个候选真实路径均不可用，保持当前 {}{}",
+                            group_tag,
+                            tried,
+                            current,
+                            cd_sec.map(|s| format!("（冷却 {}s）", s)).unwrap_or_default()
+                        );
+                        return;
+                    }
+                    PreflightOutcome::KernelUnavailable => {
+                        return;
+                    }
+                }
+            }
+
+            if let Decision::Switch {
+                from,
+                to,
+                rtt_ms,
+                emergency,
+                fast,
+            } = &d
+            {
+                if self.is_guard_suspended() || (!*emergency && self.is_suspended()) ||
+                    (*emergency && self.table.read().await.get(from).is_some_and(|n|!n.last_probe_failed())) {return;}
+                let cleanup=if *emergency {Cleanup::Failed} else if cfg.close_connections_on_switch {Cleanup::Idle} else {Cleanup::Preserve};
+                match self.client.commit(ticket,group_tag,Some(from),None,to,cleanup).await {
+                    Ok(()) => {
+                        let switch_at = now_ms();
+                        if let Some(st) = self.secondary_states.write().await.get_mut(group_tag) {
+                            st.last_switch_at = Some(switch_at);
+                            st.last_current = Some(to.clone());
+                        }
+                        self.user_pins.write().await.remove(group_tag);
+                        {
+                        let mut table=self.table.write().await;
+                        table.clear_switch_out(to);
+                        if let Some(n)=table.get_mut(to){n.next_due_at=switch_at+2_000;}
+                    }
+                        if *emergency {
+                            {
+                                let mut t = self.table.write().await;
+                                t.demote_failed_active(
+                                    from,
+                                    super::table::FailureClass::Unknown,
+                                    switch_at,
+                                );
+                                t.pin_active_deferred(to, switch_at);
+                            }
+                            log::warn!(
+                                "[selector] 分流组 {} 故障转移: {} -> {}（{}ms）",
+                                group_tag,
+                                current,
+                                to,
+                                rtt_ms
+                            );
+                        } else if *fast {
+                            log::info!(
+                                "[selector] 分流组 {} 立即切换（先保可用）: {} -> {}（{}ms）",
+                                group_tag,
+                                current,
+                                to,
+                                rtt_ms
+                            );
+                        } else {
+                            self.table.write().await.record_switch_out(from, switch_at);
+                            log::info!(
+                                "[selector] 分流组 {} 切换: {} -> {}（{}ms）",
+                                group_tag,
+                                current,
+                                to,
+                                rtt_ms
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("[selector] 分流组 {} 切换到 {} 失败: {}", group_tag, to, e);
+                    }
+                }
+            }
+            });
+        }
+        while groups.next().await.is_some(){}
+    }
+
     /// 选出最优但不下发（供前端「推荐节点」展示）
     pub async fn recommend(&self) -> Option<(String, u16)> {
         let members = self.members.read().await.clone();
@@ -1333,135 +1932,249 @@ impl AutoSelector {
         t.best_of(&members, now_ms(), fresh_ms)
     }
 
-    /// 切换前预检：按评分从优到劣并发实测候选在主实例上的真实路径延迟
-    ///
-    /// 排序按预检前的等效评分；首个通过者即切换目标。失败分类：
-    /// - 内核应答但节点不可用 → 记入节点表（作废延迟 + 退避）后尝试下一候选；
-    /// - 传输层失败 / 预检超时 → 只有**全部**候选都是此类时才判定主实例
-    ///   不可达（本轮不切、不记失败）；否则视为候选自身问题，记失败后继续。
-    ///
-    /// `require_gain` 为真时，预检延迟写回评分后复核「比当前快 min_gain」，
-    /// 收益不足的候选被跳过——防止测试面虚快、真实路径反而不如当前的节点。
-    async fn preflight_candidates(
+    /// 相同运行环境、地址、节点和超时的预检只发起一次，紧急路径有独立预算。
+    pub(crate) async fn check_path(
         &self,
-        ranked: &[(String, u16, u16)],
-        current: &str,
-        require_gain: bool,
-        cfg: &SelectorConfig,
-    ) -> PreflightOutcome {
-        let candidates: Vec<String> = ranked
-            .iter()
-            .map(|(tag, _, _)| tag.clone())
-            .filter(|tag| tag != current)
-            .take(PREFLIGHT_CANDIDATES)
-            .collect();
-        if candidates.is_empty() {
-            return PreflightOutcome::AllUnreachable { tried: 0 };
-        }
-
-        let mut set = tokio::task::JoinSet::new();
-        for (idx, tag) in candidates.iter().cloned().enumerate() {
-            let client = self.client.clone();
-            let url = cfg.probe_url.clone();
-            let timeout_ms = cfg.preflight_timeout_ms;
-            set.spawn(async move {
-                // 外层预算略大于内核 URL 测试预算：让真死节点的 503 先回来，
-                // 而不是把「内核卡住」误判成「节点失败」
-                let res = tokio::time::timeout(
-                    std::time::Duration::from_millis(timeout_ms + 500),
-                    client.get_node_delay_typed(&tag, &url, timeout_ms),
-                )
-                .await;
-                (idx, tag, res)
-            });
-        }
-
-        let mut results: Vec<(usize, String, Result<u16, DelayTestError>)> = Vec::new();
-        while let Some(joined) = set.join_next().await {
-            match joined {
-                Ok((idx, tag, Ok(Ok(rtt)))) => results.push((idx, tag, Ok(rtt))),
-                Ok((idx, tag, Ok(Err(e)))) => results.push((idx, tag, Err(e))),
-                Ok((idx, tag, Err(_elapsed))) => {
-                    results.push((idx, tag, Err(DelayTestError::Transport("预检超时".into()))))
-                }
-                Err(join_err) => log::warn!("[selector] 预检任务异常: {}", join_err),
-            }
-        }
-        results.sort_by_key(|(idx, _, _)| *idx);
-        let tried = results.len();
-        let mut node_answered = 0usize;
-        let mut skipped_gain = 0usize;
-        let mut unreachable = 0usize;
-
-        for (_, tag, res) in results {
-            match res {
-                Ok(rtt) => {
-                    node_answered += 1;
-                    let observed_at = now_ms();
-                    {
-                        let mut t = self.table.write().await;
-                        if let Some(n) = t.get_mut(&tag) {
-                            n.record_hot_rtt(rtt, observed_at);
+        client: &ClashApiClient,
+        tag: &str,
+        url: &str,
+        timeout_ms: u64,
+        urgent: bool,
+    ) -> Result<u16, DelayTestError> {
+        use std::time::Duration;
+        let generation = self.table.read().await.generation;
+        let key = (
+            tag.to_owned(),
+            url.to_owned(),
+            timeout_ms,
+            generation,
+            client.ticket(),
+            self.plane.as_ref().map_or(0, |p| p.epoch()),
+        );
+        let cell = {
+            let mut map = self.checks.lock().await;
+            map.retain(|_, c| Arc::strong_count(c) > 1);
+            map.entry(key.clone()).or_default().clone()
+        };
+        let result = cell
+            .get_or_init(|| async {
+                let budget = if urgent {
+                    &self.urgent_budget
+                } else {
+                    &self.normal_budget
+                };
+                let _permit = budget.acquire().await.unwrap();
+                let timeout = Duration::from_millis(timeout_ms);
+                let check = async {
+                    let delay = client.get_node_delay_typed(tag, url, timeout_ms);
+                    let Some(plane) = &self.plane else {
+                        return delay.await;
+                    };
+                    let (main, strict) = tokio::join!(delay, plane.verify(tag, url, timeout));
+                    if let Some(ok) = strict {
+                        let mut table = self.table.write().await;
+                        if client.ticket() != key.4 || generation != table.generation {
+                            return Err(DelayTestError::Transport("网络或配置已变化".into()));
                         }
-                    }
-                    if require_gain {
-                        let (cur_score, cand_score) = {
-                            let t = self.table.read().await;
-                            (
-                                t.effective_score_for_current(current, observed_at, cfg.fresh_ms)
-                                    .map(|(_, s)| s),
-                                t.effective_score_for(&tag, observed_at, cfg.fresh_ms)
-                                    .map(|(_, s)| s),
-                            )
-                        };
-                        if let (Some(cur), Some(cand)) = (cur_score, cand_score) {
-                            let req_gain = required_gain_ms(cur, cfg.min_gain_ms);
-                            if (cand as u32) + (req_gain as u32) > cur as u32 {
-                                skipped_gain += 1;
-                                log::info!(
-                                    "[selector] 预检：{} 真实路径 {}ms（等效 {}ms），相对当前 {} 的 {}ms 获益不足（需 ≥{}ms），跳过",
-                                    tag,
-                                    rtt,
-                                    cand,
-                                    current,
-                                    cur,
-                                    req_gain
-                                );
-                                continue;
+                        if let Some(n) = table.get_mut(tag) {
+                            if ok {
+                                n.evidence.application_ok = Some(now_ms())
+                            } else {
+                                n.evidence.application_failed = Some(now_ms())
                             }
                         }
                     }
-                    return PreflightOutcome::Pass { tag, rtt };
-                }
-                Err(DelayTestError::NodeFailure { status, .. }) => {
-                    node_answered += 1;
-                    unreachable += 1;
-                    let class = match status {
-                        Some(504) => super::table::FailureClass::Timeout,
-                        Some(503) => super::table::FailureClass::Unreachable,
-                        _ => super::table::FailureClass::Unknown,
-                    };
-                    let mut t = self.table.write().await;
-                    if let Some(n) = t.get_mut(&tag) {
-                        n.record_failure(class, now_ms());
+                    match (main, strict) {
+                        (Ok(ms), Some(true)) => Ok(ms),
+                        (Err(e), _) => Err(e),
+                        _ => Err(DelayTestError::Transport("独立目标未通过，暂缓切换".into())),
                     }
-                }
-                Err(DelayTestError::Transport(_)) => {
-                    unreachable += 1;
-                }
+                };
+                tokio::time::timeout(timeout + Duration::from_millis(PREFLIGHT_SLACK_MS), check)
+                    .await
+                    .unwrap_or_else(|_| Err(DelayTestError::Transport("预检超时".into())))
+            })
+            .await
+            .clone();
+        let mut map = self.checks.lock().await;
+        if map.get(&key).is_some_and(|v| Arc::ptr_eq(v, &cell)) {
+            map.remove(&key);
+        }
+        result
+    }
+
+    pub(crate) async fn emergency_target(
+        &self,
+        client: &ClashApiClient,
+        group: &str,
+        current: &str,
+        members: &[String],
+        fallback: Option<String>,
+    ) -> Option<String> {
+        let cfg = self.config().await;
+        let mut ranked = self
+            .table
+            .read()
+            .await
+            .scores(cfg.profile(group))
+            .ranked_scored(members, now_ms(), cfg.fresh_ms);
+        ranked.retain(|(tag, _, _)| tag != current);
+        if ranked.is_empty() {
+            if let Some(tag) = fallback {
+                ranked.push((tag, 0, 0));
             }
         }
+        match self
+            .preflight_candidates(client, &ranked, current, false, true, &cfg, group)
+            .await
+        {
+            PreflightOutcome::Pass { tag, .. } => Some(tag),
+            _ => None,
+        }
+    }
 
-        if tried > 0 && node_answered == 0 {
-            PreflightOutcome::KernelUnavailable
-        } else if skipped_gain > 0 {
-            PreflightOutcome::InsufficientGain {
-                tried,
-                skipped: skipped_gain,
-                unreachable,
-            }
+    async fn preflight_candidates(
+        &self,
+        client: &ClashApiClient,
+        ranked: &[(String, u16, u16)],
+        current: &str,
+        require_gain: bool,
+        emergency: bool,
+        cfg: &SelectorConfig,
+        group: &str,
+    ) -> PreflightOutcome {
+        let ticket = client.ticket();
+        let limit = if emergency {
+            EMERGENCY_CANDIDATES
         } else {
-            PreflightOutcome::AllUnreachable { tried }
+            PREFLIGHT_CANDIDATES
+        };
+        let (generation, candidates) = {
+            let t = self.table.read().await;
+            (
+                t.generation,
+                t.candidates(ranked, current, emergency, now_ms(), limit),
+            )
+        };
+        let started = now_ms();
+        // 紧急预检共用一个截止时间，含等待并发许可的时间。补选不能再等一个完整超时。
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_millis(cfg.preflight_timeout_ms + PREFLIGHT_SLACK_MS);
+        let check = |(idx, tag): (usize, String)| async move {
+            if emergency && idx == 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+            let probe = self.check_path(
+                client,
+                &tag,
+                cfg.target(group),
+                cfg.preflight_timeout_ms,
+                emergency,
+            );
+            let res = if emergency {
+                tokio::time::timeout_at(deadline, probe)
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(DelayTestError::Transport("本轮紧急预检预算已用完".into()))
+                    })
+            } else {
+                probe.await
+            };
+            (idx, tag, res)
+        };
+        let mut remaining = candidates.into_iter().enumerate();
+        let mut tasks = FuturesUnordered::new();
+        for item in remaining.by_ref().take(PREFLIGHT_CANDIDATES) {
+            tasks.push(check(item));
+        }
+        let mut attempted = 0;
+        let mut answered = 0;
+        let mut valid = Vec::new();
+        while let Some((idx, tag, res)) = tasks.next().await {
+            attempted += 1;
+            let mut t = self.table.write().await;
+            if generation != t.generation || ticket != client.ticket() {
+                return PreflightOutcome::KernelUnavailable;
+            }
+            let Some(n) = t.get_mut(&tag) else { continue };
+            if n.hot_rtt_at.is_some_and(|ts| ts > started)
+                || n.last_failed_at.is_some_and(|ts| ts > started)
+            {
+                continue;
+            }
+            match res {
+                Ok(rtt) => {
+                    answered += 1;
+                    n.record_hot_rtt(rtt, now_ms());
+                    if emergency {
+                        return PreflightOutcome::Pass { tag, rtt };
+                    }
+                    valid.push((idx, tag, rtt));
+                }
+                Err(DelayTestError::NodeFailure { status, .. }) => {
+                    answered += 1;
+                    if cfg.target(group) == cfg.probe_url
+                        && n.last_ok_at.is_none_or(|ts| ts <= started)
+                    {
+                        n.record_failure(
+                            if status == Some(504) {
+                                super::table::FailureClass::Timeout
+                            } else {
+                                super::table::FailureClass::Unreachable
+                            },
+                            now_ms(),
+                        );
+                    }
+                    // 仅内核明确返回的节点失败触发补选。控制接口错误和超时不扩大探测。
+                    if emergency
+                        && answered >= 2
+                        && !self.is_guard_suspended()
+                        && tokio::time::Instant::now() < deadline
+                    {
+                        if let Some(item) = remaining.next() {
+                            tasks.push(check(item));
+                        }
+                    }
+                }
+                Err(DelayTestError::Transport(_)) => {}
+            }
+        }
+        if attempted > 0 && answered == 0 {
+            return PreflightOutcome::KernelUnavailable;
+        }
+        // 被取消、控制接口无回应、已有更新结果的请求不应计作不可达。
+        let tried = answered;
+        if valid.is_empty() {
+            return PreflightOutcome::AllUnreachable { tried };
+        }
+        let t = self.table.read().await;
+        let now = now_ms();
+        let t = t.scores(cfg.profile(group));
+        let cur = t
+            .effective_score_for_current(current, now, cfg.fresh_ms)
+            .map(|(_, s)| s);
+        let cost = |tag: &str| {
+            t.effective_score_for(tag, now, cfg.fresh_ms)
+                .map(|(_, s)| s)
+                .unwrap_or(u16::MAX)
+        };
+        valid.sort_by_key(|(i, tag, _)| (cost(tag), *i));
+        let skipped = valid.len();
+        for (_, tag, rtt) in valid {
+            if require_gain
+                && cur.is_some_and(|c| {
+                    u32::from(cost(&tag)) + u32::from(required_gain_ms(c, cfg.gain(group)))
+                        > u32::from(c)
+                })
+            {
+                continue;
+            }
+            return PreflightOutcome::Pass { tag, rtt };
+        }
+        PreflightOutcome::InsufficientGain {
+            tried,
+            skipped,
+            unreachable: tried - skipped,
         }
     }
 }
@@ -2233,6 +2946,10 @@ mod tests {
                             .map(|c| c.into_owned())
                             .unwrap_or_else(|_| raw.to_string());
                         let delay = delays.lock().unwrap().get(&tag).copied().unwrap_or(200);
+                        if delay >= 1000 {
+                            tokio::time::sleep(std::time::Duration::from_millis(delay as u64))
+                                .await;
+                        }
                         // 0 表示该节点在主实例上不可用（预检应把它判失败）
                         if delay == 0 {
                             let body = serde_json::json!({ "message": "timeout" }).to_string();
@@ -2262,6 +2979,7 @@ mod tests {
                         let body = serde_json::json!({
                             "connections": [
                                 { "id": "conn-on-a", "chains": ["proxy", "auto", "NodeA"], "rule": "Match" },
+                                { "id": "shared-b", "chains": ["other", "NodeB"], "rule":"Match" },
                                 { "id": "conn-on-b", "chains": ["proxy", "auto", "NodeB"], "rule": "Match" },
                                 { "id": "conn-direct", "chains": ["direct"], "rule": "Match" }
                             ]
@@ -2285,6 +3003,101 @@ mod tests {
             }
         });
         (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn emergency_refills_failed_slots_only_inside_the_group_and_budget() {
+        let current = Arc::new(std::sync::Mutex::new("A".to_string()));
+        let delays = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (addr, server) =
+            spawn_mock_clash_server(current, Default::default(), delays.clone()).await;
+        let client = Arc::new(ClashApiClient::new(Some(format!("http://{addr}"))));
+        let members: Vec<_> = "ABCDEFGHX".chars().map(|c| c.to_string()).collect();
+        // X 只属于其他分组，H 排在本组补选上限之外。
+        let ranked: Vec<_> = members[1..8]
+            .iter()
+            .enumerate()
+            .map(|(i, tag)| (tag.clone(), 10, 10 + i as u16))
+            .collect();
+        for (emergency, fourth_works, expected_count) in
+            [(false, true, 3), (true, true, 4), (true, false, 6)]
+        {
+            let mut table = ProbeTable::new();
+            table.reset_to(&members, now_ms());
+            let sel = AutoSelector::new(cfg(), Arc::new(RwLock::new(table)))
+                .with_client(client.clone());
+            {
+                let mut map = delays.lock().unwrap();
+                for name in &members[1..7] {
+                    map.insert(name.clone(), 0);
+                }
+                if fourth_works {
+                    map.insert("E".into(), 62);
+                }
+            }
+            let result = sel
+                .preflight_candidates(&client, &ranked, "A", false, emergency, &cfg(), "custom-ai")
+                .await;
+            if emergency && fourth_works {
+                assert!(matches!(result, PreflightOutcome::Pass { tag, rtt: 62 } if tag == "E"));
+            } else {
+                assert!(matches!(result, PreflightOutcome::AllUnreachable { tried } if tried == expected_count));
+            }
+            let t = sel.table.read().await;
+            for tag in ["X", "H"] {
+                assert!(t.get(tag).unwrap().hot_rtt_at.is_none());
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn emergency_does_not_wait_for_the_tail_and_stale_commit_loses_to_manual() {
+        let current = Arc::new(std::sync::Mutex::new("NodeA".to_string()));
+        let delays = Arc::new(std::sync::Mutex::new(HashMap::from([
+            ("NodeB".to_string(), 1800),
+            ("NodeC".to_string(), 50),
+        ])));
+        let (addr, server) =
+            spawn_mock_clash_server(current.clone(), Default::default(), delays).await;
+        let client = Arc::new(ClashApiClient::new(Some(format!("http://{addr}"))));
+        let mut table = ProbeTable::new();
+        table.reset_to(&["NodeA".into(), "NodeB".into(), "NodeC".into()], now_ms());
+        let sel =
+            AutoSelector::new(cfg(), Arc::new(RwLock::new(table))).with_client(client.clone());
+        let ticket = client.ticket();
+        let ranked = vec![("NodeB".into(), 20, 20), ("NodeC".into(), 50, 50)];
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_millis(800),
+            sel.preflight_candidates(&client, &ranked, "NodeA", false, true, &cfg(), "auto"),
+        )
+        .await
+        .expect("慢尾不应阻塞紧急切换");
+        assert!(matches!(reply,PreflightOutcome::Pass{tag,..} if tag=="NodeC"));
+        assert!(!sel
+            .table
+            .read()
+            .await
+            .get("NodeB")
+            .unwrap()
+            .last_probe_failed());
+        let rotation = client.rotation_client();
+        client.manual_select("auto", "NodeB", false).await.unwrap();
+        assert!(rotation.select_node("auto", "NodeA").await.is_err());
+        client.manual_select("auto", "NodeA", false).await.unwrap();
+        assert!(client
+            .commit(
+                ticket,
+                "auto",
+                Some("NodeA"),
+                None,
+                "NodeC",
+                Cleanup::Failed
+            )
+            .await
+            .is_err());
+        assert_eq!(&*current.lock().unwrap(), "NodeA");
+        server.abort();
     }
 
     #[tokio::test]
@@ -2340,6 +3153,13 @@ mod tests {
             "预期故障转移 NodeB -> NodeA，实际 {:?}",
             d2
         );
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while deleted_conns.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(
             *deleted_conns.lock().unwrap(),
             vec!["conn-on-b".to_string()],

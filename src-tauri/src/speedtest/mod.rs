@@ -12,6 +12,8 @@ pub struct ThroughputResult {
     pub download_bps: u64,
     pub upload_bps: u64,
     pub tested_at: i64,
+    #[serde(skip)]
+    pub(crate) network: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,7 +43,7 @@ pub(crate) fn record_valid_result(
     tag: &str,
     res: &ThroughputResult,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    if !is_valid_throughput(res) {
+    if !is_valid_throughput(res) || res.network != crate::probe::scheduler::network_epoch() {
         return None;
     }
     let (dl, ul) = (res.download_bps, res.upload_bps);
@@ -49,7 +51,7 @@ pub(crate) fn record_valid_result(
     let write = tokio::task::spawn_blocking(move || {
         crate::core::stats_db::add_speedtest_record(&db_tag, dl, ul, None);
     });
-    crate::probe::on_throughput_measured(app, tag.to_string(), dl, res.tested_at);
+    crate::probe::on_throughput_measured(app, tag.to_string(), dl, res.tested_at, res.network);
     Some(write)
 }
 
@@ -86,6 +88,7 @@ mod tests {
             download_bps: dl,
             upload_bps: ul,
             tested_at: 0,
+            network:0,
         }
     }
 

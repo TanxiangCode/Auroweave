@@ -386,6 +386,7 @@ async fn run_selector_loop(
     let _rotation = rotation_lock().lock().await;
     // 轮换改用户真实出口 → 连守卫一起挡（句柄 drop 即解除）
     let _full_suspend = crate::probe::full_suspend(app).await;
+    let clash_client = &clash_client.rotation_client();
     let original_now: Option<String> = clash_client
         .get_proxies()
         .await
@@ -418,6 +419,9 @@ async fn run_selector_loop(
             },
         );
 
+        if clash_client.interrupted() {
+            return true;
+        }
         let result = match clash_client.select_node(group_tag, &node_tag).await {
             Ok(()) => match check_current_exit(mixed_port, services, with_ip, params).await {
                 Ok(mut r) => {
@@ -444,18 +448,16 @@ async fn run_selector_loop(
                 result: Some(result.clone()),
             },
         );
+        if clash_client.interrupted() {
+            return true;
+        }
         persist_batch.push(result);
         *done_index += 1;
     }
 
     if let Some(orig) = &original_now {
-        crate::core::egress_rotation::restore_egress(
-            clash_client,
-            group_tag,
-            orig,
-            "批量解锁降级",
-        )
-        .await;
+        crate::core::egress_rotation::restore_egress(clash_client, group_tag, orig, "批量解锁降级")
+            .await;
     }
     false
 }
@@ -629,7 +631,7 @@ async fn check_single_via_selector(
     // 同 run_selector_loop：轮换期间连守卫一起挡。此处此前完全没有挂起——
     // 守卫会在被测节点上触发伪故障转移、选点器也会把被测节点切走。
     let _full_suspend = crate::probe::full_suspend(app_handle).await;
-    let clash_client = ClashApiClient::default();
+    let clash_client = ClashApiClient::default().rotation_client();
     let mixed_port = crate::speedtest::get_mixed_port(app_handle);
 
     let mut restored: Option<(String, String)> = None;
@@ -673,6 +675,9 @@ async fn check_single_via_selector(
             return Err(e);
         }
     };
+    if clash_client.interrupted() {
+        return Ok(ApiResponse::err("出口选择已变化，检测结果已丢弃", 409));
+    }
     result.node_tag = node_tag.to_string();
 
     // 等待落库完成

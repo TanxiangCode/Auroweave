@@ -44,8 +44,22 @@
 
       <div class="setting-item">
         <div class="item-label">
-          <span>切换节点时断开存量连接</span>
-          <span class="sub-label">切换代理节点时主动中断现有连接，防止浏览器复用旧长连接造成加载卡顿（推荐开启）</span>
+          <span>自动优选策略</span>
+          <span class="sub-label">自适应以稳定延迟、测速和可靠性为基础。近期样本增多后，优先避开首试失败或反复变慢的节点。观察模式仅记录推荐结果。</span>
+        </div>
+        <select v-model="settingsStore.settings.routing_profile" class="select-input" @change="save">
+          <option value="adaptive">自适应（默认）</option>
+          <option value="shadow">观察模式</option>
+          <option value="legacy">原有排序</option>
+          <option value="interactive">网页与交互</option>
+          <option value="download">下载与更新</option>
+          <option value="realtime">实时会话</option>
+        </select>
+      </div>
+      <div class="setting-item">
+        <div class="item-label">
+          <span>切换时清理旧连接</span>
+          <span class="sub-label">开启后手选会断开本组旧连接，自动优选只清理空闲连接。关闭后保留长连接，故障转移仍会清理本组失效连接。</span>
         </div>
         <input
           type="checkbox"
@@ -164,11 +178,17 @@ onMounted(loadRuleSetStatus);
 
 async function save() {
   // 局部 patch：仅提交本面板涉及的端口字段，避免全量 settings 覆盖其他未保存修改
-  await settingsStore.updateSettings({
+  const result = await settingsStore.updateSettings({
+    routing_profile: settingsStore.settings.routing_profile,
+    close_connections_on_switch: settingsStore.settings.close_connections_on_switch,
     mixed_port: settingsStore.settings.mixed_port,
     clash_api_port: settingsStore.settings.clash_api_port,
   });
-  toast.success("端口与代理模式设置已保存");
+  if (result.success) toast.success("代理设置已保存");
+  else {
+    toast.error(result.error || "保存代理设置失败");
+    await settingsStore.fetchSettings();
+  }
 }
 
 async function saveMode() {

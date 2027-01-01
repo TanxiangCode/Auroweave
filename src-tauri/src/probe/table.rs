@@ -459,6 +459,8 @@ pub struct NodeProbe {
     /// 主实例真实路径 RTT 最近一次更新时间（毫秒）
     #[serde(skip)]
     pub hot_rtt_at: Option<i64>,
+    #[serde(skip)]
+    pub evidence: super::quality::Evidence,
 }
 
 /// 测速权重有效期（7 天）：超过该时长后权重完全衰减回中性 1.0，避免陈旧测速长期绑架选点
@@ -590,6 +592,7 @@ impl NodeProbe {
             p_ok_at: None,
             protocol: None,
             hot_rtt_ms: None,
+            evidence: Default::default(),
             hot_rtt_at: None,
         }
     }
@@ -639,6 +642,8 @@ impl NodeProbe {
 
     /// 记录一次成功
     pub fn record_success(&mut self, rtt_ms: u16, now: i64) {
+        self.evidence.light_ok = Some(now);
+        self.evidence.suspect = 0;
         self.record_reliability(true, now);
         self.push_sample(rtt_ms);
         self.rtt_ms = Some(rtt_ms);
@@ -673,6 +678,7 @@ impl NodeProbe {
 
     /// 只记账主实例真实路径 RTT（切换前预检使用，不改变探测分层）
     pub fn record_hot_rtt(&mut self, rtt_ms: u16, now: i64) {
+        self.evidence.main_ok = Some(now);
         self.record_reliability(true, now);
         let prev_fresh = self
             .hot_rtt_at
@@ -743,6 +749,7 @@ impl NodeProbe {
     /// **Active 层例外**：当前正在使用的节点失败时**不退避**（见
     /// [`Self::pin_active`]）——退避会让故障转移延迟随失败次数指数增长。
     pub fn record_failure(&mut self, class: FailureClass, now: i64) {
+        self.evidence.light_ok = None;
         self.record_reliability(false, now);
         // 作废旧延迟：失败即视为「当前不可用」
         self.rtt_ms = None;
@@ -916,6 +923,7 @@ impl NodeProbe {
     /// 只作废延迟并保留 last_failed_at（故障转移判据语义不变：当前节点
     /// 手测失败仍可触发 emergency 切换）。
     pub fn record_manual_failure(&mut self, now: i64) {
+        self.evidence.light_ok = None;
         self.record_reliability(false, now);
         self.rtt_ms = None;
         self.last_ok_at = None;
@@ -930,6 +938,8 @@ impl NodeProbe {
 /// 节点延迟表
 #[derive(Debug, Default)]
 pub struct ProbeTable {
+    pub profile: super::quality::Profile,
+    pub generation: u64,
     nodes: HashMap<String, NodeProbe>,
     intervals: TierIntervals,
     /// 各协议近期翻车节点记录：protocol -> Vec<(node_tag, ts)>
@@ -940,9 +950,108 @@ pub struct ProbeTable {
     recent_switch_outs: HashMap<String, i64>,
 }
 
+pub struct Scores<'a> {
+    table: &'a ProbeTable,
+    profile: super::quality::Profile,
+}
+impl std::ops::Deref for Scores<'_> {
+    type Target = ProbeTable;
+    fn deref(&self) -> &Self::Target {
+        self.table
+    }
+}
+impl Scores<'_> {
+    pub fn effective_score_for(&self, tag: &str, now: i64, max_age_ms: i64) -> Option<(u16, u16)> {
+        let n = self.nodes.get(tag)?;
+        let (real_rtt, score) = n.effective_score_ms(now, max_age_ms)?;
+        let score = self.profile.cost(n, real_rtt, score, now);
+        let proto_penalty = self.protocol_penalty_ms(n.protocol.as_deref(), now);
+        let switch_penalty = self.switch_out_penalty_ms(tag, now);
+        Some((
+            real_rtt,
+            score
+                .saturating_add(proto_penalty)
+                .saturating_add(switch_penalty),
+        ))
+    }
+    pub fn effective_score_for_current(
+        &self,
+        tag: &str,
+        now: i64,
+        max_age_ms: i64,
+    ) -> Option<(u16, u16)> {
+        let n = self.nodes.get(tag)?;
+        let (real_rtt, score) = n.effective_score_ms(now, max_age_ms)?;
+        let score = self.profile.cost(n, real_rtt, score, now);
+        let proto_penalty = self.protocol_penalty_ms(n.protocol.as_deref(), now);
+        Some((real_rtt, score.saturating_add(proto_penalty)))
+    }
+    pub fn light_score_for(&self, tag: &str, now: i64, max_age_ms: i64) -> Option<(u16, u16)> {
+        let n = self.nodes.get(tag)?;
+        let (light_rtt, score) = n.light_score_ms(now, max_age_ms)?;
+        let score = self.profile.cost(n, light_rtt, score, now);
+        let proto_penalty = self.protocol_penalty_ms(n.protocol.as_deref(), now);
+        let switch_penalty = self.switch_out_penalty_ms(tag, now);
+        Some((light_rtt, score.saturating_add(proto_penalty).saturating_add(switch_penalty)))
+    }
+    pub fn light_score_for_current(
+        &self,
+        tag: &str,
+        now: i64,
+        max_age_ms: i64,
+    ) -> Option<(u16, u16)> {
+        let n = self.nodes.get(tag)?;
+        let (light_rtt, score) = n.light_score_ms(now, max_age_ms)?;
+        let score = self.profile.cost(n, light_rtt, score, now);
+        let proto_penalty = self.protocol_penalty_ms(n.protocol.as_deref(), now);
+        Some((light_rtt, score.saturating_add(proto_penalty)))
+    }
+    pub fn ranked_scored(
+        &self,
+        members: &[String],
+        now: i64,
+        max_age_ms: i64,
+    ) -> Vec<(String, u16, u16)> {
+        let mut ranked: Vec<(String, u16, u16)> = members
+            .iter()
+            .filter_map(|tag| {
+                self.effective_score_for(tag, now, max_age_ms)
+                    .map(|(real_rtt, score)| (tag.clone(), real_rtt, score))
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            a.2.cmp(&b.2)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        if self.profile == super::quality::Profile::Shadow && ranked.len() > 1 {
+            let shadow = ranked.iter().min_by_key(|(tag, rt, score)| {
+                super::quality::Profile::Interactive.cost(&self.nodes[tag], *rt, *score, now)
+            });
+            if let Some((tag, _, _)) = shadow {
+                let (count, brier) = self.nodes[tag].evidence.calibration();
+                log::debug!(
+                    "[quality] shadow_changed={} samples={} brier={:.4}",
+                    tag != &ranked[0].0,
+                    count,
+                    brier
+                );
+            }
+        }
+        ranked
+    }
+}
 impl ProbeTable {
+    pub fn scores(&self, profile: Option<super::quality::Profile>) -> Scores<'_> {
+        Scores {
+            table: self,
+            profile: profile.unwrap_or(self.profile),
+        }
+    }
     pub fn new() -> Self {
         Self {
+            profile: Default::default(),
+            generation: 0,
             nodes: HashMap::new(),
             intervals: TierIntervals::default(),
             protocol_failovers: HashMap::new(),
@@ -1026,17 +1135,14 @@ impl ProbeTable {
         if !(0..SWITCH_OUT_PENALTY_WINDOW_MS).contains(&age) {
             return 0;
         }
-        let remain = (SWITCH_OUT_PENALTY_WINDOW_MS - age) as f64 / SWITCH_OUT_PENALTY_WINDOW_MS as f64;
+        let remain =
+            (SWITCH_OUT_PENALTY_WINDOW_MS - age) as f64 / SWITCH_OUT_PENALTY_WINDOW_MS as f64;
         ((SWITCH_OUT_PENALTY_BASE_MS as f64) * remain).round() as u16
     }
 
     /// 计算节点综合评分（含测速权重、单节点近期翻车惩罚、协议级短期退避与切出软惩罚）
     pub fn effective_score_for(&self, tag: &str, now: i64, max_age_ms: i64) -> Option<(u16, u16)> {
-        let n = self.nodes.get(tag)?;
-        let (real_rtt, score) = n.effective_score_ms(now, max_age_ms)?;
-        let proto_penalty = self.protocol_penalty_ms(n.protocol.as_deref(), now);
-        let switch_penalty = self.switch_out_penalty_ms(tag, now);
-        Some((real_rtt, score.saturating_add(proto_penalty).saturating_add(switch_penalty)))
+        self.scores(None).effective_score_for(tag, now, max_age_ms)
     }
 
     /// 计算当前活跃节点的综合评分（不含切出软惩罚，避免节点经故障转移/手选回到 current 后自我虚高）
@@ -1046,19 +1152,13 @@ impl ProbeTable {
         now: i64,
         max_age_ms: i64,
     ) -> Option<(u16, u16)> {
-        let n = self.nodes.get(tag)?;
-        let (real_rtt, score) = n.effective_score_ms(now, max_age_ms)?;
-        let proto_penalty = self.protocol_penalty_ms(n.protocol.as_deref(), now);
-        Some((real_rtt, score.saturating_add(proto_penalty)))
+        self.scores(None)
+            .effective_score_for_current(tag, now, max_age_ms)
     }
 
     /// 计算节点纯轻平面口径综合评分（含测速权重、可靠性惩罚、协议退避与切出软惩罚，不含热路径 RTT）
     pub fn light_score_for(&self, tag: &str, now: i64, max_age_ms: i64) -> Option<(u16, u16)> {
-        let n = self.nodes.get(tag)?;
-        let (light_rtt, score) = n.light_score_ms(now, max_age_ms)?;
-        let proto_penalty = self.protocol_penalty_ms(n.protocol.as_deref(), now);
-        let switch_penalty = self.switch_out_penalty_ms(tag, now);
-        Some((light_rtt, score.saturating_add(proto_penalty).saturating_add(switch_penalty)))
+        self.scores(None).light_score_for(tag, now, max_age_ms)
     }
 
     /// 计算当前活跃节点的纯轻平面口径综合评分（不含切出软惩罚与热路径 RTT）
@@ -1068,10 +1168,8 @@ impl ProbeTable {
         now: i64,
         max_age_ms: i64,
     ) -> Option<(u16, u16)> {
-        let n = self.nodes.get(tag)?;
-        let (light_rtt, score) = n.light_score_ms(now, max_age_ms)?;
-        let proto_penalty = self.protocol_penalty_ms(n.protocol.as_deref(), now);
-        Some((light_rtt, score.saturating_add(proto_penalty)))
+        self.scores(None)
+            .light_score_for_current(tag, now, max_age_ms)
     }
 
     /// 单节点评分明细（解释层：区分轻平面口径与真实路径口径）
@@ -1099,6 +1197,100 @@ impl ProbeTable {
     ///
     /// 只影响**尚未进入退避**的节点；已退避的节点按自身节奏走完，
     /// 避免用户改设置后立刻打断既有退避（那会造成一轮探测突发）。
+    pub fn reset_network(&mut self, now: i64) {
+        let ranked: Vec<_> = self
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.tier != ProbeTier::Active)
+            .filter_map(|(tag, n)| n.rtt_ms.map(|r| (tag.clone(), r, r)))
+            .collect();
+        let reserves: std::collections::HashSet<_> = self
+            .nodes
+            .values()
+            .filter(|n| n.tier == ProbeTier::Active)
+            .flat_map(|n| self.candidates(&ranked, &n.tag, true, now, 1))
+            .collect();
+        self.generation = self.generation.wrapping_add(1);
+        self.protocol_failovers.clear();
+        self.protocol_backoff_at.clear();
+        self.recent_switch_outs.clear();
+        for n in self.nodes.values_mut() {
+            let mut next = NodeProbe::with_intervals(&n.tag, now, n.intervals);
+            next.protocol = n.protocol.take();
+            next.evidence.endpoint = std::mem::take(&mut n.evidence.endpoint);
+            next.evidence.source = n.evidence.source.take();
+            next.evidence.fingerprint = n.evidence.fingerprint;
+            if n.tier == ProbeTier::Active {
+                next.tier = ProbeTier::Active;
+                next.next_due_at = now;
+            } else if reserves.contains(&n.tag) {
+                next.tier = ProbeTier::Standby;
+                next.next_due_at = now.saturating_sub(1);
+            }
+            *n = next;
+        }
+    }
+
+    /// 最多选择三个相关性低的备用节点，正常时保留排名第一的节点。
+    /// 每个节点最多比较三组固定长度的历史记录。
+    pub fn candidates(
+        &self,
+        ranked: &[(String, u16, u16)],
+        current: &str,
+        emergency: bool,
+        now: i64,
+        limit: usize,
+    ) -> Vec<String> {
+        let mut chosen = Vec::<String>::new();
+        for _ in 0..limit {
+            let best = ranked
+                .iter()
+                .filter(|(tag, _, _)| tag != current && !chosen.contains(tag))
+                .min_by_key(|(tag, _, score)| {
+                    let Some(n) = self.get(tag) else {
+                        return u32::MAX;
+                    };
+                    let cost = chosen
+                        .iter()
+                        .map(String::as_str)
+                        .chain(emergency.then_some(current))
+                        .filter_map(|t| self.get(t))
+                        .map(|other| {
+                            n.evidence.shared_risk(&other.evidence, now)
+                                + 150
+                                    * u32::from(
+                                        n.protocol.is_some() && n.protocol == other.protocol,
+                                    )
+                        })
+                        .max()
+                        .unwrap_or_default();
+                    u32::from(*score) + cost
+                });
+            let Some((tag, _, _)) = best else {
+                break;
+            };
+            chosen.push(tag.clone());
+        }
+        chosen
+    }
+
+    pub fn reconcile_active(&mut self, active: &std::collections::HashSet<String>, now: i64) {
+        for (tag, n) in &mut self.nodes {
+            if active.contains(tag) {
+                if n.tier != ProbeTier::Active {
+                    n.next_due_at = now;
+                }
+                n.tier = ProbeTier::Active;
+            } else if n.tier == ProbeTier::Active {
+                n.tier = if n.last_probe_failed() {
+                    ProbeTier::Cooling
+                } else {
+                    ProbeTier::Standby
+                };
+            }
+        }
+    }
+
     pub fn set_intervals(&mut self, intervals: TierIntervals) {
         self.intervals = intervals;
         for n in self.nodes.values_mut() {
@@ -1162,7 +1354,10 @@ impl ProbeTable {
             .filter(|n| n.is_due(now))
             .map(|n| n.tag.clone())
             .collect();
-        due.sort();
+        due.sort_by_key(|tag| {
+            let n = &self.nodes[tag];
+            (n.tier != ProbeTier::Active, n.next_due_at, tag.clone())
+        });
         due.truncate(max_count);
         // 派发后推后，避免本轮内被重复选中。
         // 用完整基准间隔（而非 /4）：/4 会让刚失败的节点 7 秒后又被重探，
@@ -1220,14 +1415,11 @@ impl ProbeTable {
         }
     }
 
-    /// 标记当前使用节点为 Active，同时将轻平面调度顺延一个 Active 周期。
-    /// 供健康守卫故障转移后调用：守卫自身已在主实例每秒实测该节点，
-    /// 若切换瞬间把 `next_due_at` 设为 `now`，轻平面会在下一 tick 立即并发复用探测，
-    /// 容易与守卫判死结果竞争写回导致“刚淘汰节点死灰复燃”。
+    /// 保留其他分组的活跃节点，切后两秒独立复验。
     pub fn pin_active_deferred(&mut self, tag: &str, now: i64) {
-        self.pin_active(tag, now);
         if let Some(n) = self.nodes.get_mut(tag) {
-            n.next_due_at = now + n.base_interval_ms();
+            n.tier = ProbeTier::Active;
+            n.next_due_at = now + 2_000;
         }
     }
 
@@ -1238,7 +1430,6 @@ impl ProbeTable {
     /// (2) 探测面按 Active 层 60s 间隔正常轮转；(3) 失败时 Active 层不退避。
     /// 因此稳态无需也不应把 next_due_at 归零——那会把探测配额放大 60 倍。
     pub fn touch_active(&mut self, tag: &str) {
-        self.demote_other_actives(tag, None);
         if let Some(n) = self.nodes.get_mut(tag) {
             n.tier = ProbeTier::Active;
         }
@@ -1303,19 +1494,7 @@ impl ProbeTable {
         now: i64,
         max_age_ms: i64,
     ) -> Vec<(String, u16, u16)> {
-        let mut ranked: Vec<(String, u16, u16)> = members
-            .iter()
-            .filter_map(|tag| {
-                self.effective_score_for(tag, now, max_age_ms)
-                    .map(|(real_rtt, score)| (tag.clone(), real_rtt, score))
-            })
-            .collect();
-        ranked.sort_by(|a, b| {
-            a.2.cmp(&b.2)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        ranked
+        self.scores(None).ranked_scored(members, now, max_age_ms)
     }
 
     /// 选出最优节点（含等效评分）：返回 `(tag, real_rtt_ms, weighted_score_ms)`
@@ -1551,6 +1730,60 @@ mod tests {
 
     fn tags(n: usize) -> Vec<String> {
         (0..n).map(|i| format!("node-{i:03}")).collect()
+    }
+
+    #[test]
+    fn network_reset_expires_evidence_and_prioritizes_diverse_reserve() {
+        let mut t = ProbeTable::new();
+        let names = tags(4);
+        t.reset_to(&names, NOW);
+        for (i, name) in names.iter().enumerate() {
+            let n = t.get_mut(name).unwrap();
+            n.record_success(40 + i as u16, NOW);
+            n.evidence.endpoint = if i < 2 {
+                "shared".into()
+            } else {
+                "other".into()
+            };
+            n.evidence.observe(true, NOW);
+            n.download_bps = Some(1_000_000);
+        }
+        let active = [names[0].clone(), names[3].clone()].into_iter().collect();
+        t.reconcile_active(&active, NOW);
+        assert_eq!(t.iter().filter(|n| n.tier == ProbeTier::Active).count(), 2);
+        let ranked = t.ranked_scored(&names, NOW, 10000);
+        assert_eq!(
+            t.candidates(&ranked, &names[0], true, NOW, 1),
+            vec![names[2].clone()]
+        );
+        t.reset_network(NOW + 1);
+        assert_eq!(t.generation, 1);
+        assert!(t.iter().all(|n| n.download_bps.is_none()
+            && n.rtt_ms.is_none()
+            && n.evidence.light_ok.is_none()));
+        let due = t.take_due(NOW + 1, 3);
+        assert!(due[..2].iter().all(|n| active.contains(n)));
+        assert!(due[2] == names[2] || due[2] == names[1]);
+    }
+
+    #[test]
+    fn group_scores_are_independent_and_shadow_keeps_legacy_order() {
+        use super::super::quality::Profile;
+        let mut t = ProbeTable::new();
+        let names = tags(2);
+        t.reset_to(&names, NOW);
+        t.get_mut(&names[0]).unwrap().record_success(50, NOW);
+        t.get_mut(&names[1]).unwrap().record_success(200, NOW);
+        t.update_speed(&names[0], 250_000, NOW);
+        t.update_speed(&names[1], 20_000_000, NOW);
+        let best = |profile| {
+            t.scores(Some(profile)).ranked_scored(&names, NOW, 10_000)[0]
+                .0
+                .clone()
+        };
+        assert_eq!(best(Profile::Interactive), names[0]);
+        assert_eq!(best(Profile::Download), names[1]);
+        assert_eq!(best(Profile::Legacy), best(Profile::Shadow));
     }
 
     // ---- 紧急候选（2026-10-16：困守死节点 = 100% 断网）----
@@ -2330,7 +2563,7 @@ mod empirical_timeout_tests {
         t.get_mut("A").unwrap().record_failure(FailureClass::Timeout, 2_000);
 
         // 故障转移切换到 B 时使用 pin_active_deferred：
-        // A 应立即降入 Cooling 并进入退避；B 成为 Active 且轻平面下次探测顺延一个 Active 周期
+        // A 应立即降入 Cooling 并进入退避；B 成为 Active 且两秒后独立复验
         t.demote_failed_active("A", FailureClass::Timeout, 2_100);
         t.pin_active_deferred("B", 2_100);
 
@@ -2340,7 +2573,7 @@ mod empirical_timeout_tests {
         assert!(a.next_due_at > 2_100);
         assert_eq!(b.tier, ProbeTier::Active);
         assert_eq!(b.fail_streak, 0);
-        assert_eq!(b.next_due_at, 2_100 + b.base_interval_ms());
+        assert_eq!(b.next_due_at, 2_100 + 2_000);
     }
 
     #[test]

@@ -293,7 +293,7 @@ pub fn plan_batches(len: usize, batch_size: usize) -> Vec<Vec<usize>> {
 /// 凤凰城/米兰/新加坡），local（系统 DNS）与 bootstrap（阿里 DoH）答案顺序
 /// 不同——同一节点，Milan 入口实测 2.1Mbps（App 测速 261.4KB/s），
 /// Singapore 入口实测 37Mbps（fast.com），测速数字与真实体验脱节的直接根因。
-/// 现在：出站保留 raw_json 自带的 domain_resolver，缺失时补 `bootstrap`
+/// 出站统一使用项目节点解析器，默认绑定 `bootstrap`
 /// （与 ConfigBuilder 阶段1 给主实例每个节点出站的处理一致）；dns 段提供
 /// bootstrap/bootstrap-backup/local 三服务器 + 节点域名主备对冲链
 /// （双 DoH 负答回退 local 的运营商递归逃生门，与主实例 build_dns_rules
@@ -323,9 +323,9 @@ pub fn build_test_config(
         }));
         let mut raw = node.raw_json.clone();
         raw["tag"] = json!(format!("t-node-{i}"));
-        // 与主实例对齐：调用共享 apply_node_dial_defaults（保留 raw_json 自带非 bootstrap 解析器，
+        // 与主实例对齐：调用共享 apply_node_dial_defaults（覆盖订阅自带解析器，
         // 缺失或旧 bootstrap 升级为 20s 短 TTL + 禁用乐观缓存 + 3s timeout，同时补齐 4s connect_timeout）。
-        crate::core::config_builder::apply_node_dial_defaults(&mut raw, Some(&node.r#type), true);
+        crate::core::config_builder::apply_node_dial_defaults(&mut raw, Some(&node.r#type), false);
         // 防御性校验与规范化：确保测试内核 outbound server_ports 严格符合 sing-box 规范
         crate::core::parser::sanitize_outbound_server_ports(&mut raw, node.server_port);
         outbounds.push(raw);
@@ -585,20 +585,26 @@ impl TestCoreManager {
         // IP（2026-10-20 实录：local vs bootstrap 分列米兰/新加坡两个
         // Oracle 入口，同节点测速差 18 倍）。
         let settings = crate::commands::settings::settings_get_cached();
-        let config = build_test_config(
+        let mut config = build_test_config(
             nodes,
             effective_base,
             &settings.dns_bootstrap_doh,
             &settings.dns_bootstrap_backup_doh,
         )?;
+        crate::core::node_dns::configure(&mut config, &settings, effective_base)?;
         let path = test_config_path_for(effective_base);
-        crate::fs_utils::atomic_write(&path, &serde_json::to_vec_pretty(&config).unwrap_or_default())
-            .map_err(|e| AppError::Io(format!("写入测试配置失败: {}", e)))?;
+        crate::fs_utils::atomic_write(
+            &path,
+            &serde_json::to_vec_pretty(&config).unwrap_or_default(),
+        )
+        .map_err(|e| AppError::Io(format!("写入测试配置失败: {}", e)))?;
 
         // 拉起进程（stderr null：level=warn 无诊断需求，stdout null）
         let binary = crate::core::sidecar::SidecarManager::resolve_binary_path()?;
-        info!("[test-core] 启动测试内核: {:?} run -c {:?}（{} 节点，端口 {}..）",
-            binary, path, count, effective_base);
+        info!(
+            "[test-core] 启动测试内核: {:?} run -c {:?}（{} 节点，端口 {}..）",
+            binary, path, count, effective_base
+        );
 
         let mut child_cmd = tokio::process::Command::new(&binary);
         child_cmd
@@ -682,12 +688,20 @@ impl TestCoreManager {
             }
             *inner = TestCoreInner {
                 child: Some(child),
-                status: TestCoreStatus::Running { port_base: effective_base, node_count: count },
-                fingerprint: node_fingerprint(nodes),
+                status: TestCoreStatus::Running {
+                    port_base: effective_base,
+                    node_count: count,
+                },
+                fingerprint: crate::core::node_dns::fingerprint(nodes, &settings),
             };
         }
 
-        info!("[test-core] 测试内核就绪: {} 节点 @ 端口 {}..{}", count, effective_base, effective_base + count as u16 - 1);
+        info!(
+            "[test-core] 测试内核就绪: {} 节点 @ 端口 {}..{}",
+            count,
+            effective_base,
+            effective_base + count as u16 - 1
+        );
         Ok(effective_base)
     }
 
@@ -707,10 +721,17 @@ impl TestCoreManager {
         nodes: &[crate::core::parser::ParsedOutbound],
         port_base: u16,
     ) -> Result<u16, AppError> {
-        let fp = node_fingerprint(nodes);
+        let fp = crate::core::node_dns::fingerprint(
+            nodes,
+            &crate::commands::settings::settings_get_cached(),
+        );
         {
             let mut inner = self.inner.lock().await;
-            if let TestCoreStatus::Running { port_base: base, node_count } = inner.status {
+            if let TestCoreStatus::Running {
+                port_base: base,
+                node_count,
+            } = inner.status
+            {
                 // 存活校验：status 记 Running 但进程可能已被外部清理或崩溃。
                 // try_wait 探真实状态，已退出或异常则落入下方重建路径自愈。
                 let alive = match inner.child.as_mut() {
@@ -1072,7 +1093,7 @@ mod tests {
         ];
         let cfg = build_test_config(&nodes, 40040, "", "").unwrap();
 
-        // 出站解析器 = canonical bootstrap（raw_json 未带时补齐；带则保留，见另一测试）
+        // 出站解析器 = canonical bootstrap（统一覆盖订阅自带解析器）
         let expected_resolver = crate::core::config_builder::canonical_node_domain_resolver();
         let outbounds = cfg["outbounds"].as_array().unwrap();
         assert_eq!(outbounds[0]["domain_resolver"], expected_resolver);
@@ -1080,14 +1101,15 @@ mod tests {
         // direct 兜底仍走系统 local（与主实例 direct 出站同语义）
         assert_eq!(outbounds[2]["domain_resolver"], json!("local"));
 
-        // dns 服务器身份与主实例一致（默认 223.5.5.5 https / udp://114.114.114.114 厂商+通道双异构）
+        // dns 服务器身份与主实例一致，默认两家 HTTPS 上游
         let servers = cfg["dns"]["servers"].as_array().unwrap();
         assert_eq!(servers[0]["tag"], json!("bootstrap"));
         assert_eq!(servers[0]["server"], json!("223.5.5.5"));
         assert_eq!(servers[0]["type"], json!("https"));
         assert_eq!(servers[1]["tag"], json!("bootstrap-backup"));
-        assert_eq!(servers[1]["server"], json!("114.114.114.114"));
-        assert_eq!(servers[1]["type"], json!("udp"));
+        assert_eq!(servers[1]["server"], json!("doh.pub"));
+        assert_eq!(servers[1]["type"], json!("https"));
+        assert_eq!(servers[1]["domain_resolver"], "local");
         assert_eq!(servers[2]["tag"], json!("local"));
 
         // 节点域名主备对冲链必须存在且带 local 逃生门
@@ -1142,9 +1164,12 @@ mod tests {
         let servers = cfg["dns"]["servers"].as_array().unwrap();
         assert_eq!(servers[0]["type"], json!("udp"));
         assert_eq!(servers[0]["server"], json!("119.29.29.29"));
-        // 空输入回退新默认：backup = udp://114.114.114.114
-        assert_eq!(servers[1]["type"], json!("udp"));
-        assert_eq!(servers[1]["server"], json!("114.114.114.114"));
+        // 空输入回退默认 DoH，显式 UDP 仍按原值使用。
+        assert_eq!(servers[1]["type"], json!("https"));
+        assert_eq!(servers[1]["server"], json!("doh.pub"));
+        let cfg = build_test_config(&nodes, 40041, "", "udp://114.114.114.114").unwrap();
+        assert_eq!(cfg["dns"]["servers"][1]["type"], "udp");
+        assert_eq!(cfg["dns"]["servers"][1]["server"], "114.114.114.114");
         // 显式 https 前缀同样可用
         let cfg = build_test_config(&nodes, 40042, "", "https://doh.pub").unwrap();
         let servers = cfg["dns"]["servers"].as_array().unwrap();
@@ -1179,13 +1204,16 @@ mod tests {
         assert_eq!(obj["detour"], json!("proxy"));
     }
     #[test]
-    fn test_config_preserves_explicit_domain_resolver() {
-        // 订阅侧 raw_json 显式带了 domain_resolver 时尊重订阅，不被覆盖
+    fn test_config_uses_same_resolver_as_main() {
+        // 订阅自带解析器也必须与主实例采用同一策略
         let mut node = mock_node("n1", "srv.example.com");
         node.raw_json["domain_resolver"] = json!("local");
         let cfg = build_test_config(&[node], 40040, "", "").unwrap();
         let outbounds = cfg["outbounds"].as_array().unwrap();
-        assert_eq!(outbounds[0]["domain_resolver"], json!("local"));
+        assert_eq!(
+            outbounds[0]["domain_resolver"],
+            crate::core::config_builder::canonical_node_domain_resolver()
+        );
     }
 
     #[test]

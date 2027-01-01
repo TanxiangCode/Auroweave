@@ -10,10 +10,25 @@
  */
 import { describe, it, expect } from "vitest";
 import {
+  canRaceDns,
+  sameDnsServer,
   normalizeDnsAddress,
   resolveDnsAddress,
   stripDnsScheme,
 } from "@/utils/dns-address";
+import { DEFAULT_BACKUP_DNS, DEFAULT_BOOTSTRAP_DNS } from "@/constants";
+
+describe("自动节点解析", () => {
+  it("默认主备用不同的 HTTPS 上游，旧 UDP 设置不触发并行", () => {
+    expect(canRaceDns(DEFAULT_BOOTSTRAP_DNS, DEFAULT_BACKUP_DNS)).toBe(true);
+    expect(canRaceDns(DEFAULT_BOOTSTRAP_DNS, "udp://114.114.114.114")).toBe(false);
+    expect(canRaceDns("tcp://223.5.5.5", DEFAULT_BACKUP_DNS)).toBe(false);
+  });
+  it("重复地址不会产生第二次请求", () => {
+    expect(canRaceDns("DOH.pub.", "https://doh.pub")).toBe(false);
+    expect(sameDnsServer("2001:db8::1", "https://2001:db8:0:0:0:0:0:1")).toBe(true);
+  });
+});
 
 describe("bootstrap 地址规整", () => {
   it("保留受支持 scheme 并剥离 path", () => {

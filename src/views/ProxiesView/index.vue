@@ -168,10 +168,12 @@ function openGroupEdit(groupTag: string) {
   if (!group) return;
   editingGroupTag.value = groupTag;
   editingGroupType.value = group.type;
+  const saved = settingsStore.settings.group_configs?.[groupTag];
   editingGroupConfig.value = {
-    interval: (group as any).interval || "3m",
-    tolerance: (group as any).tolerance || 50,
-    url: (group as any).url || "https://www.gstatic.com/generate_204",
+    profile: saved?.profile ?? "",
+    interval: saved?.interval ? (saved.interval % 60 === 0 ? (saved.interval / 60) + "m" : saved.interval + "s") : (group as any).interval || "3m",
+    tolerance: saved?.tolerance ?? (group as any).tolerance ?? 50,
+    url: saved?.url || (group as any).url || "https://www.gstatic.com/generate_204",
   };
   showGroupEditModal.value = true;
 }
@@ -184,12 +186,14 @@ async function saveGroupConfig() {
   const cfg = editingGroupConfig.value;
   try {
     const res = await proxyStore.updateGroupConfig(tag, {
+      profile: cfg.profile || undefined,
       interval: cfg.interval,
       tolerance: cfg.tolerance,
       url: cfg.url,
     });
     if (res.success) {
-      toast.success("分组配置已更新", "配置已写入，重启内核后生效");
+      await settingsStore.fetchSettings();
+      toast.success("分组配置已更新");
       showGroupEditModal.value = false;
     } else {
       toast.error("保存分组配置失败", res.error || "未知错误");

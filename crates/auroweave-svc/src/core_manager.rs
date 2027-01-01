@@ -125,6 +125,16 @@ impl CoreManager {
 
     /// start 的锁内实现（调用方必须已持有 lifecycle_lock）
     async fn start_locked(&self, config_content: &str) -> Result<(), String> {
+        let endpoint = core_readiness::Endpoint::parse(config_content.as_bytes())?;
+        let binary_path = Self::resolve_binary_path()?;
+        core_readiness::validate(&binary_path, config_content.as_bytes()).await?;
+        if *self.status.lock().await == CoreStatus::Running
+            && self.last_config.lock().await.as_deref() == Some(config_content)
+            && endpoint.ready().await
+        {
+            return Ok(());
+        }
+
         // ---- 阶段1: 状态守卫（短锁）----
         // Running: 先停止再重启；Starting: 视为并发重复调用，直接拒绝
         {
@@ -152,15 +162,6 @@ impl CoreManager {
         // 后续所有阶段在锁外进行，结束时统一提交最终状态
 
         // ---- 阶段3: 定位 sing-box 二进制路径 ----
-        let binary_path = match Self::resolve_binary_path() {
-            Ok(p) => p,
-            Err(e) => {
-                let err_msg = format!("解析 sing-box 二进制路径失败: {}", e);
-                *self.status.lock().await = CoreStatus::Error(err_msg.clone());
-                return Err(err_msg);
-            }
-        };
-
         info!("找到 sing-box 二进制文件: {:?}", binary_path);
 
         // ---- 阶段4: 将配置内容写入缓存文件 ----
@@ -289,14 +290,26 @@ impl CoreManager {
         // ---- 阶段8: 早期退出检测（1.5 秒 try_wait，锁外进行） ----
         // 等待 1.5 秒后检查进程是否已退出（配置错误、端口冲突、权限不足等）
         // 检测结果保存在局部变量，不持锁等待，结束后短暂取锁提交最终状态
-        tokio::time::sleep(tokio::time::Duration::from_millis(1500)).await;
+        let ready = endpoint.wait(std::time::Duration::from_secs(6)).await;
 
         let early_exit: Option<String> = match child.try_wait() {
             Ok(Some(exit_status)) => {
-                let mut err_msg = format!("sing-box 启动后立即退出，退出码: {:?}", exit_status.code());
+                let mut err_msg =
+                    format!("sing-box 启动后立即退出，退出码: {:?}", exit_status.code());
                 let lines = stderr_lines_arc.lock().await;
                 if !lines.is_empty() {
-                    err_msg = format!("{}\n详情: {}", err_msg, lines.iter().rev().take(30).rev().cloned().collect::<Vec<String>>().join("\n"));
+                    err_msg = format!(
+                        "{}\n详情: {}",
+                        err_msg,
+                        lines
+                            .iter()
+                            .rev()
+                            .take(30)
+                            .rev()
+                            .cloned()
+                            .collect::<Vec<String>>()
+                            .join("\n")
+                    );
                 }
                 Some(err_msg)
             }
@@ -316,6 +329,11 @@ impl CoreManager {
             return Err(err_msg);
         }
 
+        if !ready {
+            let _ = child.kill().await;
+            *self.status.lock().await = CoreStatus::Stopped;
+            return Err("服务内核未通过鉴权或 mixed 握手检查".into());
+        }
         let pid_val = child.id().unwrap_or(0);
         // 记录进程启动时间，供 stop() 防范 PID 复用误杀
         let started_at = Self::get_process_creation_time(pid_val);
@@ -510,15 +528,18 @@ impl CoreManager {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 // 稳定运行足够久后重置计数，避免长期抖动累积触发放弃
-                if last_start.elapsed().as_secs() > Self::STABLE_RUNTIME_SECS {
-                    consecutive = 0;
-                }
                 let (status, _) = self.get_status().await;
                 match status {
                     CoreStatus::Running => {
+                        if !was_running {
+                            last_start = tokio::time::Instant::now();
+                        }
+                        if last_start.elapsed().as_secs() > Self::STABLE_RUNTIME_SECS {
+                            consecutive = 0;
+                        }
                         was_running = true;
                     }
-                    CoreStatus::Stopped if was_running => {
+                    CoreStatus::Stopped | CoreStatus::Error(_) if was_running => {
                         was_running = false;
                         if self
                             .intentional_stop
@@ -544,7 +565,7 @@ impl CoreManager {
                         // 退避窗口内可能有新的 IPC 指令（RELOAD_CONFIG/SHUTDOWN_CORE）：
                         // 仅当仍为 Stopped 且非主动停机时才执行重启
                         let (cur_status, _) = self.get_status().await;
-                        if cur_status != CoreStatus::Stopped
+                        if !matches!(cur_status, CoreStatus::Stopped | CoreStatus::Error(_))
                             || self
                                 .intentional_stop
                                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -554,14 +575,33 @@ impl CoreManager {
                         let Some(cfg) = self.last_config.lock().await.clone() else {
                             continue;
                         };
-                        match self.start(&cfg).await {
+                        let _lifecycle = self.lifecycle_lock.lock().await;
+                        if self
+                            .intentional_stop
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                            || !matches!(
+                                *self.status.lock().await,
+                                CoreStatus::Stopped | CoreStatus::Error(_)
+                            )
+                        {
+                            continue;
+                        }
+                        was_running = true;
+                        match self.start_locked(&cfg).await {
                             Ok(()) => {
-                                warn!("[core_manager] sing-box 已自动重启（第 {} 次尝试成功）", consecutive);
+                                warn!(
+                                    "[core_manager] sing-box 已自动重启（第 {} 次尝试成功）",
+                                    consecutive
+                                );
                                 last_start = tokio::time::Instant::now();
                             }
                             Err(e) => {
-                                error!("[core_manager] 自动重启失败（第 {}/{} 次）: {}",
-                                    consecutive, Self::MAX_CONSECUTIVE_RESTARTS, e);
+                                error!(
+                                    "[core_manager] 自动重启失败（第 {}/{} 次）: {}",
+                                    consecutive,
+                                    Self::MAX_CONSECUTIVE_RESTARTS,
+                                    e
+                                );
                             }
                         }
                     }

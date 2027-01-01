@@ -44,17 +44,25 @@ pub fn is_desired_enabled() -> bool {
 ///   残留的 127.0.0.1 代理就没人收敛了——而此时内核并未运行，整机必然断网。
 ///
 /// 检测/恢复全程静默（不弹提权框），恢复不了下轮再试。
+static RECOVERED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+pub(crate) fn reconcile_soon() {
+    RECOVERED.notify_one();
+}
+
 pub fn start_guard(app_handle: tauri::AppHandle) {
     if GUARD_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
 
     tauri::async_runtime::spawn(async move {
-        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(30));
+        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(5));
         interval.tick().await; // 首拍跳过：启动流程自身在设置代理，避免竞态
 
         loop {
-            interval.tick().await;
+            tokio::select! {_=interval.tick()=>{},_=RECOVERED.notified()=>{}}
+            let Ok(_apply) = crate::system::startup::APPLY.try_lock() else {
+                continue;
+            };
 
             let desired = is_desired_enabled();
             let proxy_on = crate::system::sysproxy::get_system_proxy_status();
@@ -65,15 +73,19 @@ pub fn start_guard(app_handle: tauri::AppHandle) {
             }
 
             // 内核存活校验：既是恢复的前置条件，也用于识别"代理在跑但内核没了"
-            let running = crate::commands::settings::core_query_running(app_handle.clone())
+            let Some(running) = crate::commands::settings::core_query_running(app_handle.clone())
                 .await
                 .data
-                .unwrap_or(false);
-
+            else {
+                continue;
+            };
+            if is_desired_enabled() != desired {
+                continue;
+            }
             if desired && !proxy_on {
                 // 期望开 + 实际关：内核没跑时属于正常关闭路径（退出流程里），
                 // 不做恢复，避免把代理又设回去
-                if !running {
+                if !running || crate::system::sysproxy::get_system_proxy_status() {
                     continue;
                 }
                 let port = crate::commands::settings::settings_get_internal(&app_handle).mixed_port;
@@ -85,7 +97,11 @@ pub fn start_guard(app_handle: tauri::AppHandle) {
                         port
                     );
                 }
-                if let Err(e) = crate::system::sysproxy::set_system_proxy_silent(true, port) {
+                if let Err(e) = crate::system::sysproxy::set_system_proxy_with_backup_silent(
+                    &app_handle,
+                    true,
+                    port,
+                ) {
                     if first_hit {
                         log::error!("[proxy_guard] 恢复系统代理失败（下轮重试）: {}", e);
                     } else {
@@ -124,11 +140,7 @@ pub fn start_guard(app_handle: tauri::AppHandle) {
                 // 留在系统代理设置里，用户日后手动打开即断网（F3）。
                 // 必须用 _silent：本循环 30s 一拍，普通版会经 osascript 每 30 秒
                 // 弹一次密码框，违反守护"全程静默"的既定约束。
-                if let Err(e) = crate::system::sysproxy::set_system_proxy_with_backup_silent(
-                    &app_handle,
-                    false,
-                    0,
-                ) {
+                if let Err(e) = crate::system::sysproxy::release_during_recovery(&app_handle) {
                     if first_hit {
                         log::error!("[proxy_guard] 清理残留系统代理失败（下轮重试）: {}", e);
                     } else {

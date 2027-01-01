@@ -5,7 +5,7 @@
 import { defineStore } from "pinia";
 import { ref, computed } from "vue";
 import type { ApiResponse, GroupMatchType, ProxyGroup, ProxyNode, CustomGroupRule } from "@/types";
-import { getProxyGroups, getGroupNodes, selectGroupNode, setProxyMode, getProxyMode, updateGroupConfig as updateGroupConfigApi, getPipelineStatus, closeProxiedConnections } from "@/api/ipc/proxy";
+import { getProxyGroups, getGroupNodes, selectGroupNode, setProxyMode, getProxyMode, updateGroupConfig as updateGroupConfigApi, getPipelineStatus } from "@/api/ipc/proxy";
 import type { PipelineStatus } from "@/api/ipc/proxy";
 import { RECENT_GROUPS_MAX } from "@/constants";
 import { useToast } from "@/composables/useToast";
@@ -702,14 +702,7 @@ export const useProxyStore = defineStore("proxy", () => {
       // 记录使用频次
       recordGroupUsage(groupTag);
 
-      // 根据设置决定是否切断旧连接（默认开，仅切断经过代理节点的旧长连接，保留直连连接）
-      if (settingsStore.settings.close_connections_on_switch !== false) {
-        closeProxiedConnections().catch(() => {});
-      }
-
-      // 异步从后端重新拉取节点，以同步真实的 is_active 状态
-      // （避免乐观更新与实际状态不一致的问题）。过期判定交给 fetchGroupNodes
-      // 的写入点：新一次选择已接管该分组的展示时，本次回拉不得覆盖乐观状态。
+      // 后端按切换前的组和连接 ID 清理，前端只刷新显示。
       await fetchGroupNodes(groupTag, () => seq !== selectNodeSeq);
     }
     return res;
@@ -758,9 +751,9 @@ export const useProxyStore = defineStore("proxy", () => {
   /** 更新分组测速配置（纯新增：编辑弹窗保存） */
   async function updateGroupConfig(
     groupTag: string,
-    config: { interval?: number | string; tolerance?: number; url?: string }
+    config: { interval?: number | string; tolerance?: number; url?: string; profile?: import("@/types").AppSettings["routing_profile"] }
   ) {
-    const normalized: { interval?: number; tolerance?: number; url?: string } = {};
+    const normalized: { interval?: number; tolerance?: number; url?: string; profile?: import("@/types").AppSettings["routing_profile"] } = {};
     if (config.interval !== undefined && config.interval !== "") {
       normalized.interval =
         typeof config.interval === "number"
@@ -773,6 +766,7 @@ export const useProxyStore = defineStore("proxy", () => {
     if (config.url !== undefined && config.url !== null) {
       normalized.url = String(config.url).trim();
     }
+    if (config.profile) normalized.profile = config.profile;
     return updateGroupConfigApi(groupTag, normalized);
   }
 

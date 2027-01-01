@@ -127,16 +127,50 @@
       <div class="setting-item">
         <div class="item-label">
           <span>节点域名解析备用 DNS (Backup)</span>
-          <span class="sub-label">主解析器返回 NXDOMAIN/SERVFAIL 时自动切换至此——机场子域轮换的删除窗口会被单一递归 DNS 按负缓存放大成约 10 分钟死区，且 DoH 冷启动存在竞速负答窗口；备用解析器默认与主用厂商+通道双异构（主 223.5.5.5/https，备 udp://114.114.114.114），对冲才有效</span>
+          <span class="sub-label">默认使用 {{ DEFAULT_BACKUP_DNS }}，清空后保存可恢复默认。并行时主备都会收到节点域名。</span>
         </div>
         <input
           v-model="localBackupDoh"
           type="text"
           class="text-input editable"
-          placeholder="udp://114.114.114.114"
+          :placeholder="DEFAULT_BACKUP_DNS"
           @blur="saveBackupDoh"
           @keyup.enter="saveBackupDoh"
         />
+      </div>
+
+      <div class="setting-item">
+        <div class="item-label">
+          <span>节点解析策略</span>
+          <span class="sub-label">自动模式仅在两个不同地址均使用 HTTPS 时并行。显式并行允许明文备用接收节点域名。内网或分域解析建议仅用主解析器。</span>
+          <span v-if="singleResolver" class="sub-label">
+            当前仅使用主解析器。
+            <button
+              v-if="canRaceDns(savedPrimary, DEFAULT_BACKUP_DNS)"
+              type="button"
+              class="restore-backup"
+              :disabled="savingBackup"
+              @click="restoreBackup"
+            >将备用改为 {{ DEFAULT_BACKUP_DNS }} 并启用并行</button>
+            <template v-else>请设置两个不同的 HTTPS 地址以启用并行。</template>
+          </span>
+        </div>
+        <select class="select-input" v-model="settingsStore.settings.node_dns_policy" @change="saveNodePolicy">
+          <option value="adaptive">自动（默认）</option>
+          <option value="primary">仅主解析器</option>
+          <option value="parallel">主备并行</option>
+        </select>
+      </div>
+      <div class="setting-item">
+        <div class="item-label">
+          <span>节点入口双栈</span>
+          <span class="sub-label">自动模式在生成配置时检查本机 IPv6 路由。支持的 TCP 域名节点优先尝试 IPv4，另一地址族的回退延迟为 250 ms。IPv6 线路不稳定时可关闭。</span>
+        </div>
+        <select class="select-input" v-model="settingsStore.settings.node_dual_stack" @change="saveNodePolicy">
+          <option value="auto">自动（默认）</option>
+          <option :value="true">开启</option>
+          <option :value="false">关闭</option>
+        </select>
       </div>
 
       <!-- 本地直连 DNS -->
@@ -158,19 +192,40 @@
 
 <script setup lang="ts">
 import BaseIcon from "@/components/common/BaseIcon.vue";
-import { ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
+import { DEFAULT_BACKUP_DNS, DEFAULT_BOOTSTRAP_DNS } from "@/constants";
 import { useSettingsStore } from "@/stores/settings.store";
 import { useToast } from "@/composables/useToast";
-import { resolveDnsAddress, stripDnsScheme } from "@/utils/dns-address";
+import { resolveDnsAddress, sameDnsServer, canRaceDns } from "@/utils/dns-address";
 
 const settingsStore = useSettingsStore();
 const toast = useToast();
+const savedPrimary = computed(() => settingsStore.settings.dns_bootstrap_doh || DEFAULT_BOOTSTRAP_DNS);
+const savingBackup = ref(false);
+const singleResolver = computed(() => {
+  const settings = settingsStore.settings;
+  return settings.node_dns_policy === "adaptive" && !canRaceDns(
+    savedPrimary.value,
+    settings.dns_bootstrap_backup_doh || DEFAULT_BACKUP_DNS
+  );
+});
+
+async function saveNodePolicy() {
+  const res = await settingsStore.updateSettings({
+    node_dns_policy: settingsStore.settings.node_dns_policy,
+    node_dual_stack: settingsStore.settings.node_dual_stack,
+  });
+  if (!res.success) {
+    toast.error(res.error || "节点解析设置保存失败");
+    await settingsStore.fetchSettings();
+  }
+}
 
 // DNS 配置（sing-box 1.14.0）
 const localDnsMode = ref<"fakeip" | "realip">(settingsStore.settings.dns_mode === "realip" ? "realip" : "fakeip");
 const localRemoteDoh = ref(settingsStore.settings.dns_remote_doh || "8.8.8.8");
-const localBootstrapDoh = ref(settingsStore.settings.dns_bootstrap_doh || "223.5.5.5");
-const localBackupDoh = ref(settingsStore.settings.dns_bootstrap_backup_doh || "udp://114.114.114.114");
+const localBootstrapDoh = ref(settingsStore.settings.dns_bootstrap_doh || DEFAULT_BOOTSTRAP_DNS);
+const localBackupDoh = ref(settingsStore.settings.dns_bootstrap_backup_doh || DEFAULT_BACKUP_DNS);
 const localDnsTimeout = ref(settingsStore.settings.dns_timeout_secs || 5);
 const localOptimistic = ref(settingsStore.settings.dns_optimistic_cache !== false);
 const localSmartV2 = ref(settingsStore.settings.dns_smart_routing_v2 === true);
@@ -190,8 +245,8 @@ watch(
   ([mode, doh, bootstrapDoh, backupDoh, dnsTimeout, optimistic, smartV2]) => {
     localDnsMode.value = mode === "realip" ? "realip" : "fakeip";
     localRemoteDoh.value = doh || "8.8.8.8";
-    localBootstrapDoh.value = bootstrapDoh || "223.5.5.5";
-    localBackupDoh.value = backupDoh || "udp://114.114.114.114";
+    localBootstrapDoh.value = bootstrapDoh || DEFAULT_BOOTSTRAP_DNS;
+    localBackupDoh.value = backupDoh || DEFAULT_BACKUP_DNS;
     localDnsTimeout.value = dnsTimeout || 5;
     localOptimistic.value = optimistic !== false;
     localSmartV2.value = smartV2 === true;
@@ -224,36 +279,57 @@ async function saveRemoteDoh() {
 }
 
 async function saveBootstrapDoh() {
-  const val = resolveDnsAddress(localBootstrapDoh.value, "223.5.5.5", "bootstrap");
+  const val = resolveDnsAddress(localBootstrapDoh.value, DEFAULT_BOOTSTRAP_DNS, "bootstrap");
   if (val === null) {
+    localBootstrapDoh.value = savedPrimary.value;
     toast.error("DNS 地址格式无效", "支持 IP/域名；可用 udp://、tcp://、https:// 前缀指定承载（如 udp://119.29.29.29）");
     return;
   }
   localBootstrapDoh.value = val;
+  if (val === savedPrimary.value) return;
+  if (sameDnsServer(val, settingsStore.settings.dns_bootstrap_backup_doh || DEFAULT_BACKUP_DNS)) {
+    localBootstrapDoh.value = savedPrimary.value;
+    toast.error("主备解析器地址重复，请选择不同的地址");
+    return;
+  }
   const res = await settingsStore.updateSettings({ dns_bootstrap_doh: val });
   if (res.success) {
-    toast.success("节点域名解析 DNS 已更新", "下次重启内核后生效");
+    toast.success("节点域名解析 DNS 已更新");
+  } else {
+    localBootstrapDoh.value = savedPrimary.value;
   }
 }
 
+async function restoreBackup() {
+  localBackupDoh.value = DEFAULT_BACKUP_DNS;
+  await saveBackupDoh();
+}
+
 async function saveBackupDoh() {
-  const previous = localBackupDoh.value;
-  const val = resolveDnsAddress(localBackupDoh.value, "udp://114.114.114.114", "bootstrap");
+  if (savingBackup.value) return;
+  const previous = settingsStore.settings.dns_bootstrap_backup_doh || DEFAULT_BACKUP_DNS;
+  const val = resolveDnsAddress(localBackupDoh.value, DEFAULT_BACKUP_DNS, "bootstrap");
   if (val === null) {
+    localBackupDoh.value = previous;
     toast.error("DNS 地址格式无效", "支持 IP/域名；可用 udp://、tcp://、https:// 前缀指定承载（如 udp://119.29.29.29）");
     return;
   }
   // 主备同址时对冲失效：提示且**不保存**——旧实现弹了错误 toast 仍然落盘。
   // 输入框也不得停留在被拒的值上（否则界面显示的是没生效的配置）
-  if (stripDnsScheme(val) === stripDnsScheme(localBootstrapDoh.value.trim() || "223.5.5.5")) {
+  if (sameDnsServer(val, savedPrimary.value)) {
     localBackupDoh.value = previous;
     toast.error("备用解析器与主用相同", "主备同地址时负缓存对冲无效，请填异构运营商 DNS");
     return;
   }
   localBackupDoh.value = val;
-  const res = await settingsStore.updateSettings({ dns_bootstrap_backup_doh: val });
-  if (res.success) {
-    toast.success("节点域名备用解析 DNS 已更新", "下次重启内核后生效");
+  if (val === previous) return;
+  savingBackup.value = true;
+  try {
+    const res = await settingsStore.updateSettings({ dns_bootstrap_backup_doh: val });
+    if (res.success) toast.success("节点域名备用解析 DNS 已更新");
+    else localBackupDoh.value = previous;
+  } finally {
+    savingBackup.value = false;
   }
 }
 
@@ -431,6 +507,17 @@ h2 {
   padding: 0 4px;
   margin-left: 4px;
   vertical-align: 1px;
+}
+
+.restore-backup {
+  color: var(--accent-cyan);
+  font: inherit;
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .input-with-unit {

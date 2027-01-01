@@ -1,0 +1,171 @@
+sing-box version 1.14.4
+round 1
+HTTPS HEAD 204 observed True delay_ms 25
+HTTPS HEAD 403 observed True delay_ms 25
+HTTPS HEAD 429 observed True delay_ms 25
+HTTPS HEAD 502 observed True delay_ms 25
+HTTPS HEAD 503 observed True delay_ms 25
+injected_ms (150, 450, 3800) observed_ms [161, 460, 3810]
+explicit delay_ms primary backup local
+ok 37 1 0 0
+slow 421 1 0 0
+nxdomain None 1 0 0
+servfail None 1 0 0
+empty None 1 0 0
+drop None 1 0 0
+slowonly 422 1 0 0
+bothfail None 1 0 0
+relay delay_ms primary backup local
+ok 41 1 0 0
+slow 424 1 0 0
+nxdomain 55 1 1 0
+servfail 56 1 1 0
+empty None 1 0 0
+drop None 2 0 0
+slowonly 423 1 0 0
+bothfail None 1 1 1
+bounded delay_ms primary backup local
+ok 37 1 0 0
+slow 236 1 1 0
+nxdomain 52 1 1 0
+servfail 53 1 1 0
+empty 52 1 1 0
+drop 236 1 1 0
+slowonly None 1 1 0
+bothfail None 1 1 0
+race delay_ms primary backup local
+ok 40 1 1 0
+slow 41 1 1 0
+nxdomain 41 1 1 0
+servfail 40 1 1 0
+empty 40 1 1 0
+drop 41 1 1 0
+slowonly 422 1 1 0
+bothfail None 1 1 0
+round 2
+HTTPS HEAD 204 observed True delay_ms 20
+HTTPS HEAD 403 observed True delay_ms 20
+HTTPS HEAD 429 observed True delay_ms 21
+HTTPS HEAD 502 observed True delay_ms 20
+HTTPS HEAD 503 observed True delay_ms 20
+injected_ms (150, 450, 3800) observed_ms [155, 455, 3806]
+explicit delay_ms primary backup local
+ok 37 1 0 0
+slow 421 1 0 0
+nxdomain None 1 0 0
+servfail None 1 0 0
+empty None 1 0 0
+drop None 1 0 0
+slowonly 421 1 0 0
+bothfail None 1 0 0
+relay delay_ms primary backup local
+ok 38 1 0 0
+slow 422 1 0 0
+nxdomain 53 1 1 0
+servfail 53 1 1 0
+empty None 1 0 0
+drop None 2 0 0
+slowonly 422 1 0 0
+bothfail None 1 1 1
+bounded delay_ms primary backup local
+ok 38 1 0 0
+slow 236 1 1 0
+nxdomain 53 1 1 0
+servfail 53 1 1 0
+empty 53 1 1 0
+drop 236 1 1 0
+slowonly None 1 1 0
+bothfail None 1 1 0
+race delay_ms primary backup local
+ok 38 1 1 0
+slow 38 1 1 0
+nxdomain 38 1 1 0
+servfail 37 1 1 0
+empty 38 1 1 0
+drop 38 1 1 0
+slowonly 421 1 1 0
+bothfail None 1 1 0
+round 3
+HTTPS HEAD 204 observed True delay_ms 21
+HTTPS HEAD 403 observed True delay_ms 22
+HTTPS HEAD 429 observed True delay_ms 22
+HTTPS HEAD 502 observed True delay_ms 21
+HTTPS HEAD 503 observed True delay_ms 22
+injected_ms (150, 450, 3800) observed_ms [156, 456, 3806]
+explicit delay_ms primary backup local
+ok 37 1 0 0
+slow 421 1 0 0
+nxdomain None 1 0 0
+servfail None 1 0 0
+empty None 1 0 0
+drop None 1 0 0
+slowonly 420 1 0 0
+bothfail None 1 0 0
+relay delay_ms primary backup local
+ok 37 1 0 0
+slow 421 1 0 0
+nxdomain 53 1 1 0
+servfail 53 1 1 0
+empty None 1 0 0
+drop None 2 0 0
+slowonly 421 1 0 0
+bothfail None 1 1 1
+bounded delay_ms primary backup local
+ok 37 1 0 0
+slow 236 1 1 0
+nxdomain 53 1 1 0
+servfail 53 1 1 0
+empty 53 1 1 0
+drop 236 1 1 0
+slowonly None 1 1 0
+bothfail None 1 1 0
+race delay_ms primary backup local
+ok 39 1 1 0
+slow 39 1 1 0
+nxdomain 39 1 1 0
+servfail 38 1 1 0
+empty 39 1 1 0
+drop 39 1 1 0
+slowonly 421 1 1 0
+bothfail None 1 1 0
+mode case recorded total median_ms
+status 204 3 3 21
+status 403 3 3 22
+status 429 3 3 22
+status 502 3 3 21
+status 503 3 3 22
+wait 150 3 3 156
+wait 450 3 3 456
+wait 3800 3 3 3806
+explicit ok 3 3 37
+explicit slow 3 3 421
+explicit nxdomain 0 3 -
+explicit servfail 0 3 -
+explicit empty 0 3 -
+explicit drop 0 3 -
+explicit slowonly 3 3 421
+explicit bothfail 0 3 -
+relay ok 3 3 38
+relay slow 3 3 422
+relay nxdomain 3 3 53
+relay servfail 3 3 53
+relay empty 0 3 -
+relay drop 0 3 -
+relay slowonly 3 3 422
+relay bothfail 0 3 -
+bounded ok 3 3 37
+bounded slow 3 3 236
+bounded nxdomain 3 3 53
+bounded servfail 3 3 53
+bounded empty 3 3 53
+bounded drop 3 3 236
+bounded slowonly 0 3 -
+bounded bothfail 0 3 -
+race ok 3 3 39
+race slow 3 3 39
+race nxdomain 3 3 39
+race servfail 3 3 38
+race empty 3 3 39
+race drop 3 3 39
+race slowonly 3 3 421
+race bothfail 0 3 -

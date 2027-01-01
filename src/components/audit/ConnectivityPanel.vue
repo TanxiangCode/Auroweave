@@ -4,7 +4,7 @@
       <div class="header-left">
         <span class="pulse-dot" :class="{ ok: report && report.kernel_running }"></span>
         <span class="title">连通性与出口检测</span>
-        <span class="sub">双路径探测：直连基线 vs 经代理出口，判定流量走向与直连泄漏</span>
+        <span class="sub">对比同一检测站点通过系统路由和 mixed 端口看到的出口 IP</span>
       </div>
       <button class="btn-run" :disabled="checking" @click="runCheck">
         <span v-if="checking" class="spinner"></span>
@@ -17,7 +17,7 @@
       <!-- 直连基线 -->
       <div class="path-card direct">
         <div class="path-head">
-          <span class="path-name">直连基线 (不经代理)</span>
+          <span class="path-name">直连基线（不使用系统代理）</span>
           <span class="path-status" :class="report.direct.ok ? 'ok' : 'fail'">
             {{ report.direct.ok ? "可用" : "失败" }}
           </span>
@@ -52,15 +52,15 @@
       <div v-if="report.traffic_proxied" class="verdict ok">
         <span class="v-icon">✓</span>
         <div>
-          <p class="v-title">流量确认经代理出口</p>
-          <p class="v-desc">代理路径出口 IP（{{ report.proxied.egress_ip }}）与直连出口不同，分流与代理链路工作正常。</p>
+          <p class="v-title">检测站点的两个出口不同</p>
+          <p class="v-desc">经 mixed 端口访问时出口为 {{ report.proxied.egress_ip }}。其他应用和域名可能使用不同分流规则。</p>
         </div>
       </div>
       <div v-else-if="report.leak_suspect && report.kernel_running" class="verdict warn">
         <span class="v-icon">!</span>
         <div>
-          <p class="v-title">疑似直连泄漏</p>
-          <p class="v-desc">两条路径出口 IP 相同（{{ report.direct.egress_ip }}）——代理路径的流量实际走了直连出口。请检查当前模式是否为 Direct、或节点是否可用。</p>
+          <p class="v-title">检测站点的两个出口相同</p>
+          <p class="v-desc">两次探测都使用 {{ report.direct.egress_ip }}。请检查该站点是否命中直连规则，或两次探测是否都被 TUN 接管。其他域名的分流需单独确认。</p>
         </div>
       </div>
       <div v-else-if="!report.kernel_running" class="verdict info">
@@ -74,7 +74,7 @@
         <span class="v-icon">i</span>
         <div>
           <p class="v-title">直连基线不可用</p>
-          <p class="v-desc">本机直连访问 ip-api.com 失败（网络限制或断网），泄漏判定需要双路径都成功。</p>
+          <p class="v-desc">本机直连访问 ip-api.com 失败，暂时无法对比出口。</p>
         </div>
       </div>
     </div>

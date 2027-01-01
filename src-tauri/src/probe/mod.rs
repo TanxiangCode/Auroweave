@@ -31,6 +31,7 @@
 ///
 /// 370 节点全部按 180s 探测 = 每小时 7400 次测量，来服务「用户每小时 1 次
 /// 选点」——200 倍过采样。分层后稳态约 60 次/分，且从脉冲变为细流。
+pub mod quality;
 pub mod table;
 pub mod scheduler;
 pub mod selector;
@@ -45,6 +46,7 @@ pub use table::{AdaptiveTimeout, FailureClass, NodeProbe, ProbeTable, ProbeTier}
 
 /// 轻平面探测、健康守卫与吞吐连通性预检默认目标：
 /// 使用 HTTPS 204（与 sing-box urltest 默认一致），覆盖完整 TLS 握手，防止仅 TCP/HTTP 假活节点混入候选池。
+pub const ALTERNATE_PROBE_URL: &str = "https://cp.cloudflare.com/generate_204";
 pub const DEFAULT_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
 
 /// Standby 默认后台探测周期（5 分钟）
@@ -296,7 +298,12 @@ pub fn pipeline_configs_from_settings(
         if let Some(secs) = cfg.interval.filter(|s| *s > 0) {
             probe_cfg = probe_cfg.with_standby_interval_ms((secs.min(3600) * 1000) as i64);
         }
-        if let Some(url) = cfg.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+        if let Some(url) = cfg
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| u.starts_with("https://"))
+        {
             probe_cfg.url = url.to_string();
         }
         if let Some(tol) = cfg.tolerance {
@@ -305,18 +312,56 @@ pub fn pipeline_configs_from_settings(
     }
     // 收集所有启用且类型为 urltest 的自定义分组，纳入 AutoSelector 自动优选托管范围
     for rule in &settings.custom_group_rules {
-        let enabled = rule.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
-        let group_type = rule.get("group_type").and_then(|v| v.as_str()).unwrap_or("virtual");
-        let name = rule.get("name").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+        let enabled = rule
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let group_type = rule
+            .get("group_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("virtual");
+        let name = rule
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
         if enabled && group_type == "urltest" && !name.is_empty() {
-            sel_cfg.auto_custom_groups.insert(format!("custom-{}", name));
+            sel_cfg
+                .auto_custom_groups
+                .insert(format!("custom-{}", name));
         }
     }
     // 选点器新鲜度窗口必须始终跟随最终 Standby 间隔，防止备用节点过期；
     // 切换预检与健康守卫共用同一测试目标，保证冷/热路径测量口径可比
+    sel_cfg.groups = settings.group_configs.clone();
     sel_cfg.fresh_ms = probe_cfg.fresh_ms;
     sel_cfg.probe_url = probe_cfg.url.clone();
+    sel_cfg.close_connections_on_switch = settings.close_connections_on_switch;
     (probe_cfg, sel_cfg)
+}
+
+/// 收集被已启用分流规则（custom_rules / app_rules）引用的 urltest 自定义组列表（去重排序）。
+/// 这些分组即使未被顶层 proxy 直接选中，也会在 AutoSelector 每轮复用的单次 /proxies 快照中自动优选。
+pub fn collect_routing_auto_groups(
+    auto_custom_groups: &std::collections::HashSet<String>,
+    custom_rules: &[crate::commands::routing::CustomRuleItem],
+    app_rules: &std::collections::HashMap<String, String>,
+) -> Vec<String> {
+    if auto_custom_groups.is_empty() {
+        return Vec::new();
+    }
+    let mut matched = std::collections::BTreeSet::new();
+    for rule in custom_rules {
+        if rule.enabled && auto_custom_groups.contains(rule.outbound_tag.as_str()) {
+            matched.insert(rule.outbound_tag.clone());
+        }
+    }
+    for outbound in app_rules.values() {
+        if auto_custom_groups.contains(outbound.as_str()) {
+            matched.insert(outbound.clone());
+        }
+    }
+    matched.into_iter().collect()
 }
 
 /// `ensure_pipeline` 入口锁
@@ -369,7 +414,8 @@ pub async fn ensure_pipeline(
     app: &tauri::AppHandle,
     restore_history: bool,
 ) -> Result<(), crate::error::AppError> {
-    let nodes = crate::commands::subscription::collect_active_outbounds()?;
+    let mut sources = std::collections::HashMap::new();
+    let (nodes, _) = crate::commands::subscription::collect_with_sources(None, &mut sources)?;
     if nodes.is_empty() {
         log::info!("[probe] 活跃节点为空，重置探测管线状态与停止常驻内核");
         if let Some(probe) = app.try_state::<std::sync::Arc<ProbeScheduler>>() {
@@ -390,11 +436,23 @@ pub async fn ensure_pipeline(
         });
     }
     let settings = crate::commands::settings::settings_get_internal(app);
-    let (probe_cfg, sel_cfg) = pipeline_configs_from_settings(&settings);
+    let (probe_cfg, mut sel_cfg) = pipeline_configs_from_settings(&settings);
+    let custom_rules = crate::commands::routing::load_custom_rules_internal();
+    let app_rules = crate::commands::routing::load_app_rules_internal();
+    sel_cfg.routing_auto_groups =
+        collect_routing_auto_groups(&sel_cfg.auto_custom_groups, &custom_rules, &app_rules);
 
     let probe_url = probe_cfg.url.clone();
     probe.update_config(probe_cfg).await;
     probe.refresh(nodes, restore).await?;
+    {
+        let table = probe.table();
+        let mut t = table.write().await;
+        t.profile = settings.routing_profile;
+        for (tag, source) in sources {
+            if let Some(n) = t.get_mut(&tag) { n.evidence.source = Some(source); }
+        }
+    }
 
     // 选点器：缺位则补建，已存在则同步参数。两条路径都要走到守卫补建，
     // 旧实现在「已挂载」分支直接 return，守卫只在选点器新建那一路才存在。
@@ -409,7 +467,9 @@ pub async fn ensure_pipeline(
         // auto 已是 selector，「选谁」由 AutoSelector 依据节点表经 ClashAPI
         // 下发。此时 auto 已持有内核从 cache 恢复的上次选择，
         // 即「网络先可用，优选后收敛」。
-        let new_sel = std::sync::Arc::new(AutoSelector::new(sel_cfg, probe.table()));
+        let new_sel = std::sync::Arc::new(
+            AutoSelector::new(sel_cfg, probe.table()).with_plane(probe.plane()),
+        );
         probe.attach_selector(new_sel.clone()).await;
         // 首建补成员：refresh 内的 set_members 在选点器尚不存在时被跳过，
         // 若不在此处从节点表回填，新选择器的成员列表永远为空 → run_once
@@ -427,25 +487,70 @@ pub async fn ensure_pipeline(
         new_sel.set_members(initial_members).await;
         Some(new_sel)
     };
-    probe.ensure_loop();
-
     // 主动防御：检查顶层 proxy 组当前选中项是否已被物理删除（包括已被删除/清空的地区组与 custom-* 组）
     let clash_client = crate::core::clash_api::ClashApiClient::default();
+    let ticket = clash_client.ticket();
     if let Ok(proxies_data) = clash_client.get_proxies().await {
         if let Some(proxies_map) = proxies_data.get("proxies").and_then(|p| p.as_object()) {
+            if let Some(selector) = sel.as_ref() {
+                let cfg = selector.config().await;
+                let active: std::collections::HashSet<_> = std::iter::once(&cfg.root_group)
+                    .chain(cfg.routing_auto_groups.iter())
+                    .filter_map(|tag| {
+                        crate::core::clash_api::resolve_path_from_snapshot(
+                            &proxies_data["proxies"],
+                            tag,
+                            8,
+                        )
+                    })
+                    .filter(|p| p.is_proxy_leaf())
+                    .map(|p| p.leaf)
+                    .collect();
+                let table = probe.table();
+                let mut t = table.write().await;
+                let now = chrono::Utc::now().timestamp_millis();
+                t.reconcile_active(&active, now);
+                if restore {
+                    let ranked = t.ranked_scored(
+                        &node_tags.iter().cloned().collect::<Vec<_>>(),
+                        now,
+                        cfg.fresh_ms * 10,
+                    );
+                    for tag in &active {
+                        if let Some(name) = t.candidates(&ranked, tag, true, now, 1).pop() {
+                            if let Some(n) = t.get_mut(&name) {
+                                n.next_due_at = now.saturating_sub(1);
+                            }
+                        }
+                    }
+                }
+            }
             let existing_targets: std::collections::HashSet<String> =
                 proxies_map.keys().cloned().collect();
             if let Some(proxy_val) = proxies_map.get("proxy") {
                 if let Some(root_now) = proxy_val.get("now").and_then(|n| n.as_str()) {
-                    if is_selected_proxy_target_offline(root_now, &node_tags, Some(&existing_targets)) {
+                    if is_selected_proxy_target_offline(
+                        root_now,
+                        &node_tags,
+                        Some(&existing_targets),
+                    ) {
                         log::info!(
                             "[probe] 顶层 proxy 组原选中项 [{}] 已在配置更新后下线删除，主动切回 [auto]",
                             root_now
                         );
-                        if let Err(e) = clash_client.select_node("proxy", "auto").await {
+                        if let Err(e) = clash_client
+                            .commit(
+                                ticket,
+                                "proxy",
+                                Some(root_now),
+                                None,
+                                "auto",
+                                crate::core::clash_api::Cleanup::Failed,
+                            )
+                            .await
+                        {
                             log::warn!("[probe] 主动切回 auto 失败: {}", e);
-                        }
-                        if let Some(s) = sel.as_ref() {
+                        } else if let Some(s) = sel.as_ref() {
                             s.clear_pin("proxy").await;
                         }
                     }
@@ -454,10 +559,8 @@ pub async fn ensure_pipeline(
         }
     }
 
-    // 健康守卫：故障转移的主检测器。每 1s 测一次**主实例**当前节点（用户
-    // 真实路径），连续 2 次失败即切换。内核做不到这件事——urltest 只在
-    // interval 定时点重测，而 370 节点下缩短 interval 会产生 74 req/s 的
-    // 探测洪峰（实测 10 成员 interval=5s 即 10 req/s）。
+    probe.ensure_loop();
+    // 守卫每轮读取当前选择和最新的分组目标。
     if let Some(sel) = sel {
         let slot = app.state::<GuardSlot>();
         let mut g = slot.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -519,8 +622,15 @@ pub async fn ensure_pipeline(
 /// 根据用户当前选择和系统设置，协调探测面内核的生命周期（按需拉起 vs 空闲休眠关闭）
 pub async fn sync_probe_lifecycle(app: &tauri::AppHandle) {
     let settings = crate::commands::settings::settings_get_internal(app);
-    // 1. 若开启了全局负载均衡，必须保持探测面运行以提供健康成员池
-    if settings.load_balance_enabled {
+    // 1. 若开启了全局负载均衡，或存在被分流规则引用的 urltest 自定义组，
+    //    必须保持探测面运行以提供共享 ProbeTable（物理节点去重，不重复探测）
+    let (_, sel_cfg) = pipeline_configs_from_settings(&settings);
+    let routing_auto_groups = collect_routing_auto_groups(
+        &sel_cfg.auto_custom_groups,
+        &crate::commands::routing::load_custom_rules_internal(),
+        &crate::commands::routing::load_app_rules_internal(),
+    );
+    if settings.load_balance_enabled || !routing_auto_groups.is_empty() {
         let _ = ensure_pipeline(app, false).await;
         return;
     }
@@ -604,6 +714,7 @@ pub fn on_throughput_measured(
     tag: String,
     download_bps: u64,
     tested_at: i64,
+    network: u64,
 ) {
     let Some(sch) = app
         .try_state::<std::sync::Arc<ProbeScheduler>>()
@@ -616,6 +727,9 @@ pub fn on_throughput_measured(
         let need_latency_refresh = {
             let table = sch.table();
             let mut t = table.write().await;
+            if network != scheduler::network_epoch() {
+                return;
+            }
             if download_bps > 0 {
                 t.update_speed(&tag, download_bps, tested_at);
                 t.get(&tag)
@@ -635,17 +749,10 @@ pub fn on_throughput_measured(
             return;
         }
         if let Some(scheduler::ProbeOutcome::Success(rtt)) = sch.measure_node(&tag).await {
-            let now = chrono::Utc::now().timestamp_millis();
-            {
-                let table = sch.table();
-                let mut t = table.write().await;
-                if let Some(n) = t.get_mut(&tag) {
-                    n.record_success(rtt, now);
-                }
-            }
             let _ = app_handle.emit(
                 "latency-test-progress",
                 crate::commands::speedtest::LatencyProgressPayload {
+                    request_id: None,
                     current_index: 1,
                     total: 1,
                     current_node: tag.clone(),
@@ -689,15 +796,12 @@ mod pipeline_config_tests {
         assert_eq!(super::count_uncovered(&ports, &["A".to_string()]), 0);
     }
 
-    fn auto_group(
-        interval: Option<u64>,
-        tolerance: Option<u64>,
-        url: Option<&str>,
-    ) -> AppSettings {
+    fn auto_group(interval: Option<u64>, tolerance: Option<u64>, url: Option<&str>) -> AppSettings {
         let mut s = AppSettings::default();
         s.group_configs.insert(
             "auto".to_string(),
             GroupTestConfig {
+                profile: None,
                 interval,
                 tolerance,
                 url: url.map(str::to_string),
@@ -709,9 +813,9 @@ mod pipeline_config_tests {
     #[test]
     fn group_settings_reach_probe_and_selector() {
         let (probe, sel) =
-            pipeline_configs_from_settings(&auto_group(Some(900), Some(120), Some("  http://example.com/204  ")));
+            pipeline_configs_from_settings(&auto_group(Some(900), Some(120), Some("  https://example.com/204  ")));
         assert_eq!(probe.standby_interval_ms, 900_000);
-        assert_eq!(probe.url, "http://example.com/204");
+        assert_eq!(probe.url, "https://example.com/204");
         assert_eq!(sel.min_gain_ms, 120);
     }
 
@@ -741,13 +845,17 @@ mod pipeline_config_tests {
         s.group_configs.insert(
             "其他分组".to_string(),
             GroupTestConfig {
+                profile: None,
                 interval: Some(1),
                 tolerance: Some(999),
                 url: Some("http://ignored/204".to_string()),
             },
         );
         let (probe, sel) = pipeline_configs_from_settings(&s);
-        assert_eq!(probe.standby_interval_ms, ProbeConfig::default().standby_interval_ms);
+        assert_eq!(
+            probe.standby_interval_ms,
+            ProbeConfig::default().standby_interval_ms
+        );
         assert_eq!(sel.min_gain_ms, SelectorConfig::default().min_gain_ms);
         assert_eq!(probe.url, ProbeConfig::default().url);
     }
@@ -819,5 +927,58 @@ mod pipeline_config_tests {
         assert!(!sel.auto_custom_groups.contains("custom-均衡组"));
         assert!(!sel.auto_custom_groups.contains("custom-纯展示"));
         assert!(!sel.auto_custom_groups.contains("custom-禁用优选"));
+    }
+
+    #[test]
+    fn collect_routing_auto_groups_filters_enabled_rules_and_deduplicates() {
+        let mut auto_groups = std::collections::HashSet::new();
+        auto_groups.insert("custom-ChatGPT可用组".to_string());
+        auto_groups.insert("custom-GoogleAI节点组".to_string());
+        auto_groups.insert("custom-未引用组".to_string());
+
+        let custom_rules = vec![
+            crate::commands::routing::CustomRuleItem {
+                id: "1".into(),
+                name: Some("OpenAI".into()),
+                rule_type: "rule_set".into(),
+                payload: "openai".into(),
+                outbound_tag: "custom-ChatGPT可用组".into(),
+                enabled: true,
+                description: None,
+            },
+            crate::commands::routing::CustomRuleItem {
+                id: "2".into(),
+                name: Some("Disabled".into()),
+                rule_type: "rule_set".into(),
+                payload: "claude".into(),
+                outbound_tag: "custom-未引用组".into(),
+                enabled: false,
+                description: None,
+            },
+            crate::commands::routing::CustomRuleItem {
+                id: "3".into(),
+                name: Some("NonAuto".into()),
+                rule_type: "rule_set".into(),
+                payload: "github".into(),
+                outbound_tag: "custom-Hysteria2节点组".into(),
+                enabled: true,
+                description: None,
+            },
+        ];
+        let mut app_rules = std::collections::HashMap::new();
+        app_rules.insert(
+            "chrome.exe".to_string(),
+            "custom-GoogleAI节点组".to_string(),
+        );
+        app_rules.insert("dup.exe".to_string(), "custom-ChatGPT可用组".to_string());
+
+        let result = super::collect_routing_auto_groups(&auto_groups, &custom_rules, &app_rules);
+        assert_eq!(
+            result,
+            vec![
+                "custom-ChatGPT可用组".to_string(),
+                "custom-GoogleAI节点组".to_string()
+            ]
+        );
     }
 }

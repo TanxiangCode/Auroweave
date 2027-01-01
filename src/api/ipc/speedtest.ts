@@ -21,7 +21,8 @@ export interface BatchProgressPayload {
 /** 对节点组执行延迟测速 */
 export async function runLatencyTest(
   groupTag: string,
-  nodeTags: string[]
+  nodeTags: string[],
+  requestId?: number
 ): Promise<ApiResponse<Record<string, number>>> {
   // 前端不能只按节点数线性估时：后端受并发、单节点 timeout 和失败重试共同影响。
   // 这里按 Rust 端允许的最坏情况预留预算，超大订阅也不会超过 setTimeout 安全上限。
@@ -29,7 +30,7 @@ export async function runLatencyTest(
     IPC_TIMEOUT_MAX_MS,
     nodeTags.length * LATENCY_BATCH_IPC_TIMEOUT_PER_NODE_MS + LATENCY_BATCH_IPC_GRACE_MS
   );
-  return await invokeWithTimeout("speedtest_run_latency", { groupTag, nodeTags }, timeoutMs);
+  return await invokeWithTimeout("speedtest_run_latency", { groupTag, nodeTags, requestId }, timeoutMs);
 }
 
 /** 针对单个节点触发吞吐量测速 */
@@ -83,6 +84,7 @@ export async function listenSpeedTestProgress(
 }
 
 export interface LatencyProgressPayload {
+  request_id?: number | null;
   current_index: number;
   total: number;
   current_node: string;

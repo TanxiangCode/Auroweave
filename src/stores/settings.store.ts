@@ -8,7 +8,7 @@ import type { AppSettings } from "@/types";
 import { getSettings, saveSettings } from "@/api/ipc/settings";
 import { useToast } from "@/composables/useToast";
 
-import { DEFAULT_SPEED_TEST_URL, DEFAULT_SPEED_TEST_URLS } from "@/constants";
+import { DEFAULT_BACKUP_DNS, DEFAULT_BOOTSTRAP_DNS, DEFAULT_SPEED_TEST_URL, DEFAULT_SPEED_TEST_URLS } from "@/constants";
 
 const DEFAULT_SETTINGS: AppSettings = {
   theme: "dark",
@@ -61,10 +61,15 @@ const DEFAULT_SETTINGS: AppSettings = {
   // DNS / TUN 进阶（sing-box 1.14.0）
   dns_mode: "fakeip",
   dns_remote_doh: "8.8.8.8",
+  dns_bootstrap_doh: DEFAULT_BOOTSTRAP_DNS,
+  dns_bootstrap_backup_doh: DEFAULT_BACKUP_DNS,
   dns_timeout_secs: 5,
   dns_optimistic_cache: true,
   tun_dns_mode: "hijack",
-  close_connections_on_switch: true,
+  routing_profile: "adaptive",
+  node_dns_policy: "adaptive",
+  node_dual_stack: "auto",
+  close_connections_on_switch: false,
   udp_nat_max: 0,
   core: {
 

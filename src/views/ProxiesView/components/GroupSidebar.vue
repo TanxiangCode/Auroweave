@@ -50,6 +50,13 @@ const autoHealthTitle = computed(() => {
   const s = pipelineStatus.value;
   if (!s) return "";
   const lines: string[] = [];
+  const takeover = { mixed: "仅代理", tun: "TUN", system: "系统代理", unavailable: "未接管" }[s.takeover];
+  lines.push('系统代理期望' + (s.desired_proxy ? '开启' : '关闭') + ' · 本地入口' + (s.local_ready ? '就绪' : '未就绪') + ' · ' + takeover);
+  const verification = s.application_verified == null ? "暂无近期结果" : s.application_verified ? "通过" : "未通过";
+  lines.push('独立 HTTPS 校验 ' + verification);
+  if (s.sample_count && s.brier != null) {
+    lines.push('首试样本 ' + s.sample_count + ' · Brier ' + s.brier.toFixed(3) + ' · 重试恢复 ' + s.recovered_retries + '/' + s.retry_count);
+  }
   const sel = s.selection;
   if (sel) {
     const outcome = explainOutcomeText(sel);

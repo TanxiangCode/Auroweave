@@ -12,6 +12,8 @@
 /** sing-box ClashAPI 监听地址（WebSocket 动态 URL 拼接基准） */
 export const SINGBOX_API_HOST = "127.0.0.1";
 export const SINGBOX_API_PORT = 9090;
+export const DEFAULT_BOOTSTRAP_DNS = "223.5.5.5";
+export const DEFAULT_BACKUP_DNS = "https://doh.pub";
 
 // ============================================================
 // 测速服务器（默认列表，可在设置页覆盖）

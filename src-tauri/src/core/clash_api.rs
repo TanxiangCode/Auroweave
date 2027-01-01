@@ -45,6 +45,32 @@ pub fn core_get_clash_secret() -> ApiResponse<String> {
     ApiResponse::ok(get_clash_api_secret().to_string())
 }
 
+use std::sync::{
+    atomic::{AtomicU64 as Revision, Ordering as Order},
+    Arc as Shared,
+};
+#[derive(Default)]
+struct Control {
+    intent: Revision,
+    groups: std::sync::Mutex<std::collections::HashMap<String, Shared<tokio::sync::Mutex<()>>>>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Ticket(u64, u64);
+static INSTANCE: Revision = Revision::new(0);
+pub(crate) fn invalidate_instance() {
+    INSTANCE.fetch_add(1, Order::AcqRel);
+    if let Some(cache) = PROXIES_SNAPSHOT.get() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cleanup {
+    Preserve,
+    Idle,
+    Failed,
+}
+
 #[derive(Clone)]
 pub struct ClashApiClient {
     client: Client,
@@ -53,6 +79,7 @@ pub struct ClashApiClient {
     /// 客户端，若烘焙 base_url，用户改 clash_api_port 后请求会永久指向
     /// 旧端口（自动切换/健康守卫静默停摆直到应用重启）。
     base_override: Option<String>,
+    rotation: Option<Ticket>,
 }
 
 /// /proxies 全量快照（按 base_url 隔离的 1s TTL 缓存；select_node 写后清除对应实例快照保证读到最新 now）
@@ -171,6 +198,7 @@ impl ClashApiClient {
         Self {
             client,
             base_override: base_url,
+            rotation: None,
         }
     }
 
@@ -220,17 +248,50 @@ impl ClashApiClient {
     /// 使当前 base_url 对应的 /proxies 快照失效（select_node 等写操作后调用，保证下次读到最新 now）
     pub(crate) fn invalidate_proxies_snapshot(&self) {
         let base = self.base_url();
-        let cache = PROXIES_SNAPSHOT.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let cache = PROXIES_SNAPSHOT
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         guard.remove(&base);
     }
 
-    /// 获取单节点延迟（分型错误版）。
-    ///
-    /// - 请求本身失败（连接拒绝/超时）→ `DelayTestError::Transport`：
-    ///   ClashAPI/内核不可达，调用方应跳过本轮而非记节点失败
-    /// - 内核应答但测量失败 → `DelayTestError::NodeFailure`：
-    ///   504 超时 / 503 不可达 / 404 tag 不存在（body 携带 message）
+    /// 同一内核端点共享手选版本和分组提交锁。
+    fn control(&self) -> Shared<Control> {
+        static CONTROLS: OnceLock<
+            std::sync::Mutex<std::collections::HashMap<String, Shared<Control>>>,
+        > = OnceLock::new();
+        CONTROLS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(self.base_url())
+            .or_default()
+            .clone()
+    }
+    pub(crate) fn ticket(&self) -> Ticket {
+        Ticket(
+            INSTANCE.load(Order::Acquire),
+            self.control().intent.load(Order::Acquire),
+        )
+    }
+    pub(crate) fn supersede(&self) {
+        self.control().intent.fetch_add(1, Order::AcqRel);
+        self.invalidate_proxies_snapshot();
+    }
+
+    pub(crate) async fn fresh_proxies(&self) -> Result<Value, AppError> {
+        self.client
+            .get(format!("{}/proxies", self.base_url()))
+            .timeout(Duration::from_millis(1500))
+            .send()
+            .await
+            .and_then(|resp| resp.error_for_status())
+            .map_err(|e| AppError::Network(format!("读取当前选组失败: {e}")))?
+            .json()
+            .await
+            .map_err(|e| AppError::Network(format!("无效的内核选组状态: {e}")))
+    }
+
+    /// 只有内核明确返回出站失败才计入节点健康。鉴权、配置漂移和格式错误属于控制面故障。
     pub async fn get_node_delay_typed(
         &self,
         node_tag: &str,
@@ -252,15 +313,19 @@ impl ClashApiClient {
 
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        if status.as_u16() == 404 {
-            return Err(DelayTestError::NodeFailure {
-                status: Some(404),
-                message: format!("节点 [{}] 不存在（tag 编码错误或配置未加载）", node_tag),
-            });
+        if !status.is_success() && !matches!(status.as_u16(), 503 | 504) {
+            return Err(DelayTestError::Transport(format!(
+                "内核延迟接口返回 {status}"
+            )));
         }
         if !status.is_success() {
-            let msg = serde_json::from_str::<Value>(&body).ok()
-                .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(|s| s.to_string()))
+            let msg = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| {
+                    v.get("message")
+                        .and_then(|m| m.as_str())
+                        .map(|s| s.to_string())
+                })
                 .unwrap_or(body.clone());
             return Err(DelayTestError::NodeFailure {
                 status: Some(status.as_u16()),
@@ -268,34 +333,36 @@ impl ClashApiClient {
             });
         }
         let val: Value = serde_json::from_str(&body)
-            .map_err(|e| DelayTestError::NodeFailure {
-                status: Some(status.as_u16()),
-                message: format!("解析延迟测试 JSON 失败: {}", e),
-            })?;
-
-        if let Some(delay) = val.get("delay").and_then(|d| d.as_u64()) {
-            Ok(delay as u16)
-        } else {
-            Err(DelayTestError::NodeFailure {
-                status: Some(status.as_u16()),
-                message: "测速超时或节点不可达".to_string(),
-            })
-        }
+            .map_err(|e| DelayTestError::Transport(format!("解析延迟测试 JSON 失败: {e}")))?;
+        val["delay"]
+            .as_u64()
+            .and_then(|d| u16::try_from(d).ok())
+            .ok_or_else(|| DelayTestError::Transport("内核返回无效延迟".into()))
     }
 
     /// 触发 URLTest 组的延迟测试。
     /// sing-box 的组测速端点返回 {map[tag]delay}（全部子节点的延迟映射，非单一 delay 值），
     /// 这里仅以 HTTP 状态判定触发是否成功（组已执行测速并自动重选），
     /// 子节点延迟由调用方另行通过 get_proxies / 缓存观察。
-    pub async fn trigger_urltest_group_delay(&self, group_tag: &str, test_url: &str, timeout_ms: u64) -> Result<(), AppError> {
+    pub async fn trigger_urltest_group_delay(
+        &self,
+        group_tag: &str,
+        test_url: &str,
+        timeout_ms: u64,
+    ) -> Result<(), AppError> {
         let encoded_tag = urlencoding::encode(group_tag);
         let encoded_url = urlencoding::encode(test_url);
         let url = format!(
             "{}/proxies/{}/delay?timeout={}&url={}",
-            self.base_url(), encoded_tag, timeout_ms, encoded_url
+            self.base_url(),
+            encoded_tag,
+            timeout_ms,
+            encoded_url
         );
 
-        let resp = self.client.get(&url)
+        let resp = self
+            .client
+            .get(&url)
             .timeout(Duration::from_millis(timeout_ms + 5000))
             .send()
             .await
@@ -303,33 +370,168 @@ impl ClashApiClient {
 
         let status = resp.status();
         if status.as_u16() == 404 {
-            return Err(AppError::Network(format!("分组 [{}] 不存在（配置可能未按预期加载）", group_tag)));
+            return Err(AppError::Network(format!(
+                "分组 [{}] 不存在（配置可能未按预期加载）",
+                group_tag
+            )));
         }
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            let msg = serde_json::from_str::<Value>(&body).ok()
-                .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(|s| s.to_string()))
+            let msg = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| {
+                    v.get("message")
+                        .and_then(|m| m.as_str())
+                        .map(|s| s.to_string())
+                })
                 .unwrap_or(body.clone());
-            return Err(AppError::Network(format!("URLTest 组测速失败: HTTP {} {}", status, msg)));
+            return Err(AppError::Network(format!(
+                "URLTest 组测速失败: HTTP {} {}",
+                status, msg
+            )));
         }
         Ok(())
     }
 
-
     /// 切换 Selector 当前节点
     pub async fn select_node(&self, group_tag: &str, node_tag: &str) -> Result<(), AppError> {
-        let url = format!("{}/proxies/{}", self.base_url(), urlencoding::encode(group_tag));
+        self.commit(
+            self.rotation.unwrap_or_else(|| self.ticket()),
+            group_tag,
+            None,
+            None,
+            node_tag,
+            Cleanup::Preserve,
+        )
+        .await
+    }
+
+    /// 带上临时轮换开始时的选择版本，还原与继续测量均不能覆盖期间的手选。
+    pub(crate) fn rotation_client(&self) -> Self {
+        Self {
+            rotation: Some(self.ticket()),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn interrupted(&self) -> bool {
+        self.rotation.is_some_and(|t| t != self.ticket())
+    }
+
+    pub(crate) async fn manual_select(
+        &self,
+        group: &str,
+        node: &str,
+        close: bool,
+    ) -> Result<(), AppError> {
+        self.supersede();
+        self.commit(
+            self.ticket(),
+            group,
+            None,
+            None,
+            node,
+            if close {
+                Cleanup::Failed
+            } else {
+                Cleanup::Preserve
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn commit(
+        &self,
+        ticket: Ticket,
+        group_tag: &str,
+        expected: Option<&str>,
+        root: Option<(&str, &str)>,
+        node_tag: &str,
+        cleanup: Cleanup,
+    ) -> Result<(), AppError> {
+        let control = self.control();
+        let gate = control
+            .groups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(group_tag.to_owned())
+            .or_default()
+            .clone();
+        let stale = || AppError::Network("选组、成员或运行环境已变化，取消过期切换".into());
+        let _guard = gate.lock().await;
+        if ticket != self.ticket() {
+            return Err(stale());
+        }
+        let snapshot = self.fresh_proxies().await?;
+        let groups = &snapshot["proxies"];
+        let group = &groups[group_tag];
+        let from = group["now"].as_str().ok_or_else(stale)?;
+        if expected.is_some_and(|old| old != from)
+            || root.is_some_and(|(name, old)| groups[name]["now"] != old)
+            || group["all"]
+                .as_array()
+                .or_else(|| group["outbounds"].as_array())
+                .is_some_and(|members| !members.iter().any(|m| m == node_tag))
+        {
+            return Err(stale());
+        }
+        if from == node_tag {
+            return Ok(());
+        }
+        let tracked = if cleanup != Cleanup::Preserve {
+            tokio::time::timeout(Duration::from_millis(200), self.get_connections())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(|data| collect_group_outbound_bytes(&data, group_tag, from))
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        if ticket != self.ticket() {
+            return Err(stale());
+        }
+        let url = format!(
+            "{}/proxies/{}",
+            self.base_url(),
+            urlencoding::encode(group_tag)
+        );
         let body = serde_json::json!({ "name": node_tag });
 
-        let resp = self.client.put(&url).json(&body).send().await
+        let resp = self
+            .client
+            .put(&url)
+            .timeout(Duration::from_millis(1500))
+            .json(&body)
+            .send()
+            .await
             .map_err(|e| AppError::Network(format!("切换节点请求失败: {}", e)))?;
 
         if !resp.status().is_success() {
-            return Err(AppError::Network(format!("切换节点返回错误状态: {}", resp.status())));
+            return Err(AppError::Network(format!(
+                "切换节点返回错误状态: {}",
+                resp.status()
+            )));
         }
 
         // 写后清快照：保证切换后立即读 /proxies 能拿到最新 now
         self.invalidate_proxies_snapshot();
+        let after = self.fresh_proxies().await?;
+        if ticket != self.ticket()
+            || after["proxies"][group_tag]["now"] != node_tag
+            || root.is_some_and(|(name, old)| after["proxies"][name]["now"] != old)
+        {
+            return Err(stale());
+        }
+        if !tracked.is_empty() {
+            Shared::new(self.clone()).spawn_graceful_group_outbound_cleanup(
+                group_tag.to_string(),
+                from.to_string(),
+                tracked,
+                cleanup,
+                ticket,
+            );
+        }
         Ok(())
     }
 
@@ -510,6 +712,116 @@ fn connection_uses_outbound(conn: &serde_json::Value, outbound_tag: &str) -> boo
     conn.get("outbound").and_then(|o| o.as_str()) == Some(outbound_tag)
 }
 
+/// 判断连接是否同时经过指定策略组与指定旧出站节点（精准按组隔离，不误伤其他组）
+fn connection_uses_group_and_outbound(
+    conn: &serde_json::Value,
+    group_tag: &str,
+    outbound_tag: &str,
+) -> bool {
+    if outbound_tag.is_empty() {
+        return false;
+    }
+    if group_tag.is_empty() || group_tag == outbound_tag {
+        return connection_uses_outbound(conn, outbound_tag);
+    }
+    connection_uses_outbound(conn, group_tag) && connection_uses_outbound(conn, outbound_tag)
+}
+
+fn connection_total_bytes(conn: &serde_json::Value) -> u64 {
+    let up = conn.get("upload").and_then(|v| v.as_u64()).unwrap_or(0);
+    let down = conn.get("download").and_then(|v| v.as_u64()).unwrap_or(0);
+    up.saturating_add(down)
+}
+
+/// 提取当前经过 (group_tag, outbound_tag) 的活跃连接及其累计传输字节数
+fn collect_group_outbound_bytes(
+    data: &serde_json::Value,
+    group_tag: &str,
+    outbound_tag: &str,
+) -> std::collections::HashMap<String, u64> {
+    let mut map = std::collections::HashMap::new();
+    let Some(connections) = data.get("connections").and_then(|c| c.as_array()) else {
+        return map;
+    };
+    for conn in connections {
+        if !connection_uses_group_and_outbound(conn, group_tag, outbound_tag) {
+            continue;
+        }
+        if let Some(id) = conn.get("id").and_then(|v| v.as_str()) {
+            map.insert(id.to_string(), connection_total_bytes(conn));
+        }
+    }
+    map
+}
+
+/// 活跃传输判定阈值：单条连接在采样窗口内字节增量 >= 512 B 视为正在传输（如 AI 流式响应/下载），
+/// 小于该阈值视为保活/空闲长连接（HTTP/2 PING 等几十字节帧不会触发误判）
+const ACTIVE_TRANSFER_THRESHOLD_BYTES: u64 = 512;
+const TRANSFER_SAMPLE_WINDOW_MS: u64 = 800;
+const DRAIN_RETRY_INTERVAL_MS: u64 = 5_000;
+const DRAIN_MAX_ROUNDS: usize = 6;
+
+/// 仅保留代理连接的本地标识和字节计数，供定时刷新判断传输是否仍在继续。
+#[derive(Default)]
+pub(crate) struct ProxyActivity(std::collections::HashMap<String, u64>);
+
+impl ProxyActivity {
+    pub(crate) fn from_snapshot(data: &Value) -> Self {
+        let mut bytes = std::collections::HashMap::new();
+        if let Some(connections) = data["connections"].as_array() {
+            for conn in connections {
+                if is_pure_direct_connection(conn) {
+                    continue;
+                }
+                if let Some(id) = conn["id"].as_str() {
+                    bytes.insert(id.to_owned(), connection_total_bytes(conn));
+                }
+            }
+        }
+        Self(bytes)
+    }
+
+    pub(crate) fn busy_since(&self, previous: Option<&Self>) -> bool {
+        // 首次见到已有连接先留一个观察窗口，后续忽略无传输的常驻连接。
+        let Some(previous) = previous else { return !self.0.is_empty() };
+        self.0.iter().any(|(id, total)| {
+            total.saturating_sub(previous.0.get(id).copied().unwrap_or(0))
+                >= ACTIVE_TRANSFER_THRESHOLD_BYTES
+        })
+    }
+}
+
+/// 对比前后两次 /connections 快照，将待清理连接拆分为：
+/// - idle_ids：窗口内增量 < threshold 的空闲/保活连接（可立即切断）
+/// - still_active：窗口内增量 >= threshold 的正在传输连接（跳过不切，留给后续空闲收尾）
+/// 已自然关闭的连接自动从集合中移除。
+fn partition_idle_and_active_connections(
+    prev_bytes: &std::collections::HashMap<String, u64>,
+    next_data: &serde_json::Value,
+    active_threshold_bytes: u64,
+) -> (Vec<String>, std::collections::HashMap<String, u64>) {
+    let mut idle_ids = Vec::new();
+    let mut still_active = std::collections::HashMap::new();
+    let Some(connections) = next_data.get("connections").and_then(|c| c.as_array()) else {
+        return (idle_ids, still_active);
+    };
+    for conn in connections {
+        let Some(id) = conn.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(&prev) = prev_bytes.get(id) else {
+            continue;
+        };
+        let cur = connection_total_bytes(conn);
+        if cur.saturating_sub(prev) < active_threshold_bytes {
+            idle_ids.push(id.to_string());
+        } else {
+            still_active.insert(id.to_string(), cur);
+        }
+    }
+    (idle_ids, still_active)
+}
+
 /// 从 `/connections` 响应体中筛出满足条件的连接 ID 列表
 fn filter_matching_connection_ids<F>(data: &serde_json::Value, predicate: F) -> Vec<String>
 where
@@ -545,10 +857,17 @@ impl ClashApiClient {
             return Ok(0);
         }
 
-        log::info!("[clash_api] {}: 正在切断 {} 条匹配连接", action_label, count);
+        log::info!(
+            "[clash_api] {}: 正在切断 {} 条匹配连接",
+            action_label,
+            count
+        );
 
         let mut set = tokio::task::JoinSet::new();
         for id in to_close {
+            if set.len() >= 8 {
+                set.join_next().await;
+            }
             let client = self.clone();
             set.spawn(async move {
                 let _ = client.close_connection(&id).await;
@@ -568,15 +887,148 @@ impl ClashApiClient {
     }
 
     /// 仅切断当前仍经过指定出站的活跃连接（不影响其他健康节点与直连连接）
-    pub async fn close_connections_for_outbound(&self, outbound_tag: &str) -> Result<usize, AppError> {
+    pub async fn close_connections_for_outbound(
+        &self,
+        outbound_tag: &str,
+    ) -> Result<usize, AppError> {
         if outbound_tag.is_empty() {
             return Ok(0);
         }
         let label = format!("故障转移清理失效节点 [{}]", outbound_tag);
-        self.close_matching_connections(&label, |conn| {
-            connection_uses_outbound(conn, outbound_tag)
-        })
-        .await
+        self.close_matching_connections(&label, |conn| connection_uses_outbound(conn, outbound_tag))
+            .await
+    }
+
+    async fn close_connection_ids(&self, ids: Vec<String>) {
+        let mut set = tokio::task::JoinSet::new();
+        for id in ids {
+            if set.len() >= 8 {
+                set.join_next().await;
+            }
+            let client = self.clone();
+            set.spawn(async move {
+                let _ = client.close_connection(&id).await;
+            });
+        }
+        while set.join_next().await.is_some() {}
+    }
+
+    /// 自动优选/立即切换后的「精准按组 + 活跃传输保护」连接清理（异步后台执行，绝不阻塞选点器）：
+    /// 1. 仅匹配 chains 中同时包含 group_tag 与旧节点 outbound_tag 的连接，不误伤其他组；
+    /// 2. 800ms 短窗口双采样：空闲/保活长连接（增量 < 512B，如空闲 HTTP/2 / gRPC）立即切断；
+    ///    正在传输的连接（增量 >= 512B，如 AI 流式响应/下载）跳过不切；
+    /// 3. 对跳过的正在传输连接，后台每 5s 轻量复查一次（最多 6 轮 / 30s），传输结束变空闲后立即收尾切断。
+    fn spawn_graceful_group_outbound_cleanup(
+        self: std::sync::Arc<Self>,
+        group_tag: String,
+        outbound_tag: String,
+        tracked: std::collections::HashMap<String, u64>,
+        cleanup: Cleanup,
+        ticket: Ticket,
+    ) {
+        if outbound_tag.is_empty() {
+            return;
+        }
+        tokio::spawn(async move {
+            if cleanup == Cleanup::Idle {
+                tokio::time::sleep(Duration::from_millis(TRANSFER_SAMPLE_WINDOW_MS)).await;
+            }
+            let Ok(mut d1) = self.get_connections().await else {
+                return;
+            };
+            if self.ticket() != ticket {
+                return;
+            }
+            if let Some(conns) = d1["connections"].as_array_mut() {
+                conns.retain(|c| connection_uses_group_and_outbound(c, &group_tag, &outbound_tag));
+            }
+            if cleanup == Cleanup::Failed {
+                let ids = filter_matching_connection_ids(&d1, |c| {
+                    c["id"].as_str().is_some_and(|id| tracked.contains_key(id))
+                });
+                self.close_connection_ids(ids).await;
+                return;
+            }
+            let (idle_ids, mut still_active) = partition_idle_and_active_connections(
+                &tracked,
+                &d1,
+                ACTIVE_TRANSFER_THRESHOLD_BYTES,
+            );
+            if !idle_ids.is_empty() {
+                log::info!(
+                    "[clash_api] 自动切换 [{}] 清理旧节点 [{}] 空闲连接: 切断 {} 条（保留 {} 条正在传输）",
+                    group_tag,
+                    outbound_tag,
+                    idle_ids.len(),
+                    still_active.len()
+                );
+                self.close_connection_ids(idle_ids).await;
+            } else if !still_active.is_empty() {
+                log::info!(
+                    "[clash_api] 自动切换 [{}] 旧节点 [{}] 仍有 {} 条连接正在传输，暂不切断并转入后台空闲收尾",
+                    group_tag,
+                    outbound_tag,
+                    still_active.len()
+                );
+            }
+
+            // 后台延迟收尾：仅跟踪先前正在传输的旧连接 ID，传输完变空闲即切断
+            for _ in 0..DRAIN_MAX_ROUNDS {
+                if still_active.is_empty() {
+                    break;
+                }
+                let wait_ms = DRAIN_RETRY_INTERVAL_MS.saturating_sub(TRANSFER_SAMPLE_WINDOW_MS);
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+
+                let Ok(da) = self.get_connections().await else {
+                    break;
+                };
+                // 刷新存量基线并剔除已自然关闭的连接
+                let mut baseline = std::collections::HashMap::new();
+                if let Some(conns) = da.get("connections").and_then(|c| c.as_array()) {
+                    for conn in conns {
+                        if let Some(id) = conn.get("id").and_then(|v| v.as_str()) {
+                            if still_active.contains_key(id) {
+                                baseline.insert(id.to_string(), connection_total_bytes(conn));
+                            }
+                        }
+                    }
+                }
+                if baseline.is_empty() {
+                    break;
+                }
+
+                tokio::time::sleep(Duration::from_millis(TRANSFER_SAMPLE_WINDOW_MS)).await;
+                let Ok(db) = self.get_connections().await else {
+                    break;
+                };
+                if self.ticket() != ticket {
+                    return;
+                }
+                let mut filtered = db;
+                if let Some(conns) = filtered["connections"].as_array_mut() {
+                    conns.retain(|c| {
+                        connection_uses_group_and_outbound(c, &group_tag, &outbound_tag)
+                    });
+                }
+                let (drain_idle, next_active) = partition_idle_and_active_connections(
+                    &baseline,
+                    &filtered,
+                    ACTIVE_TRANSFER_THRESHOLD_BYTES,
+                );
+                if !drain_idle.is_empty() {
+                    log::info!(
+                        "[clash_api] 自动切换 [{}] 延迟收尾旧节点 [{}] 空闲连接: 切断 {} 条（剩余 {} 条仍在传输）",
+                        group_tag,
+                        outbound_tag,
+                        drain_idle.len(),
+                        next_active.len()
+                    );
+                    self.close_connection_ids(drain_idle).await;
+                }
+                still_active = next_active;
+            }
+        });
     }
 
     /// 故障转移后的失效出站连接清理（带超时保护，不阻塞切换与守卫循环）
@@ -619,6 +1071,7 @@ impl Default for ClashApiClient {
             return Self {
                 client: client.clone(),
                 base_override: None,
+                rotation: None,
             };
         }
         let client = Self::new(None);
@@ -739,6 +1192,23 @@ mod connection_cleanup_tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    #[test]
+    fn scheduled_refresh_observes_transfers_not_direct_or_idle_connections() {
+        let sample = |bytes| ProxyActivity::from_snapshot(&json!({"connections":[
+            {"id":"web","chains":["proxy","auto","node"],"download":bytes},
+            {"id":"lan","chains":["direct"],"upload":bytes * 100}
+        ]}));
+        let first = sample(1000);
+        assert!(first.busy_since(None));
+        assert!(!sample(1100).busy_since(Some(&first)));
+        assert!(sample(1700).busy_since(Some(&first)));
+        let direct = ProxyActivity::from_snapshot(&json!({"connections":[
+            {"id":"direct","chains":["direct"],"upload":99999}
+        ]}));
+        assert!(!direct.busy_since(None));
+        assert!(!direct.busy_since(Some(&first)));
+    }
+
     fn sample_connections_payload() -> serde_json::Value {
         json!({
             "connections": [
@@ -856,5 +1326,50 @@ mod connection_cleanup_tests {
         assert_eq!(got, vec!["c-alive".to_string(), "c-dead".to_string()]);
 
         server.abort();
+    }
+}
+
+
+#[cfg(test)]
+mod graceful_cleanup_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn group_and_outbound_filter_isolates_target_group() {
+        let data = json!({
+            "connections": [
+                { "id": "c1", "chains": ["NodeA", "custom-GoogleAI节点组"], "upload": 100, "download": 200 },
+                { "id": "c2", "chains": ["NodeA", "auto", "proxy"], "upload": 100, "download": 200 },
+                { "id": "c3", "chains": ["NodeB", "custom-GoogleAI节点组"], "upload": 100, "download": 200 }
+            ]
+        });
+        let matched = collect_group_outbound_bytes(&data, "custom-GoogleAI节点组", "NodeA");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched.get("c1"), Some(&300));
+    }
+
+    #[test]
+    fn partition_separates_idle_keepalive_from_active_transfer() {
+        let mut prev = std::collections::HashMap::new();
+        prev.insert("idle-grpc".to_string(), 10_000);
+        prev.insert("streaming-ai".to_string(), 20_000);
+        prev.insert("already-closed".to_string(), 5_000);
+
+        let next = json!({
+            "connections": [
+                // 仅 64B HTTP/2 PING 帧：判定为空闲，可切断
+                { "id": "idle-grpc", "upload": 5_032, "download": 5_032 },
+                // 增量 4096B：正在传输，跳过不切
+                { "id": "streaming-ai", "upload": 10_000, "download": 14_096 },
+                // 未在 prev 中的新连接：不触碰
+                { "id": "brand-new", "upload": 0, "download": 0 }
+            ]
+        });
+
+        let (idle, active) = partition_idle_and_active_connections(&prev, &next, 512);
+        assert_eq!(idle, vec!["idle-grpc".to_string()]);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active.get("streaming-ai"), Some(&24_096));
     }
 }

@@ -76,6 +76,19 @@ async function applyLb() {
             故此处整块隐藏。
           -->
           <template v-if="groupTag !== 'balance'">
+            <div class="form-row" v-if="groupTag === 'auto' || groupTag.endsWith('-auto') || groupTag.startsWith('custom-')">
+              <label>自动优选策略</label>
+              <select v-model="config.profile" class="form-input">
+                <option value="">跟随全局（默认）</option>
+                <option value="adaptive">自适应</option>
+                <option value="shadow">观察模式</option>
+                <option value="legacy">原有排序</option>
+                <option value="interactive">网页与交互</option>
+                <option value="download">下载与更新</option>
+                <option value="realtime">实时会话</option>
+              </select>
+              <span class="form-hint">普通分组建议跟随全局。专用下载组可优先考虑吞吐，实时会话组可优先减少抖动。</span>
+            </div>
             <div class="form-row">
               <label>测速间隔</label>
               <select v-model="config.interval" class="form-input">
@@ -92,7 +105,7 @@ async function applyLb() {
               <span class="form-hint">仅在容差范围内优先选择延迟更低的节点</span>
             </div>
             <div class="form-row">
-              <label>测速 URL</label>
+              <label>HTTPS 测速地址</label>
               <input v-model="config.url" type="text" class="form-input" />
             </div>
           </template>

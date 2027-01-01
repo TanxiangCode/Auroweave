@@ -254,6 +254,7 @@ pub async fn run_single_throughput_test_with_options(
     // 机场出口与测速源，实测并发 4 × 4 流时首包超时大面积归零）。
     streams: usize,
 ) -> Result<ThroughputResult, AppError> {
+    let network = crate::probe::scheduler::network_epoch();
     let test_urls = download_candidates(test_url);
     let streams = streams.max(1);
 
@@ -271,6 +272,7 @@ pub async fn run_single_throughput_test_with_options(
             node_tag
         );
         return Ok(ThroughputResult {
+        network,
             download_bps: 0,
             upload_bps: 0,
             tested_at: chrono::Utc::now().timestamp_millis(),
@@ -311,6 +313,7 @@ pub async fn run_single_throughput_test_with_options(
             }
         );
         return Ok(ThroughputResult {
+        network,
             download_bps: dl,
             upload_bps: ul,
             tested_at: chrono::Utc::now().timestamp_millis(),
@@ -335,6 +338,7 @@ pub async fn run_single_throughput_test_with_options(
     };
 
     Ok(ThroughputResult {
+        network,
         download_bps,
         upload_bps,
         tested_at: chrono::Utc::now().timestamp_millis(),
